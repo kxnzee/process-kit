@@ -1,6 +1,8 @@
 'use strict';
 
 const fs = require('node:fs');
+const path = require('node:path');
+const { spawnSync } = require('node:child_process');
 const { recentConversations } = require('./history.cjs');
 const { digest, workspaceState, readEvents, publish, publishReviewUpdate } = require('./storage.cjs');
 const { IDLE_INTERVAL, idleStatus, markScheduled } = require('./activity.cjs');
@@ -77,9 +79,9 @@ function scheduledStatus(directory, home, events) {
   const enabled = events.findLast(event => event.type === 'schedule')?.enabled === true;
   const lastReviewAt = lastReview(events)?.at ?? null;
   const now = Date.now();
-  const { status: activity, finishedAt, untrackedTurns = 0 } = idleStatus(directory, home, now);
+  const { status: activity, finishedAt, idleFrom, untrackedTurns = 0 } = idleStatus(directory, home, now);
   const cooldownUntil = lastReviewAt ? Date.parse(lastReviewAt) + REVIEW_INTERVAL : 0;
-  const idleUntil = Number.isFinite(finishedAt) ? finishedAt + IDLE_INTERVAL : null;
+  const idleUntil = Number.isFinite(idleFrom) ? idleFrom + IDLE_INTERVAL : null;
   let status = 'eligible';
   if (!enabled) status = 'disabled';
   else if (activity === 'user-active' || activity === 'idle-unknown') status = activity;
@@ -166,11 +168,22 @@ function record(state, workspace, mode, inputFile) {
   return { status: 'sample-changed' };
 }
 
-function setSchedule(directory, enabled) {
+function personalReady(workspace) {
+  const cli = path.join(workspace, 'tools', 'kit.js');
+  if (!fs.existsSync(cli) || !fs.existsSync(path.join(workspace, 'config', 'my', 'config.json'))) return false;
+  const result = spawnSync(process.execPath, [cli, 'setup-status'], {
+    cwd: workspace, encoding: 'utf8', windowsHide: true, timeout: 5_000
+  });
+  if (result.status !== 0) return false;
+  try { return JSON.parse(result.stdout).personalReady === true; } catch { return false; }
+}
+
+function setSchedule(directory, enabled, automatic = false) {
   for (let attempt = 0; attempt < 3; attempt++) {
     const current = readEvents(directory);
-    const previous = current.findLast(event => event.type === 'schedule')?.enabled ?? false;
-    if (enabled === previous || publishReviewUpdate(directory, current, 'schedule', { enabled })) {
+    const previous = current.findLast(event => event.type === 'schedule');
+    if (automatic && previous?.enabled === false) return { status: 'disabled' };
+    if (enabled === previous?.enabled || publishReviewUpdate(directory, current, 'schedule', { enabled })) {
       return { status: enabled ? 'enabled' : 'disabled' };
     }
   }
@@ -191,8 +204,10 @@ function run(args) {
   if (command === 'record' && options.length === 1 && ['--consent', '--scheduled'].includes(options[0])) {
     return record(state, workspace, options[0], inputFile);
   }
-  if (command === 'schedule' && options.length === 1 && ['enable', 'disable'].includes(options[0])) {
-    return setSchedule(directory, options[0] === 'enable');
+  if (command === 'schedule' && options.length === 1 && ['auto', 'enable', 'disable'].includes(options[0])) {
+    const automatic = options[0] === 'auto';
+    if (automatic && !personalReady(workspace)) return { status: 'not-initialized' };
+    return setSchedule(directory, options[0] !== 'disable', automatic);
   }
   if (command === 'apply' && options.length === 1) {
     const [proposalId] = options;

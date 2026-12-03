@@ -3,11 +3,13 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { digest, publish, readEvents, within, workspaceState, writeJson } = require('./storage.cjs');
-const { sessionOwnerStopped, sessionPid } = require('./activity.cjs');
+const { sessionAbandoned, sessionOwnerStopped, sessionPid } = require('./activity.cjs');
 
 const LIST_VALID_MS = 2 * 60 * 1000;
 const JOB_PROMPT = /^\/rk-agent-improvement[ \t]+scheduled$/;
 const LEGACY_JOB_PROMPT = /^\/(?:agent-improvement:)?agent-improvement[ \t]+scheduled$/;
+const JOB_ROW = /^([a-z0-9]{8}) — [^\r\n]+? \((?:recurring|one-shot)\) \[(session-only|durable)(?:, disabled)?\]: ([^\r\n]*)$/;
+const DISPLAY_ROW = /^([a-z0-9]{8}) [^\r\n]+? \[(?:session-only|durable)(?:, disabled)?\](?:: ([^\r\n]*))?$/;
 
 function isImprovement(prompt) {
   return typeof prompt === 'string' && (JOB_PROMPT.test(prompt.trim()) || LEGACY_JOB_PROMPT.test(prompt.trim()));
@@ -26,12 +28,35 @@ function readInventory(file) {
   }
 }
 
-function listedJobs(result) {
-  if (result === 'No active cron jobs or loop wakeups.') return [];
+function listedJobs(response) {
+  const result = response?.llmContent;
   if (typeof result !== 'string') return null;
-  const rows = [...result.matchAll(/^([a-z0-9]{8}) — [^\n]+? \((?:recurring|one-shot)\) \[(?:session-only|durable)(?:, disabled)?\]: ([^\n]*)/gm)];
-  if (!rows.length) return null;
-  return rows.filter(row => isImprovement(row[2])).map(row => row[1]);
+  const listing = result.replace(/(?:\r?\n)+$/, '');
+  if (listing === 'No active cron jobs or loop wakeups.') return [];
+  const names = new Map();
+  if (typeof response.returnDisplay === 'string') {
+    for (const line of response.returnDisplay.split(/\r?\n/)) {
+      const row = DISPLAY_ROW.exec(line);
+      if (row) names.set(row[1], row[2] ?? '');
+    }
+  }
+  const ids = [];
+  for (const line of listing.split(/\r?\n/)) {
+    const row = JOB_ROW.exec(line);
+    if (!row) return null;
+    const [, id, lifetime, description] = row;
+    // GigaCode renders a named durable task as "name: prompt" in llmContent.
+    const name = lifetime === 'durable' ? names.get(id) : '';
+    if (name && !description.startsWith(`${name}: `)) return null;
+    const prompt = name ? description.slice(name.length + 2) : description;
+    if (isImprovement(prompt)) ids.push(id);
+    else if (name === undefined) {
+      // Older hook payloads may only have llmContent. Reserve an ambiguous ID conservatively.
+      const separator = description.lastIndexOf(': ');
+      if (separator !== -1 && isImprovement(description.slice(separator + 2))) ids.push(id);
+    }
+  }
+  return ids;
 }
 
 function latestClaim(events) {
@@ -109,21 +134,24 @@ function observe(event) {
     if (!call) return;
     if (phase === 'PreToolUse') {
       // Record what was already settled before GigaCode took this inventory.
-      const ownerStopped = claim && !fromOwner && sessionOwnerStopped(home, claim.session, claim.pid);
-      const canReconcile = claim && (created || settled || ownerStopped) && (fromOwner || claim.durable || ownerStopped);
+      const ownerGone = claim && !fromOwner && (sessionOwnerStopped(home, claim.session, claim.pid) ||
+        sessionAbandoned(directory, home, claim.session, claim.pid, Date.parse(claim.at)));
+      const canReconcile = claim && (created || settled || ownerGone) && (fromOwner || claim.durable || ownerGone);
       writeJson(file, { call, reconciles: canReconcile ? generation : null });
       return;
     }
     const before = readInventory(file);
     if (before?.call !== call) return;
-    const ids = listedJobs(event.tool_response?.llmContent);
-    if (ids) writeJson(file, { ...before, ids, at: Date.now() });
+    writeJson(file, { ...before, ids: listedJobs(event.tool_response), at: Date.now() });
     return;
   }
 
   const inventory = readInventory(file);
-  if (!Array.isArray(inventory?.ids) || !Number.isFinite(inventory.at) || Date.now() - inventory.at > LIST_VALID_MS) {
+  if (!Number.isFinite(inventory?.at) || Date.now() - inventory.at > LIST_VALID_MS) {
     return deny('Agent Improvement: сначала обновите список задач через CronList или /loop list.');
+  }
+  if (!Array.isArray(inventory.ids)) {
+    return deny('Agent Improvement: формат ответа CronList не распознан. Создание задачи заблокировано.');
   }
   if (inventory.ids.length) return deny(`Agent Improvement: расписание уже есть (${inventory.ids.join(', ')}).`);
   if (claim && !released && inventory.reconciles !== generation) {

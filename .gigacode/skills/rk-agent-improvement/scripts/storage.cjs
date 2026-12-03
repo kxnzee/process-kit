@@ -118,6 +118,7 @@ function rememberTranscriptLocation(directory, workspace, session, transcript) {
   const runtime = path.dirname(projects);
   const file = within(directory, 'transcript-runtime', `${digest(session)}.json`);
   if (sessionRuntime(file) !== runtime) writeJson(file, runtime);
+  return transcript;
 }
 
 function workspaceState(workspace) {
@@ -134,13 +135,21 @@ function workspaceState(workspace) {
   return { home, runtime, directory };
 }
 
-function writeJson(file, data) {
+function writeJson(file, data, { exclusive = false } = {}) {
   const directory = path.dirname(file);
   fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
   const temporary = within(directory, `.${randomUUID()}.tmp`);
   try {
     fs.writeFileSync(temporary, JSON.stringify(data), { flag: 'wx', mode: 0o600 });
-    fs.renameSync(temporary, file);
+    if (exclusive) {
+      try { fs.linkSync(temporary, file); } catch (error) {
+        if (error.code === 'EEXIST') return false;
+        throw error;
+      }
+    } else {
+      fs.renameSync(temporary, file);
+    }
+    return true;
   } finally {
     fs.rmSync(temporary, { force: true });
   }
@@ -169,21 +178,10 @@ function readEvents(directory) {
 }
 
 function publish(directory, type, data, identity = randomUUID(), fileName) {
-  fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
   const id = `${type}-${identity}`;
   const event = { version: 1, type, id, at: new Date().toISOString(), ...data };
-  const temporary = within(directory, `.${randomUUID()}.tmp`);
   const destination = within(directory, fileName ?? `${id}.json`);
-  try {
-    fs.writeFileSync(temporary, JSON.stringify(event), { flag: 'wx', mode: 0o600 });
-    fs.linkSync(temporary, destination);
-    return event;
-  } catch (error) {
-    if (error.code !== 'EEXIST') throw error;
-    return null;
-  } finally {
-    fs.rmSync(temporary, { force: true });
-  }
+  return writeJson(destination, event, { exclusive: true }) ? event : null;
 }
 
 function publishReviewUpdate(directory, events, type, data, identity) {

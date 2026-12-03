@@ -46,6 +46,13 @@
         "Authorization": "$secret:rk-onework/Authorization"
       }
     },
+    "rk-meta": {
+      "type": "streamable-http",
+      "httpUrl": "https://meta.sberbank.ru/meta/mcp",
+      "headers": {
+        "Authorization": "$secret:rk-meta/Authorization"
+      }
+    },
     "rk-email": {
       "command": "node",
       "args": [

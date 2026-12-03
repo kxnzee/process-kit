@@ -52,9 +52,14 @@ for (const flag of ['--only', '--process', '--root', '--team', '--level', '--par
 }
 if ((opt.demo || opt.params) && !opt.process) { console.error('--demo/--params требуют --process'); process.exit(2); }
 
+// Зависший git (замоканный индекс, сетевая ФС, credential-промпт) вешает проверку навсегда,
+// а правила читают деревья целиком: обрыв по времени и явный предел вывода вместо ожидания.
+const GIT_TIMEOUT_MS = 30000;
+const GIT_MAX_BUFFER = 64 * 1024 * 1024;
+
 function git(argv, cwd) {
   try {
-    return execFileSync('git', argv, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+    return execFileSync('git', argv, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: GIT_TIMEOUT_MS, maxBuffer: GIT_MAX_BUFFER }).trim();
   } catch (e) {
     return null;
   }
@@ -89,6 +94,26 @@ const isDir = (p) => exists(p) && fs.statSync(p).isDirectory();
 const read = (p) => fs.readFileSync(p, 'utf8');
 const ls = (p) => (isDir(p) ? fs.readdirSync(p) : []);
 const lines = (text) => text.split(/\r?\n/);
+
+// Один снимок содержимого на проход проверки: правила «секреты» и «имена серверов» обходят
+// одни и те же каталоги, без кэша дерево читалось дважды (147 файлов только у серверов).
+// Кэш живёт ровно одну проверку — процесс проверки одноразовый.
+const textCache = new Map();
+function fileText(p) {
+  if (!textCache.has(p)) {
+    let value = null;
+    try { value = read(p); } catch (e) { value = null; }
+    textCache.set(p, value);
+  }
+  return textCache.get(p);
+}
+const lineCache = new Map();
+function fileLines(p) {
+  const text = fileText(p);
+  if (text === null) return null;
+  if (!lineCache.has(p)) lineCache.set(p, lines(text));
+  return lineCache.get(p);
+}
 
 const SECRET_REF = /^(?:Bearer )?\$secret:[\w.-]+\/[\w.-]+$/;
 const ACCESS_KEY = /(token|password|passwd|secret|api[-_]?key|authorization|auth)/i;
@@ -131,7 +156,16 @@ function levelOverride() {
   return { base: opt.level === 'team' ? `team-${opt.team}` : opt.level, level: opt.level };
 }
 
+// Уровень и команда известны из аргументов и одного снимка ветки: правила спрашивают их
+// много раз за проход, а за вопросом стоит `rev-parse`, иногда дерево `origin/...` и чтение
+// настроек. Пересчёт давал бы разные ответы внутри одной проверки, если ветку переключат.
+let branchCache;
 function branchInfo() {
+  if (branchCache === undefined) branchCache = computeBranchInfo();
+  return branchCache;
+}
+
+function computeBranchInfo() {
   const raw = git(['rev-parse', '--abbrev-ref', 'HEAD'], ROOT);
   const own = levelOverride();
   const { branch, base, promote } = own
@@ -443,7 +477,22 @@ const isTodo = (v) => /^TODO(?::|$)/i.test(String(v));
 const adapterName = (ref) => String(ref).trim().replace(/^adapters\//, '').replace(/\/ADAPTER\.md$/, '');
 const adapterFile = (ref) => path.join(ROOT, 'adapters', adapterName(ref), 'ADAPTER.md');
 
-// Имена MCP-серверов из настроек: по ним проверяется mcpServer в записях конфига.
+// Справочник алиасов систем и карта привязок: по ним проверяется mcpServer в записях конфига.
+// Проектный .gigacode/settings.json нужен только тому имени, которое разрешилось в секцию поставки.
+function serviceBinding(mcpServer, level = null) {
+  const j = currentConfig();
+  if (!j) return null;
+  try { return require('../config/config').resolveService(j, String(mcpServer), undefined, { level }); } catch (error) { return { error: error.message }; }
+}
+
+let configCache;
+function currentConfig(){
+ if(configCache!==undefined)return configCache;
+ try{configCache=require('../config/config').loadConfig(ROOT);}catch(error){E('настройки',path.join(ROOT,'config'),0,error.message);configCache=null;}
+ return configCache;
+}
+
+// Имена секций клиента: нужны, чтобы отличить «привязан к секции поставки» от «привязан лично».
 let serversCache;
 function declaredServers() {
   if (serversCache !== undefined) return serversCache;
@@ -454,13 +503,6 @@ function declaredServers() {
   const servers = j && j.mcpServers && typeof j.mcpServers === 'object' ? Object.keys(j.mcpServers) : [];
   serversCache = servers.length ? new Set(servers) : null;
   return serversCache;
-}
-
-let configCache;
-function currentConfig(){
- if(configCache!==undefined)return configCache;
- try{configCache=require('../config/config').loadConfig(ROOT);}catch(error){E('настройки',path.join(ROOT,'config'),0,error.message);configCache=null;}
- return configCache;
 }
 
 function ruleSources() {
@@ -485,9 +527,16 @@ function ruleSources() {
       E('настройки команды', file, 0, `${at}: kind — тип системы (jira, bitbucket-server), а не описание`);
     }
     if (!s.mcpServer) E('настройки команды', file, 0, `${at}: нет mcpServer`);
-    // Имя сервера должно быть объявлено в настройках: mcp__<mcpServer>__<имя> иначе не разрешится.
-    else if (!isTodo(s.mcpServer) && declaredServers() && !declaredServers().has(String(s.mcpServer))) {
-      W('настройки команды', file, 0, `${at}: mcpServer «${s.mcpServer}» не объявлен в .gigacode/settings.json — инструменты mcp__${s.mcpServer}__* не разрешатся`);
+    // Значение mcpServer — алиас из mcpServersAlias или имя поднятого сервера. Алиас резолвится
+    // настройкой и переносим; имя сервера действует только там, где такой сервер поднят.
+    else if (!isTodo(s.mcpServer)) {
+      const level = j.origins?.[s.id] || null;
+      const binding = serviceBinding(s.mcpServer, level), settingsServers = declaredServers();
+      if (binding && binding.error) E('настройки команды', file, 0, `${at}: ${binding.error}`);
+      else if (binding && binding.literal) W('настройки команды', file, 0, `${at}: «${binding.server}» — имя поднятого сервера${level ? ' в config/' + level : ''}, а не алиас: на другой машине он может отсутствовать${require('../config/config').similarAliases(String(s.mcpServer), Object.keys(j.mcpServersAlias || {}))}; надёжнее алиас, а имя сервера оставить в mcpNames`);
+      else if (binding && binding.source === 'defaultServer' && !(settingsServers && settingsServers.has(binding.server))) {
+        W('настройки команды', file, 0, `${at}: секция поставки «${binding.server}» для ${binding.service} не объявлена в .gigacode/settings.json — инструменты mcp__<имя>__* не разрешатся`);
+      }
     }
   });
   walkStrings(j, (k, v, trail) => {
@@ -541,10 +590,12 @@ function ruleSecrets() {
         walk(full);
         continue;
       }
-      if (n.startsWith('.env')) { E('секреты', full, 0, 'файл доступов в репозитории: доступом заведует клиент, в проекте его нет'); continue; }
+      // Поставляемый сервер — сторонний архив с шаблонами доступов (.env.example) внутри;
+      // свои значения человек кладёт в хранилище клиента, а не в такой файл.
+      if (n.startsWith('.env') && !/^\.gigacode\/mcp\//.test(rel)) { E('секреты', full, 0, 'файл доступов в репозитории: доступом заведует клиент, в проекте его нет'); continue; }
       if (!/\.(md|json|js|sh|ya?ml|txt)$/i.test(n) || SECRET_SCAN_SKIP.has(rel)) continue;
-      let text;
-      try { text = read(full); } catch (e) { continue; }
+      const text = fileText(full);
+      if (text === null) continue;
       for (const { re, label } of TOKEN_PATTERNS) {
         if (re.test(text)) E('секреты', full, 0, `${label} — значений доступа в репозитории быть не должно`);
       }
@@ -555,6 +606,54 @@ function ruleSecrets() {
 }
 
 function ruleTeam() { currentConfig(); }
+
+// ---------- имена поднятых серверов ----------
+// Поднятый сервер — свойство машины человека: в определении на него ссылаются алиасом из
+// mcpServersAlias, а имя сервера живёт в defaultServer, картах mcpNames и секциях клиента.
+// Литеральное имя определения работает только у того, у кого сервер называется так же, поэтому
+// предпроверка ищет такие имена заранее. Алиасы (суффикс -alias) именами серверов не считаются:
+// они как раз и должны встречаться в определениях свободно.
+function ruleServerNames() {
+  const scan=['processes','actions','adapters','.gigacode/skills','.gigacode/references'];
+  // Скилл установки — разрешённое место: он и называет секции, которые человек заводит сам.
+  const allowed=['.gigacode/skills/rk-install-local-mcp'];
+  // Словарь правила — только переносимые имена: секции поставки из справочника и значения
+  // mcpNames. Имена секций этой машины в словарь не входят: проверка давала бы разные результаты
+  // на разных машинах (личная секция вида `jira` предупреждала бы на каждом упоминании слова в
+  // общих файлах), а литералы чужих личных серверов всё равно оставались бы невидимыми. Форма
+  // вызова `mcp__<имя>__` ловится и без словаря — она однозначна.
+  const shared=new Set();
+  const j=currentConfig();
+  for(const entry of Object.values(j?.mcpServersAlias||{}))if(entry.defaultServer)shared.add(entry.defaultServer);
+  for(const binding of Object.values(j?.mcpNames||{}))if(binding.server)shared.add(binding.server);
+  const pattern=shared.size?new RegExp('(?<![A-Za-z0-9._-])(?:'+[...shared].sort((a,b)=>b.length-a.length).map(name=>name.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')).join('|')+')(?![A-Za-z0-9._-])','g'):null;
+  const literal=(row)=>{
+    const tool=[...row.matchAll(/mcp__([A-Za-z0-9][A-Za-z0-9._-]*)__/g)].map(match=>match[1]);
+    // Одно сканирование алтернативой вместо разбиения строки на все идентификаторы: имена ищутся
+    // по списку, остальные слова строки не перебираются.
+    const named=pattern?[...row.matchAll(pattern)].map(match=>match[0]):[];
+    return [...new Set([...tool,...named])];
+  };
+  const walk=(dir)=>{
+    for(const name of ls(dir)){
+      const full=path.join(dir,name),rel=path.relative(ROOT,full).split(path.sep).join('/');
+      if(isDir(full)){walk(full);continue;}
+      if(!/\.(md|js|json|txt)$/i.test(name))continue;
+      if(allowed.some(folder=>rel===folder||rel.startsWith(folder+'/')))continue;
+      const rowList=fileLines(full);
+      if(rowList===null)continue;
+      rowList.forEach((row,index)=>{
+        for(const server of literal(row))W('имена серверов',full,index+1,`имя поднятого сервера «${server}» (${rel}): ссылайтесь алиасом из mcpServersAlias, а имя сервера оставьте в mcpNames или параметре шага`);
+      });
+    }
+  };
+  for(const dir of scan)if(isDir(path.join(ROOT,dir)))walk(path.join(ROOT,dir));
+  if(exists(path.join(ROOT,'GIGACODE.md'))){
+    (fileLines(path.join(ROOT,'GIGACODE.md'))||[]).forEach((row,index)=>{
+      for(const server of literal(row.replace(/`mcp__<имя>__[^`]*`/g,'')))W('имена серверов',path.join(ROOT,'GIGACODE.md'),index+1,`имя поднятого сервера «${server}»: в общих инструкциях — только алиас из mcpServersAlias`);
+    });
+  }
+}
 
 // ---------- подключения из настроек команды ----------
 
@@ -576,6 +675,9 @@ function ruleConnections() {
     if (!ref) { W('настройки команды', file, 0, `у записи «${s.id}» не задан adapter`); continue; }
     if (isTodo(ref) || isTodo(adapterName(ref))) continue;
     if (!exists(adapterFile(ref))) E('настройки команды', file, 0, `подключение adapters/${adapterName(ref)}/ADAPTER.md для «${s.id}» не найдено`);
+    // Номер поля даёт инсталляция, и блок taskFields больше не читается. Удалять его сразу нельзя:
+    // чужие уровни ещё просят taskFields.<роль> в configFields запроса. Поэтому — предупреждение.
+    if (s.taskFields && typeof s.taskFields === 'object') W('настройки команды', file, 0, `запись «${s.id}» хранит блок taskFields: номер поля больше не берётся из настроек, удалят его после перевода запросов на список ролей в шапке`);
   }
   for(const [slot,collection]of [['taskStore','taskStores'],['codeStore','codeStores']]){
     const id=j.defaults?.[slot];if(id&&!j[collection].some(entry=>entry.id===id))E('настройки',file,0,`defaults.${slot}: неизвестный id ${id}`);
@@ -812,8 +914,18 @@ function ruleProcessValues() {
       const slots=asList(action.consumes?.params);
       if(!Array.isArray(req.config)||!req.config.length){E('значения',file,0,'requires.config не объявлен для сетевого шага');continue;}
       try{
-        const selectedConfig=require('../config/config').loadConfig(ROOT,req.config),effective=require('../entities/process-dependencies').stepParams(model.data.params,step,overrides,{},action.defaults),fields=require('../config/config').requiredFields(ROOT,name,effective);
-        for(const slot of ['taskStore','codeStore'].filter(slot=>slots.includes(slot)))require('../config/config').resolveStore(ROOT,selectedConfig,slot,effective[slot],fields);
+        const selectedConfig=require('../config/config').loadConfig(ROOT,req.config),effective=require('../entities/process-dependencies').stepParams(model.data.params,step,overrides,{},action.defaults);
+        const storeSlot=['taskStore','codeStore'].find(slot=>slots.includes(slot));
+        // Шаг может не называть подключение: его выбирают defaults настройки, и привязка роли к
+        // инсталляции считается именно по этой выбранной записи.
+        const storeId=effective[storeSlot]||selectedConfig.defaults?.[storeSlot];
+        const fields=require('../config/config').requiredFields(ROOT,name,effective,{instance:require('../config/config').instanceRef(selectedConfig,storeSlot||'taskStore',storeId)});
+        // Прежняя форма объявления поля в запросе больше ничего не требует от записи подключения:
+        // номер поля даёт инсталляция. Поэтому пути taskFields.<роль> — предупреждение о переводе
+        // запроса, а не требование заполнить блок, который владелец вправе удалить в любом порядке.
+        const declared=require('../config/config').querySpec(ROOT,name,effective);
+        for(const field of declared.legacy)W('значения',file,step.ln,`${field}: номер поля больше не берётся из настроек — переведи запрос на список taskFields в своей шапке, а блок taskFields удалит владелец записи подключения`);
+        for(const slot of ['taskStore','codeStore'].filter(slot=>slots.includes(slot)))require('../config/config').resolveStore(ROOT,selectedConfig,slot,effective[slot],fields,effective[slot+'McpServer'],declared.roles.length>0);
       }catch(error){E('значения',file,0,error.message);}
 
     }
@@ -858,6 +970,37 @@ function ruleProcessFiles() {
   }
 }
 
+// Свидетельство публикации протухало молча: правка определения после publish не меняла итога
+// проверки, хотя предпусковой гейт такой процесс уже не допускает. Пригодность считаем тем же
+// предикатом, что и допуск, — проверка и запуск не могут разойтись; разошедшиеся файлы перечисляем
+// отдельно, чтобы было понятно, что именно переподписывать. Уровень — предупреждение: протухшее
+// свидетельство само по себе ничего не ломает до start, который на нём и остановится.
+function rulePublication() {
+  const { hash } = require('../runtime/run-storage');
+  const { validReceipt, current } = require('../entities/process-release');
+  for (const base of ls(path.join(ROOT, 'processes'))) {
+    const folder = path.join(ROOT, 'processes', base);
+    if (!isDir(folder) || !NAME.test(base)) continue;
+    const file = path.join(folder, 'publication.json');
+    if (!exists(file)) continue;
+    let receipt = null;
+    try { receipt = JSON.parse(read(file)); } catch { W('публикация', file, 0, 'свидетельство публикации не читается как JSON: предпусковой допуск процесс не примет — выполни definition validate/test/publish'); continue; }
+    if (current(ROOT, receipt, base)) continue;
+    if (!validReceipt(receipt, base)) {
+      W('публикация', file, 0, receipt && receipt.process && receipt.process !== base
+        ? `свидетельство публикации выпущено для другого процесса (${receipt.process}): предпусковой допуск его не примет — выполни definition validate/test/publish`
+        : 'свидетельство публикации не является действующим для этого процесса: предпусковой допуск его не примет — выполни definition validate/test/publish');
+      continue;
+    }
+    const stale = Object.entries(receipt.files).filter(([rel, digest]) => {
+      try { return hash(fs.readFileSync(path.join(ROOT, ...rel.split('/')))) !== digest; } catch { return true; }
+    });
+    if (!stale.length) continue;
+    const shown = stale.slice(0, 5).map(([rel]) => rel).join(', ') + (stale.length > 5 ? ' …' : '');
+    W('публикация', file, 0, `свидетельство публикации протухло: после публикации изменилось файлов ${stale.length}: ${shown} — выполни definition validate/test/publish`);
+  }
+}
+
 // ---------- запуск ----------
 
 const RULES = {
@@ -872,11 +1015,13 @@ const RULES = {
   settings: ruleSettings,
   secrets: ruleSecrets,
   team: ruleTeam,
+  servers: ruleServerNames,
   connections: ruleConnections,
   context: ruleContext,
   outputs: ruleOutputs,
   history: ruleHistory,
   values: ruleProcessValues,
+  publication: rulePublication,
 };
 
 // Предпусковая проверка требует имя процесса: «проверить все поля сразу» заблокировало бы

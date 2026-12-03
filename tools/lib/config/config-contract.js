@@ -14,6 +14,13 @@ module.exports={
           2
         ]
       },
+      "mcpNames": {
+        "type": "object",
+        "additionalProperties": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
       "taskStores": {
         "type": "array",
         "items": {
@@ -141,6 +148,13 @@ module.exports={
         "enum": [
           2
         ]
+      },
+      "mcpNames": {
+        "type": "object",
+        "additionalProperties": {
+          "type": "string",
+          "minLength": 1
+        }
       },
       "taskStores": {
         "type": "array",
@@ -328,6 +342,33 @@ module.exports={
           }
         },
         "additionalProperties": false
+      },
+      "mcpServersAlias": {
+        "type": "object",
+        "additionalProperties": {
+          "type": "object",
+          "required": [
+            "displayName",
+            "description"
+          ],
+          "properties": {
+            "displayName": {
+              "type": "string",
+              "minLength": 1
+            },
+            "description": {
+              "type": "string",
+              "minLength": 1
+            },
+            "defaultServer": {
+              "anyOf": [
+                { "type": "string", "minLength": 1 },
+                { "type": "null" }
+              ]
+            }
+          },
+          "additionalProperties": false
+        }
       }
     },
     "additionalProperties": false

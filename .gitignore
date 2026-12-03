@@ -39,3 +39,5 @@ Thumbs.db
 # Локальные MCP
 .gigacode/mcp/*
 !.gigacode/mcp/localmcp.bundle
+# Опись архива — текст без значений доступов, ведётся вместе с репозиторием
+!.gigacode/mcp/BUNDLE.md

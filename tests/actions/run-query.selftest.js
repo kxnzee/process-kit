@@ -35,4 +35,22 @@ try {
     assert.throws(()=>queryFile(tmp,'my-report','processes/my-report/queries/../../escape.md'));
     assert.throws(()=>queryFile(tmp,'team-a-report','processes/team-b-report/queries/select.md'));
   });
+  check('demo не читает список полей и не требует настройки подключения, но роль сверяет', () => {
+    const runQuery=require('../../actions/run-query/runtime');
+    const base={cwd:tmp,mode:'demo',actionName:'run-query',processName:'sdd-stories-report'};
+    const params={queryFile:'processes/sdd-stories-report/queries/stories.md',parameters:{}};
+    assert.ok(!fs.existsSync(path.join(tmp,'config','team','config.json')));
+    assert.equal(runQuery.prepare({...base,params}).queryFile,params.queryFile);
+    const topic='context/master/jira-instances/CONTEXT.md';
+    const original=fs.readFileSync(path.join(tmp,topic),'utf8');
+    write(topic,original.replace(/^\| `ke`.*$/gm,''));
+    try{assert.throws(()=>runQuery.prepare({...base,params}),/роли полей ke/);}finally{write(topic,original);}
+  });
+  check('живой и локальный режимы не исполняются рантайком: сеть остаётся за агентским чтением адаптера', () => {
+    const runQuery=require('../../actions/run-query/runtime');
+    assert.equal(runQuery.canExecute({mode:'demo'}),true);
+    assert.equal(runQuery.canExecute({mode:'local'}),false);
+    assert.equal(runQuery.canExecute({mode:'live'}),false);
+    assert.throws(()=>runQuery.execute({cwd:tmp,mode:'local',params:{}}),/требует чтения MCP/);
+  });
 } finally { ctx.close(); }

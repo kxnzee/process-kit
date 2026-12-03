@@ -57,6 +57,8 @@ function scaffold(cwd, spec) {
       fs.closeSync(fd);
     }
   } catch (error) {
+    // Cleanup runs only after a successful openSync; a concurrent swap of a parent
+    // directory after the path check is not covered here.
     if (fd !== undefined) fs.rmSync(definition, { force: true });
     try { fs.rmdirSync(target); } catch { /* Не удаляем чужие файлы из занятой папки. */ }
     throw error;

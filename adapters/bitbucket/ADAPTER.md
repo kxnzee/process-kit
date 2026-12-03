@@ -9,13 +9,16 @@
 ## Операции
 
 MCP-сервер берётся из `codeStores[].mcpServer` выбранного подключения. Разрешённые
-настройки читает `tools/lib/config/config.js`; имя сервера задаётся при настройке подключения. Вызовы строятся от этого имени:
-`mcp__<mcpServer>__<имя>`; при `mcpServer = bitbucket-code` выходит `mcp__bitbucket-code__<имя>`.
+настройки читает `tools/lib/config/config.js`; запись конфига указывает **алиас**
+системы из `mcpServersAlias` в `config/master/config.json`, а какой поднятый сервер ему
+отвечает, решают `mcpNames` личной и командной настройки, затем `defaultServer`.
+На один прогон сервер переопределяется параметром `codeStoreMcpServer`.
+Вызовы строятся от разрешённого имени сервера:
+`mcp__<mcpServer>__<имя>`; конкретную привязку на этой машине печатает `node tools/kit.js access`.
 
 Если инструмент не объявлен — загрузить через `tool_search`
-(`select:mcp__<mcpServer>__bitbucket_list_pull_requests,...`, например
-`select:mcp__bitbucket-code__bitbucket_list_pull_requests`). Сервера нет в сессии —
-остановиться и сообщить; клонировать репозиторий вместо API **запрещено**.
+(`select:mcp__<mcpServer>__bitbucket_list_pull_requests` — имя сервера разрешено по справочнику).
+Сервера нет в сессии — остановиться и сообщить; клонировать репозиторий вместо API **запрещено**.
 
 | Capability | Инструмент | Зачем |
 |---|---|---|

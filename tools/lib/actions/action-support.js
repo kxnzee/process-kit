@@ -23,6 +23,12 @@ function source(ctx,slot){
  }
  if(ctx.mode!=='demo'&&!ctx.preflight)require('../config/config').selectedStore(config,slot,params[slot]);
  require('./query-file').queryFile(ctx.cwd,ctx.processName,params.queryFile);
+ // Гейт ролей работает при любом режиме: он не обращается в сеть, а сверяет, что роль поля
+ // подтверждена чтением списка полей в теме контекста. Инстанс известен только вне demo — там нет
+ // выбранной записи подключения, поэтому роль сверяется только по факту подтверждения.
+ let instance=null;
+ if(ctx.mode!=='demo')instance=require('../config/config').instanceRef(config,slot,params[slot]);
+ require('../config/config').requireQueryRoles(ctx.cwd,ctx.processName,params,{instance});
  const input={queryFile:params.queryFile,[slot]:params[slot]||(ctx.mode==='demo'?'demo':ctx.preflight?'preflight':undefined),parameters:params.parameters,...(params.dataFile?{dataFile:params.dataFile}:{})};
  validateValue(loadContract(ctx.cwd,`actions/${ctx.actionName}/contracts/input.json`),input);return params;
 }

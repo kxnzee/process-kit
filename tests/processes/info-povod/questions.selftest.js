@@ -5,6 +5,7 @@ const { fs, path, assert, cwd, source, check, close } = (() => {
 })();
 const rules = require('../../../processes/info-povod/rules/info-povod');
 const form = require('../../../processes/info-povod/renderers/report');
+const journal = require('../../../tools/lib/runtime/run-journal');
 const { validateValue, loadContract } = require('../../../tools/lib/contracts/value-contract');
 
 const PROCESS = 'info-povod';
@@ -132,5 +133,12 @@ try {
     const broken = structuredClone(data);
     broken.questions[0].cause = 'perhaps';
     assert.throws(() => form.render(broken), /Неизвестная причина вопроса у/);
+  });
+
+  check('пропуск даты прогона останавливает запуск до старта, а не в расчёте', () => {
+    const base = { process: PROCESS, mode: 'demo', definitionTest: true, params: { methodologyCheck: 'no', dataFile: `processes/${PROCESS}/fixture.json` } };
+    for (const runDate of ['', 'today', '28.11.2026', '2026-02-30']) {
+      assert.throws(() => journal.start(cwd, { ...base, params: { ...base.params, runDate } }), /runDate/);
+    }
   });
 } finally { close(); }

@@ -23,7 +23,7 @@ function validateDefinition(cwd,name,stack=[],ruleChecks=[]){
  if(!d.example&&!(Array.isArray(d.examples)&&d.examples.length))add('нет example/examples',fieldLine('example'));
  if(d.params!==undefined&&(!d.params||typeof d.params!=='object'||Array.isArray(d.params)))add('params: нужен объект',fieldLine('params'));
  if(d.runtimeInputs!==undefined&&(!Array.isArray(d.runtimeInputs)||new Set(d.runtimeInputs).size!==d.runtimeInputs.length||d.runtimeInputs.some(key=>typeof key!=='string'||!Object.hasOwn(d.params||{},key))))add('runtimeInputs: нужен список уникальных имён из params',fieldLine('runtimeInputs'));
- if(d.publication!==undefined&&d.publication!=='required')add('publication: допускается только required; legacy нужно перевести через validate/test/publish',fieldLine('publication'));
+ if(d.publication!==undefined&&d.publication!=='required')add('publication: допускается только required; legacy нужно перевести через definition publish',fieldLine('publication'));
  if(d.branchRule!==undefined&&!/^rules\/[a-z0-9][a-z0-9.-]*\.js$/.test(d.branchRule))add('branchRule: нужен JS-файл в rules/ процесса',fieldLine('branchRule'));
  capture(()=>require('./entities').declarations(cwd,name,model),fieldLine('requires'));
  if(Array.isArray(d.requires?.context))for(const level of d.requires.context)capture(()=>require('./context').contextLevel(cwd,name,level),fieldLine('requires'));

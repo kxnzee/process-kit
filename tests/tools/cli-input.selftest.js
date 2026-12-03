@@ -46,10 +46,10 @@ try{
   write('processes/cli-input-test/PROCESS.md',fs.readFileSync(path.join(tmp,'processes/example/PROCESS.md'),'utf8').replace('name: example','name: cli-input-test'));
   const params={to:'test@example.invalid',subject:'CLI'};
   stdin(['definition','validate'],{process:'cli-input-test',mode:'local',params});
-  assert.equal(call(['definition','publish','--process','cli-input-test']).status,1);
+  assert.equal(ok(['definition','publish','--process','cli-input-test']).scope,'definition');
   const started=stdin(['run','start'],{process:'cli-input-test',mode:'local',definitionTest:true,inputText:text,params});
   const b=ok(['run','begin','--output',started.output,'--step','edit']);stdin(['run','save'],{...b.save,content:text});ok(['run','execute','--output',started.output,'--step','draft']);ok(['run','finish','--output',started.output,'--result-name','письмо.md']);
-  assert.equal(ok(['definition','test','--process','cli-input-test','--output',started.output]).status,'tested');
+  assert.equal(ok(['definition','test','--process','cli-input-test','--output',started.output]).scope,'local/demo');
   assert.equal(ok(['definition','publish','--process','cli-input-test']).status,'published');
   const normal=stdin(['run','start'],{process:'cli-input-test',mode:'local',inputText:text,params});assert.equal(normal.state.status,'running');unkeyedOutput=normal.output;
  });

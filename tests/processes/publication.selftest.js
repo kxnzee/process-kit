@@ -6,10 +6,10 @@ try{
  // The public GigaCode seam requires a real personal scope for private definitions.
  require('node:child_process').execFileSync('git',['init','-b','my'],{cwd:tmp,stdio:'ignore'});
  write('config/my/config.json',JSON.stringify({schemaVersion:2,teamId:null,profile:{name:'Test',email:'test@example.invalid'},storage:{mode:'local'},taskStores:[],codeStores:[],defaults:{},preferences:{}}));
- check('definitionTest does not bypass act approval in local/demo or permit publication of incomplete runs',()=>{
+ check('definitionTest does not bypass act approval in local/demo and incomplete runs cannot certify route coverage',()=>{
   fs.cpSync(path.join(tmp,'actions/example'),path.join(tmp,'actions/my-publication-act'),{recursive:true});
   const file=path.join(tmp,'actions/my-publication-act/ACTION.md');
-  fs.writeFileSync(file,fs.readFileSync(file,'utf8').replace('name: example','name: my-publication-act').replace('kind: transform','kind: act'));
+  fs.writeFileSync(file,fs.readFileSync(file,'utf8').replace('name: example','name: my-publication-act').replace('kind: transform','kind: act').replace('adapter: none','adapter: jira'));
   write('processes/my-publication-act/PROCESS.md','---\nname: my-publication-act\nversion: 1.0.0\narea: test\nstatus: действует\npublication: required\ndescription: Definition approval regression\nexample: test\nentry: write\nparams:\n  text: receipt\n  rule: default\n---\n## Шаги\n### write\n- действие: my-publication-act\n- артефакт: receipt\n- следующий: end\n');
   assert.equal(lifecycle(tmp,'validate',{process:'my-publication-act'}).status,'validated');
   const integration=require('../../tools/lib/integrations/gigacode-run');
@@ -19,7 +19,11 @@ try{
    assert.throws(()=>integration.run(tmp,'begin',card.spec),/Нет доверенного канала verifyApproval/);
    assert.throws(()=>lifecycle(tmp,'test',{process:'my-publication-act',outputs:[output]}),/Требуется завершённый/);
   }
-  assert.throws(()=>lifecycle(tmp,'publish',{process:'my-publication-act'}),/Сначала definition test/);
+  const spec={process:'my-publication-act'};
+  assert.equal(lifecycle(tmp,'publish',spec).scope,'definition');
+  assert.equal(lifecycle(tmp,'validate',spec).status,'published');
+  const {output}=integration.run(tmp,'start',{...spec,mode:'live'});
+  assert.equal(integration.run(tmp,'next',{output}).operation,'approval-required');
  });
  for(const process of ['example','sdd-stories-report','info-povod'])check(`${process}: validate, every branch, publish and normal run`,()=>{
   const published=publishDefinition(tmp,process);
@@ -46,7 +50,7 @@ try{
    // Предупреждение, не ошибка: правка определения не ломает установку, а start всё равно остановит процесс.
    assert.equal(after[0].level,'W');
    assert.match(after[0].msg,/изменилось файлов 1: actions\/edit-text\/ACTION\.md/);
-   assert.match(after[0].msg,/definition validate\/test\/publish/);
+   assert.match(after[0].msg,/definition publish/);
   }finally{fs.writeFileSync(file,original);}
   assert.deepEqual(own(),[]);
  });

@@ -48,4 +48,4 @@ if(require.main===module){try{
  if(!commands.includes(command))throw new Error(usage);
  const {spec,full}=require('../core/cli-spec').readSpec(args,{usage,allowFull:true,flags:{'--output':'output','--step':'step','--attempt-id':'attemptId','--result-name':'resultName'}});
  const response=run(root(),command,spec);console.log(JSON.stringify(full?response:controller.brief(command,response),null,full?2:undefined));
-}catch(error){console.error(error.message);if(error.summaryFile)console.error('Итог: '+error.summaryFile);process.exitCode=1;}}
+}catch(error){console.error(error.message);if(error.recovery)console.error(JSON.stringify({recovery:error.recovery}));if(error.summaryFile)console.error('Итог: '+error.summaryFile);process.exitCode=1;}}

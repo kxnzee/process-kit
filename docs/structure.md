@@ -100,6 +100,7 @@ $ git ls-remote origin team-urmepk
 │                                  инструкции и копируемые примеры — у владельцев сущностей
 ├── .history/                        в .gitignore
 │   ├── runs.jsonl                   память помощника, не чистится
+│   ├── rk-agent-improvement/        журнал и служебное состояние скилла по профилям GigaCode
 │   └── cache/                       можно удалить в любой момент
 └── outputs/                         в .gitignore; см. docs/architecture.md
 ```

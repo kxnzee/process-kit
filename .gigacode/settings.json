@@ -69,5 +69,87 @@
       "trust": false
     }
   },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "^(CronCreate|cron_create|CronList|cron_list)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node .gigacode/skills/rk-agent-improvement/scripts/hook.cjs",
+            "timeout": 2000
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "^(CronCreate|cron_create|CronList|cron_list|CronDelete|cron_delete)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node .gigacode/skills/rk-agent-improvement/scripts/hook.cjs",
+            "timeout": 2000
+          }
+        ]
+      }
+    ],
+    "SessionStart": [
+      {
+        "matcher": "startup|clear",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node .gigacode/skills/rk-agent-improvement/scripts/hook.cjs",
+            "timeout": 2000
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node .gigacode/skills/rk-agent-improvement/scripts/hook.cjs",
+            "timeout": 2000
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node .gigacode/skills/rk-agent-improvement/scripts/hook.cjs",
+            "timeout": 2000
+          }
+        ]
+      }
+    ],
+    "StopFailure": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node .gigacode/skills/rk-agent-improvement/scripts/hook.cjs",
+            "timeout": 2000
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node .gigacode/skills/rk-agent-improvement/scripts/hook.cjs",
+            "timeout": 2000
+          }
+        ]
+      }
+    ]
+  },
   "$version": 4
 }

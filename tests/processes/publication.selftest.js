@@ -1,5 +1,5 @@
 'use strict';
-const ctx=require('../fixture')(),{fs,path,assert,tmp,check,write}=ctx;
+const ctx=require('../fixture')(),{fs,path,assert,tmp,source,check,write}=ctx;
 const {publishDefinition}=require('./publication-helpers');
 const journal=require('../../tools/lib/runtime/run-journal'),{lifecycle}=require('../../tools/lib/entities/process-release');
 try{
@@ -33,6 +33,22 @@ try{
   assert.equal(receipt.schemaVersion,2);assert.ok(!('outputs'in receipt));assert.ok(!('updated'in receipt));
   assert.equal(publishDefinition(tmp,'example').receipt.status,'published');
   assert.equal(fs.readFileSync(file,'utf8'),before);
+ });
+ check('правка опубликованного определения видна проверке предупреждением, а не молчаливым расхождением',()=>{
+  const {spawnSync}=require('node:child_process');
+  const own=()=>{const report=JSON.parse(spawnSync(process.execPath,[path.join(source,'tools/lib/validation/validate.js'),'--root',tmp,'--only','publication','--json'],{encoding:'utf8'}).stdout);return report.issues.filter(row=>row.file==='processes/example/publication.json');};
+  const file=path.join(tmp,'actions/edit-text/ACTION.md'),original=fs.readFileSync(file,'utf8');
+  assert.deepEqual(own(),[]);
+  try{
+   fs.writeFileSync(file,`${original}\nПравка после публикации.\n`);
+   const after=own();
+   assert.equal(after.length,1);
+   // Предупреждение, не ошибка: правка определения не ломает установку, а start всё равно остановит процесс.
+   assert.equal(after[0].level,'W');
+   assert.match(after[0].msg,/изменилось файлов 1: actions\/edit-text\/ACTION\.md/);
+   assert.match(after[0].msg,/definition validate\/test\/publish/);
+  }finally{fs.writeFileSync(file,original);}
+  assert.deepEqual(own(),[]);
  });
  check('correct v1 receipts stay admissible, while stray v2 fields do not become valid evidence',()=>{
   const file=path.join(tmp,'processes/example/publication.json'),portable=JSON.parse(fs.readFileSync(file,'utf8'));

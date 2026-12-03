@@ -166,7 +166,8 @@ function dependencies(cwd,name,params={},mode='local',extras=[],overrides=params
    if(mode==='live'&&meta.kind!=='transform')for(const slot of ['taskStore','codeStore'])if(meta.consumes.params.includes(slot)){
     if(!config)throw new Error('requires.config не объявлен для сетевого шага');
     const fields=require('../config/config').requiredFields(cwd,process,effective);
-    const selected=require('../config/config').resolveStore(cwd,config,slot,effective[slot],fields);include(selected.adapterFile);
+    const roles=require('../config/config').querySpec(cwd,process,effective).roles;
+    const selected=require('../config/config').resolveStore(cwd,config,slot,effective[slot],fields,effective[slot+'McpServer'],roles.length>0);include(selected.adapterFile);
    }
   }
   visiting.delete(process);

@@ -26,7 +26,6 @@ params:
   endDate: today
   label: SDD
   watchPath: openspec/changes
-  keField: customfield_18300
   statusesAccepted: IFT, Ready for UAT, Done, Resolved
   taskQueryFile: processes/sdd-stories-report/queries/stories.md
   codeQueryFile: processes/sdd-stories-report/queries/code-evidence.md
@@ -55,7 +54,10 @@ params:
 
 ## Вход и завершение
 
-Период, label, watchPath, keField и statusesAccepted — аргументы этого процесса.
+Период, label, watchPath и statusesAccepted — аргументы этого процесса. Поле «КЭ» аргументом
+не передаётся: запрос объявляет его ролью `ke`, имя поля роли даёт контекст `master`
+(тема `jira-instances`), а номер — чтение списка полей своей инсталляции, потому что в разных
+инсталляциях у одного поля разные но́мера.
 statusesAccepted задаёт статусы «тестирование и далее»: стори в другом текущем статусе
 из выборки выпадает. taskQueryFile и codeQueryFile задают независимые запросы,
 templateFile — общий отчёт; параметры конкретных функций передаются каждым шагом явно.
@@ -79,7 +81,7 @@ mail-draft как письмо.md, а отчёт sdd-report дополнител
 - действие: run-query
 - параметры:
   - `queryFile: {params.taskQueryFile}`
-  - `parameters: {"startDate":"{params.startDate}","endDate":"{params.endDate}","keField":"{params.keField}","statusesAccepted":"{params.statusesAccepted}"}`
+  - `parameters: {"startDate":"{params.startDate}","endDate":"{params.endDate}","statusesAccepted":"{params.statusesAccepted}"}`
 - артефакт: task-records
 - следующий: read-code
 

@@ -9,6 +9,7 @@
     "actions/edit-text/runtime.js": "d6fdd3aec26f6dce452c5722e072a27918d1418f55f2163d3f852898e859761c",
     "actions/prepare-mail-draft/ACTION.md": "c9ee4bd3aa6434d28fd8b3392248d5fdd59d9c543473942931a79eb0b475a3fa",
     "actions/prepare-mail-draft/runtime.js": "c34a4202d9d73241420f8d4146b94c5f520c681a593a0ac4a668739b6fbcb0a6",
+    "context/master/jira-instances/CONTEXT.md": "9a75018a35f7c268b5ab1d46385593706c7ff2ffd90a93bd2f1b2c93d651bdaa",
     "context/master/writing-style/CONTEXT.md": "b898810238830e75c766e70a96bef34366abac74296a455f907ce471abf0da03",
     "processes/example/PROCESS.md": "2116169729557cedaad906ea63ed90d5cac9e0db4b4c1ad4733933680538f0d3"
   }

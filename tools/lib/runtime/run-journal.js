@@ -44,6 +44,12 @@ function facts(artifacts){
  }
  return result;
 }
+// Требование отдельного агента процесс объявляет только списком params.agentSteps, а карточка —
+// единственный текст, который исполнитель читает в момент begin; без поля шаг теряется среди обычных.
+function isolatedStep(state,name){
+ const list=state.params?.agentSteps;
+ return(Array.isArray(list)?list:typeof list==='string'?list.split(/[,\s]+/).filter(Boolean):[]).includes(name);
+}
 // Компактный ответ CLI: снимок целостности (identity, хеши) и дубли параметров не печатаются —
 // целостность журнал сверяет по .run/state.json, а не по stdout. Полный ответ — run с --full.
 function brief(command,response){
@@ -94,6 +100,9 @@ function startNew(cwd,spec,environment={},request={}){
  if(!spec.definitionTest)require('../entities/process-release').assertPublishedTree(cwd,spec.process,params,spec.mode,overrides,[...files],dependencyOptions);
  const resolved=require('../entities/entities').manifest(cwd,spec.process,params,spec.mode,overrides,dependencyOptions),connections=resolved.connections;
  if(connections&&!connections.ready)throw new Error(connections.missing.map(item=>item.reason).join('; '));
+ // Список подключений лежит в поле connections результата разрешения: без .connections здесь
+ // оказывался объект, у него нет length, и привязка молча возвращала null на любом live-прогоне.
+ const access=accessBinding(cwd,spec.mode,connections?.connections);
  const snapshots={};for(const file of files){if(!/^(processes|actions|context|adapters|config|docs|tools)\//.test(file)&&!(environment.files||[]).includes(file))throw new Error('Недопустимый файл снимка');snapshots[file]=fingerprint(file,fs.readFileSync(inside(cwd,file)));}
  if(generatedInput)snapshots[generatedInput]=hash(spec.inputText);
  const state={schemaVersion:2,revision:0,sourceDescription:spec.inputText!==undefined?'переданный текст пользователя':'локальные файлы и артефакты процесса',last_step:0,last_step_name:'',next_step:model.entry,status:'running',params,updated:now(),artifacts:{},artifactHashes:{},recordedArtifacts:{},published:{},pending:null,cursorProcess:spec.process,stack:[],scopeParams:structuredClone(params),title:String(spec.title||model.data.title||model.data.description||spec.process).replace(/[\r\n]/g,' '),identity:{runId:crypto.randomUUID(),environmentFiles:environment.files||[],definitionTest:spec.definitionTest===true,process:spec.process,mode:spec.mode,date:spec.date,extraFiles:spec.files||[],overrides,params:structuredClone(params),hashAlgorithm:'sha256',files:snapshots}};
@@ -104,10 +113,27 @@ function startNew(cwd,spec,environment={},request={}){
  fs.mkdirSync(inside(cwd,'outputs'),{recursive:true});fs.mkdirSync(path.dirname(dir));fs.mkdirSync(dir);
  if(generatedInput){fs.mkdirSync(inside(dir,'inputs'));fs.writeFileSync(inside(dir,'inputs/input.md'),spec.inputText,{flag:'wx',mode:0o600});}
  if(request.identity)fs.writeFileSync(inside(dir,'start-request.json'),request.body,{flag:'wx',mode:0o600});
- storage.stage(dir,state,events);storage.restore(dir);project(cwd,output,state);storage.finish(dir);return {output,outputDir:path.dirname(dir),summaryFile:path.join(path.dirname(dir),'итог.md'),...(request.identity?{startRequestFile:inside(dir,'start-request.json')}:{}),state,connections,entities:resolved.entities,readFiles:resolved.readFiles,files:Object.keys(snapshots),note:'Используйте state.params как единственные эффективные параметры. Вы — исполнитель. Продолжайте через run next/execute до finish либо зафиксированного fail; preflight не завершает задачу.'};
+ storage.stage(dir,state,events);storage.restore(dir);project(cwd,output,state);storage.finish(dir);return {output,outputDir:path.dirname(dir),summaryFile:path.join(path.dirname(dir),'итог.md'),...(request.identity?{startRequestFile:inside(dir,'start-request.json')}:{}),state,connections,access,entities:resolved.entities,readFiles:resolved.readFiles,files:Object.keys(snapshots),note:'Используйте state.params как единственные эффективные параметры. Вы — исполнитель. Продолжайте через run next/execute до finish либо зафиксированного fail; preflight не завершает задачу.'};
 }
-function project(cwd,output,state,spec={},recover=false){
- summary(cwd,output,state,spec);
+// Привязка имени к поднятому серверу — это ещё не доступ: доступ подтверждает чтение
+// идентичности, записанное в .run/access.json. Сетевой шаг до такой записи не начинается.
+// У OneWork отдельного чтения идентичности нет: эталон поставки (about/instraction.html) называет
+// подтверждением готовности `grafinya_healthCheck`, поэтому берётся он, а не выдуманное имя.
+const ACCESS_READ={jira:'get_myself',confluence:'get_current_user',bitbucket:'bitbucket_get_me',mail:'get_current_user',meta:'get_current_user',onework:'grafinya_healthCheck'};
+// Чтение знает систему по алиасу. Без алиаса или без поднятого имени строку вызова не собрать:
+// заглушка в ней выглядела бы как инструмент, и исполнитель искал бы `mcp__null__…`.
+function identityRead(item){
+ const system=item.service?String(item.service).split('-')[0]:null;
+ if(!system||!item.server)return null;
+ return "mcp__"+item.server+"__"+(ACCESS_READ[system]||"<чтение идентичности этого подключения>");
+}
+function accessBinding(cwd,mode,connections){
+ // Локальный прогон не обращается к системам, демо идёт на данных файла.
+ if(!connections||!connections.length||mode!=="live")return null;
+ const list=connections.map(item=>({service:item.mcpService,server:item.mcpServer,source:item.mcpSource,literal:!!item.mcpLiteral,step:item.step}));
+ return {file:'.run/access.json',read:list.map(item=>({service:item.service,server:item.server,source:item.source,literal:item.literal,call:identityRead(item)})),note:"Перед первым сетевым шагом выполните указанное чтение идентичности и запишите ответ в .run/access.json (алиас, сервер, логин, адрес точки доступа, дата, уровень, источник). Без записи сетевой шаг считается незапущенным, а результат — неполученным. Строка call=null означает, что система или поднятое имя не определены: такое подключение называет человек, выполнять шаг по нему нельзя."};
+}
+function project(cwd,output,state,spec={},recover=false){ summary(cwd,output,state,spec);
  if(['completed','failed'].includes(state.status))updateHistory(cwd,{ts:state.updated,process:state.identity.process,режим:state.identity.mode,output,итог:(state.identity.definitionTest?'Проверочный прогон определения. ':'')+(state.identity.mode==='demo'?'Пробный прогон, ничего не отправлено. ':'')+(state.status==='completed'?'готово':'не получилось: '+(state.failure?.reason||'шаг остановлен')),outcome:state.status==='completed'?(state.last_artifact==='mail-draft'?'draft':'success'):'failed'},{recover});
 }
 function saveRequest(cwd,state,output){
@@ -167,8 +193,9 @@ function operationLocked(cwd,command,spec,environment={}){
    const meta=action(cwd,step.ref),config=require('../config/config'),connections=[];
    for(const slot of ['taskStore','codeStore'].filter(slot=>meta.consumes.params.includes(slot))){
     if(state.identity.mode==='demo'){connections.push({slot,id:params[slot]||'demo',mode:'demo'});continue;}
-    const selected=config.resolveStore(cwd,config.loadConfig(cwd,model.data.requires.config||[]),slot,params[slot],config.requiredFields(cwd,state.cursorProcess,params));
-    connections.push({slot,id:selected.id,adapterFile:selected.adapterFile,mcpServer:selected.mcpServer,settings:selected.settings});
+    const declared=config.querySpec(cwd,state.cursorProcess,params);
+    const selected=config.resolveStore(cwd,config.loadConfig(cwd,model.data.requires.config||[]),slot,params[slot],config.requiredFields(cwd,state.cursorProcess,params),params[slot+'McpServer'],declared.roles.length>0);
+    connections.push({slot,id:selected.id,adapterFile:selected.adapterFile,mcpService:selected.mcpService,mcpServer:selected.mcpServer,mcpSource:selected.mcpSource,mcpLiteral:selected.mcpLiteral,settings:selected.settings});
    }
    return trust.request(state,spec.output,'external-action',{step:step.name,action:step.ref,adapter:{declaration:meta.adapter,connections},params});
   }
@@ -189,8 +216,8 @@ function operationLocked(cwd,command,spec,environment={}){
    const meta=action(cwd,step.ref),params=state.pending?.params||stepParams(state.params,step,state.identity.overrides,Object.fromEntries(Object.entries(state.artifacts).map(([name,file])=>[name,path.relative(cwd,inside(dir,file))])),meta.defaults),context={cwd,processName:state.cursorProcess,actionName:step.ref,meta,params,mode:state.identity.mode};
    if(state.pending&&meta.kind==='act')return {...responsePaths,status:state.status,operation:'reconcile',action:step.ref,params:state.pending.params,readFiles:[`actions/${step.ref}/ACTION.md`],save:saveRequest(cwd,state,spec.output),effectRequest:effectRequest(),verificationAvailable:typeof environment.verifyEffect==='function',attemptId:state.pending.id,spec:{output:spec.output,step:step.name,attemptId:state.pending.id},instruction:'Исход внешнего действия неизвестен. Проверьте результат в системе; не повторяйте действие. Save требует adapter receipt, проверенный verifyEffect с outcome=applied. Retry разрешён только с проверенным outcome=not-applied. Заявления агента не разрешают повтор.'};
    if(meta.kind==='act'){const prepared=prepareAction(step,meta);return {...responsePaths,stepStatus:'blocked',status:state.status,operation:'approval-required',action:step.ref,params:prepared,approvalRequest:actionRequest(step,prepared),verificationAvailable:typeof environment.verifyApproval==='function',spec:{output:spec.output,step:step.name},instruction:'До begin требуется approval receipt доверенной интеграции, привязанный к этому запросу. Без verifyApproval внешнее действие заблокировано.'};}
-   const policy=require('../actions/action-runtime').runtime(cwd,step.ref,meta),automatic=meta.kind!=='act'&&typeof policy.execute==='function'&&(policy.canExecute?.(context)??true);
-   return {...responsePaths,status:state.status,operation:automatic?'execute':state.pending?'model':'begin',spec:{output:spec.output,step:step.name,...(state.pending?{attemptId:state.pending.id}:{})},action:step.ref,readFiles:[`actions/${step.ref}/ACTION.md`],params,save:{output:spec.output,step:step.name,...(state.pending?{attemptId:state.pending.id}:{}),artifact:step.artifact,extension:meta.contracts[Object.keys(meta.produces)[0]]==='text'?'md':'json',next:step.next},instruction:automatic?'Вызовите run execute с данным spec: штатная локальная функция рассчитает и сохранит результат.':'Вы исполняете рецепт ACTION.md. После begin подготовьте фактический content и вызовите save. При невозможности продолжить — fail с причиной, а не итог об успехе.'};
+   const policy=require('../actions/action-runtime').runtime(cwd,step.ref,meta),automatic=meta.kind!=='act'&&typeof policy.execute==='function'&&(policy.canExecute?.(context)??true),isolated=!automatic&&isolatedStep(state,step.name);
+   return {...responsePaths,...(isolated?{delegation:'agent'}:{}),status:state.status,operation:automatic?'execute':state.pending?'model':'begin',spec:{output:spec.output,step:step.name,...(state.pending?{attemptId:state.pending.id}:{})},action:step.ref,readFiles:[`actions/${step.ref}/ACTION.md`],params,save:{output:spec.output,step:step.name,...(state.pending?{attemptId:state.pending.id}:{}),artifact:step.artifact,extension:meta.contracts[Object.keys(meta.produces)[0]]==='text'?'md':'json',next:step.next},instruction:automatic?'Вызовите run execute с данным spec: штатная локальная функция рассчитает и сохранит результат.':(isolated?'Шаг объявлен в agentSteps: чтение внешней системы исполняет отдельный агент клиента с этой карточкой, он сам сохраняет артефакт через run save и возвращает сводку не длиннее пяти строк. Отдельный контекст недоступен — выполни шаг сам и объяви это ограничение в ответе. ':'')+'Вы исполняете рецепт ACTION.md. После begin подготовьте фактический content и вызовите save. При невозможности продолжить — fail с причиной, а не итог об успехе.'};
   }
   function chooseBranch(branch,target){
    if(branch?.kind!=='branch'||!branch.targets.includes(target))throw new Error('Шаг не соответствует сохранённой позиции или цель не объявлена');
@@ -337,4 +364,4 @@ function executeLocked(cwd,spec,environment){
   error.summaryFile=path.join(path.dirname(dir),'итог.md');throw error;
  }
 }
-module.exports={brief,start,operation,execute,failStep,effectiveParams};
+module.exports={brief,start,operation,execute,failStep,effectiveParams,accessBinding};

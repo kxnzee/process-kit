@@ -7,7 +7,11 @@ const object=v=>v!==null&&typeof v==='object'&&!Array.isArray(v);
 const DEFAULTS=new Set(['taskStore','codeStore','project','repository']);
 function loadMaster(cwd){
  const master=JSON.parse(fs.readFileSync(inside(cwd,FILES.master),'utf8'));
- validateValue(require('./config-contract').master,master);return master;
+ validateValue(require('./config-contract').master,master);
+ // Суффикс -alias обязателен в самом справочнике: ключ без него не читается как алиас ни в
+ // одной записи, то есть такое объявление было бы недостижимым.
+ for(const alias of Object.keys(master.mcpServersAlias||{}))if(!alias.endsWith(ALIAS_SUFFIX))throw new Error(`${FILES.master}: ключ mcpServersAlias «${alias}» должен заканчиваться на ${ALIAS_SUFFIX}`);
+ return master;
 }
 function loadConfig(cwd,levels=['master','team','my']){
  require('../entities/entities').levels(levels,'requires.config');
@@ -15,18 +19,22 @@ function loadConfig(cwd,levels=['master','team','my']){
  const master=loadMaster(cwd),my=levels.includes('my')?read(FILES.my):null;files.unshift(FILES.master);
  const schemas=require('./config-contract');
  if(my)validateValue(schemas.my,my);
- if(my){for(const key of Object.keys(my))if(!['schemaVersion','teamId','taskStores','codeStores','defaults','preferences','profile','storage'].includes(key))throw new Error('Неизвестное личное поле '+key);if(my.teamId!==null&&my.teamId!==undefined&&(typeof my.teamId!=='string'||!my.teamId.trim()||my.teamId==='TODO'))throw new Error('Неверный my.teamId');if(my.preferences!==undefined&&!object(my.preferences))throw new Error('preferences: нужен объект');}
+ if(my){for(const key of Object.keys(my))if(!['schemaVersion','teamId','taskStores','codeStores','defaults','preferences','profile','storage','mcpNames'].includes(key))throw new Error('Неизвестное личное поле '+key);if(my.teamId!==null&&my.teamId!==undefined&&(typeof my.teamId!=='string'||!my.teamId.trim()||my.teamId==='TODO'))throw new Error('Неверный my.teamId');if(my.preferences!==undefined&&!object(my.preferences))throw new Error('preferences: нужен объект');}
  if(my&&[my.profile.name,my.profile.email].some(value=>/^TODO/.test(value)))throw new Error('profile: нужны подтверждённые имя и email');
  if(my?.storage?.mode==='repository'&&(!my.storage.repositoryUrl||/^TODO/.test(my.storage.repositoryUrl)))throw new Error('storage.repositoryUrl: нужен подтверждённый адрес личного репозитория');
  if(my?.storage?.mode==='local'&&my.storage.repositoryUrl)throw new Error('storage.repositoryUrl не задаётся для local');
  const team=!levels.includes('team')||my&&Object.hasOwn(my,'teamId')&&my.teamId===null?null:read(FILES.team);
- if(team){validateValue(schemas.team,team);for(const key of Object.keys(team))if(!['schemaVersion','team','taskStores','codeStores','defaults'].includes(key))throw new Error('Неизвестное командное поле '+key);if(!object(team.team)||typeof team.team.id!=='string'||!team.team.id.trim()||typeof team.team.name!=='string'||!Array.isArray(team.team.owners))throw new Error('team: нужны id, name, owners');}
+ if(team){validateValue(schemas.team,team);for(const key of Object.keys(team))if(!['schemaVersion','team','taskStores','codeStores','defaults','mcpNames'].includes(key))throw new Error('Неизвестное командное поле '+key);if(!object(team.team)||typeof team.team.id!=='string'||!team.team.id.trim()||typeof team.team.name!=='string'||!Array.isArray(team.team.owners))throw new Error('team: нужны id, name, owners');}
  if(team&&!/^[a-z0-9]+$/.test(team.team.id))throw new Error('Неверный team.id');
  if(levels.includes('team')&&my?.teamId&&my.teamId!==team?.team.id)throw new Error('Выбранная команда '+my.teamId+' не совпадает с config/team/config.json');
  for(const [where,data]of [['team',team],['my',my]])if(data){for(const collection of ['taskStores','codeStores'])if(data[collection]!==undefined&&!Array.isArray(data[collection]))throw new Error(where+'.'+collection+': нужен массив');if(data.defaults!==undefined&&!object(data.defaults))throw new Error(where+'.defaults: нужен объект');for(const key of Object.keys(data.defaults||{}))if(!DEFAULTS.has(key))throw new Error('Неизвестный default '+where+'.'+key);}
- const result={schemaVersion:2,team:team?.team||null,teamId:team?.team.id||null,taskStores:[],codeStores:[],defaults:{...(levels.includes('master')?master.defaults:{}),...team?.defaults,...my?.defaults},execution:{...master.execution},preferences:my?.preferences||{},profile:my?.profile||null,storage:my?.storage||null,files,origins:{}};
+ const result={schemaVersion:2,team:team?.team||null,teamId:team?.team.id||null,taskStores:[],codeStores:[],defaults:{...(levels.includes('master')?master.defaults:{}),...team?.defaults,...my?.defaults},execution:{...master.execution},preferences:my?.preferences||{},profile:my?.profile||null,storage:my?.storage||null,files,origins:{},mcpServersAlias:master.mcpServersAlias||{},mcpNames:{}};
  function scan(value,scope){if(!value||typeof value!=='object')return;for(const [key,item]of Object.entries(value)){if(/token|password|passwd|secret|api[-_]?key|authorization/i.test(key))throw new Error('Секреты не хранятся в '+scope);if(scope==='team'&&/^(localPath|checkoutPath|workdir|cwd)$/i.test(key))throw new Error('Локальные пути компьютера не хранятся в team');scan(item,scope);}}
  scan(team,'team');scan(my,'my');
+ for(const [where,data]of [['team',team],['my',my]])for(const [service,server]of Object.entries(data?.mcpNames||{})){
+  if(typeof server!=='string'||!server.trim()||/^TODO/i.test(server))throw new Error(where+'.mcpNames.'+service+': нужно имя поднятого сервера');
+  result.mcpNames[service]={server,level:where};
+ }
  for(const [slot,key]of [['taskStore','project'],['codeStore','repository']])if(my?.defaults?.[slot]&&my.defaults[slot]!==team?.defaults?.[slot]&&!Object.hasOwn(my.defaults,key))delete result.defaults[key];
  const ids=new Set();
  for(const [where,data]of [['team',team],['my',my]])for(const collection of ['taskStores','codeStores'])for(const entry of data?.[collection]||[]){if(!object(entry)||typeof entry.id!=='string'||!entry.id.trim())throw new Error(collection+': нужен непустой id');if(ids.has(entry.id))throw new Error('повтор id '+entry.id+': личные записи не переопределяют командные');ids.add(entry.id);result[collection].push({...entry});result.origins[entry.id]=where;}
@@ -46,28 +54,119 @@ function selectedResource(config,slot,entry){
  const known=slot==='taskStore'?entry.projects?.includes(value):entry.repositories?.some(repo=>`${repo.projectKey}/${repo.slug}`===value);
  if(!known)throw new Error('defaults.'+key+': ресурс не входит в выбранное подключение '+entry.id);return value;
 }
-function requiredFields(cwd,processName,params){
- const fields=['baseUrl'];
- if(params.queryFile){require('../actions/query-file').queryFile(cwd,processName,params.queryFile);const parsed=require('../core/markdown').parseFrontmatter(fs.readFileSync(inside(cwd,params.queryFile),'utf8'));if(parsed.error)throw new Error(parsed.error);const declared=parsed.data?.configFields||[];if(!Array.isArray(declared)||declared.some(field=>typeof field!=='string'||!field.trim()))throw new Error('configFields запроса: нужен список полей');fields.push(...declared);}
- return [...new Set(fields)];
+// Запрос объявляет два списка разного происхождения. configFields — поля записи подключения,
+// которые обязана содержать настройка своего уровня. taskFields — роли поля задачи: их номер в
+// начале прогона даёт сама инсталляция чтением списка полей, поэтому в настройках номера нет ни на
+// одном уровне. Пути taskFields.<роль> пришли из прежней формы запроса: от записи их больше не
+// требуют (иначе перевод запроса на роли нельзя было бы сделать раньше, чем удалён блок настроек),
+// вместо этого проверка называет их предупреждением.
+const LEGACY_ROLE_FIELD=/^taskFields\.[A-Za-z0-9]+$/;
+function querySpec(cwd,processName,params){
+ if(!params.queryFile)return {fields:[],roles:[],legacy:[]};
+ require('../actions/query-file').queryFile(cwd,processName,params.queryFile);
+ const parsed=require('../core/markdown').parseFrontmatter(fs.readFileSync(inside(cwd,params.queryFile),'utf8'));
+ if(parsed.error)throw new Error(parsed.error);
+ const declared=parsed.data?.configFields||[];
+ if(!Array.isArray(declared)||declared.some(field=>typeof field!=='string'||!field.trim()))throw new Error('configFields запроса: нужен список полей');
+ const roles=parsed.data?.taskFields||[];
+ if(!Array.isArray(roles)||roles.some(role=>typeof role!=='string'||!/^[a-z][A-Za-z0-9]*$/.test(role)))throw new Error('taskFields запроса: нужен список ролей вида ke, startDate');
+ return {fields:declared.filter(field=>!LEGACY_ROLE_FIELD.test(field)),legacy:declared.filter(field=>LEGACY_ROLE_FIELD.test(field)),roles:[...new Set(roles)]};
 }
-function resolveStore(cwd,config,slot,explicit,fields=[]){
+// Гейт не читает сеть и не зависит от режима: live, local и demo получают одну и ту же проверку,
+// иначе «промах в имени поля» был бы виден только ручному live-старте.
+function requireQueryRoles(cwd,processName,params,options={}){
+ const {roles}=querySpec(cwd,processName,params);
+ if(!roles.length)return;
+ const model=require('../entities/process-model').processModel(fs.readFileSync(inside(cwd,`processes/${processName}/PROCESS.md`),'utf8'));
+ require('../entities/context').requireFieldRoles(cwd,roles,model.data.requires?.context||[],{processName,instance:options.instance||null});
+}
+// Дескриптор выбранной записи для привязки роли к инсталляции: имя из fieldInstance, адрес из baseUrl.
+// Запись без обоих полей привязку не задаёт — роль сверяется только по факту подтверждения.
+function instanceRef(config,slot,id){
+ const entry=(config[slot==='taskStore'?'taskStores':'codeStores']||[]).find(item=>item.id===id);
+ return entry?{id:entry.id,baseUrl:entry.baseUrl,mcpServer:entry.mcpServer,fieldInstance:entry.fieldInstance}:null;
+}
+function requiredFields(cwd,processName,params,options={}){
+ const spec=querySpec(cwd,processName,params);
+ requireQueryRoles(cwd,processName,params,options);
+ return [...new Set(['baseUrl',...spec.fields])];
+}
+// Значение mcpServer — либо алиас системы из mcpServersAlias, либо имя поднятого сервера.
+// Суффикс -alias — единственный признак алиаса: он виден в самой записи настройки, поэтому
+// уровень владения на правило не влияет. Алиас резолвится конфигом, остальное берётся как имя.
+const ALIAS_SUFFIX='-alias';
+function isAlias(value){return String(value).endsWith(ALIAS_SUFFIX);}
+function resolveService(config,value,override,options={}){
+ const names=config.mcpNames||{},alias=String(value),aliases=config.mcpServersAlias||{};
+ const known=isAlias(alias);
+ if(known&&!Object.hasOwn(aliases,alias))throw new Error(`алиас «${alias}» не объявлен в mcpServersAlias ${FILES.master}${similarAliases(alias,Object.keys(aliases))}`);
+ // Параметр шага — первое звено цепочки для обоих видов значения: прогон идёт в названный им
+ // сервер, а запись настройки остаётся прежней.
+ if(override!==undefined&&override!==null&&override!=='')return {service:known?alias:null,server:String(override),source:'параметр шага',literal:true};
+ if(!known)return {service:null,server:alias,source:`прямое имя сервера${options.level?' из '+options.level:''}`,literal:true};
+ if(names[alias])return {service:alias,server:names[alias].server,source:names[alias].level+'/mcpNames'};
+ const fallback=aliases[alias].defaultServer;
+ if(fallback)return {service:alias,server:fallback,source:'defaultServer'};
+ throw new Error(`алиас «${alias}» не привязан: задайте mcpNames.${alias} в ${FILES.my} (секции поставки у этого алиаса нет)`);
+}
+// Подсказка сравнивает имена без суффикса и по их длине: «забыл -alias» находится сразу, а
+// произвольное имя личного сервера не должно притягивать похожий алиас справочника.
+function similarAliases(name,wanted){
+ const bare=String(name).replace(/-alias$/,'');
+ const close=wanted.filter(candidate=>{const short=candidate.replace(/-alias$/,'');return distance(bare,short)<=Math.max(2,Math.floor(short.length/4));});
+ return close.length?'; похожие алиасы: '+close.join(', '):'';
+}
+// Имя почти совпало: опечатка ищется по расстоянию, чтобы подсказка была точной.
+function similarNames(name,wanted){
+ const close=wanted.filter(candidate=>distance(name,candidate)<=Math.max(2,Math.floor(candidate.length/4)));
+ return close.length?'; похожие имена: '+close.join(', '):'';
+}
+function distance(a,b){
+ const row=[...Array(b.length+1).keys()];
+ for(let i=1;i<=a.length;i++){let previous=row[0];row[0]=i;for(let j=1;j<=b.length;j++){const saved=row[j];row[j]=Math.min(row[j]+1,row[j-1]+1,previous+(a[i-1]===b[j-1]?0:1));previous=saved;}}
+ return row[b.length];
+}
+function resolveStore(cwd,config,slot,explicit,fields=[],serverOverride=undefined,listsFields=false){
  const entry=selectedStore(config,slot,explicit),collection=slot+'s';
  function values(obj,parts){if(!parts.length)return [obj];const [part,...rest]=parts;if(part.endsWith('[]')){const list=obj?.[part.slice(0,-2)];return Array.isArray(list)&&list.length?list.flatMap(item=>values(item,rest)):[undefined];}return values(obj?.[part],rest);}
  const empty=value=>value==null||value===''||typeof value==='string'&&/^TODO/i.test(value)||Array.isArray(value)&&(!value.length||value.some(empty));
  const missing=[];
  for(const field of ['adapter','mcpServer',...fields]){if(field.startsWith('modules[]')&&Array.isArray(entry.modules)&&!entry.modules.length)continue;if(values(entry,field.split('.')).some(empty))missing.push(`${collection}[${entry.id}].${field} не заполнено`);}
  if(missing.length)throw new Error(missing.join('; '));
+ // Заявленные возможности не доказывают наличие инструмента, но список без listFields означает, что
+ // подключение не обещает чтение списка полей: номер поля роли брать будет неоткуда.
+ if(listsFields&&slot==='taskStore'&&Array.isArray(entry.capabilities)&&!entry.capabilities.includes('listFields'))throw new Error(`${collection}[${entry.id}].capabilities: для ролей полей нужен listFields — номер поля даёт чтение списка полей инсталляции`);
  const name=String(entry.adapter).replace(/^adapters\//,'').replace(/\/ADAPTER\.md$/,'');
  if(!/^[a-z0-9][a-z0-9-]*$/.test(name))throw new Error('Неверный адаптер '+entry.adapter);
  const adapterFile=`adapters/${name}/ADAPTER.md`;
  if(!fs.existsSync(inside(cwd,adapterFile)))throw new Error('нет подключения '+entry.adapter);
- return {id:entry.id,configFile:FILES[config.origins[entry.id]],adapterFile,mcpServer:entry.mcpServer,fields,settings:entry};
+ // serverOverride — параметр шага <слот>McpServer: имя поднятого сервера для этого прогона.
+ const provided=serverOverride!==undefined&&serverOverride!==null&&serverOverride!=='';
+ if(provided&&/TODO/i.test(String(serverOverride)))throw new Error(slot+'McpServer: нужно имя поднятого сервера, а не TODO');
+ // Алиас в этом параметре означал бы вызов mcp__<алиас>__*: справочник систем разрешает конфиг,
+ // а прогон называет поднятое имя — иначе план уходит несуществующему серверу молча.
+ if(provided&&isAlias(serverOverride)){
+  const alias=String(serverOverride),aliases=config.mcpServersAlias||{},declared=Object.hasOwn(aliases,alias);
+  let resolves='';
+  if(declared){try{resolves=`: этот алиас разрешается в «${resolveService(config,alias).server}»`;}catch{resolves=': алиас пока ни на что не привязан';}}
+  throw new Error(slot+'McpServer: нужно имя поднятого сервера, а не алиас «'+alias+'»'+resolves+(declared?'':similarAliases(alias,Object.keys(aliases))));
+ }
+ const binding=resolveService(config,String(entry.mcpServer),serverOverride,{level:config.origins[entry.id]});
+ return {id:entry.id,configFile:FILES[config.origins[entry.id]],adapterFile,mcpServer:binding.server,mcpService:binding.service,mcpSource:binding.source,mcpLiteral:!!binding.literal,fields,settings:entry};
 }
 function resolveProcess(cwd,name,params={},overrides=params){
  const {processModel,NAME}=require('../entities/process-model'),{stepParams,childParams,action,processSettings}=require('../entities/process-dependencies');
  if(!NAME.test(name||'')||!object(params))throw new Error('Нужны имя процесса и объект параметров');
  const configFiles=new Set(),connections=[],missing=[],visiting=new Set(),paramOrigins={},maxDepth=loadMaster(cwd).execution.maxProcessDepth;
+ // Снимок объявленных уровней берётся один раз за проход: набор уровней задаёт процесс, а шаги и
+ // слоты спрашивают его заново на каждой итерации, и каждый вопрос — это чтение master/team/my
+ // с валидацией контракта. Ошибки не кэшируются: следующая итерация получит её так же, как сейчас.
+ const configCache=new Map();
+ function levelsConfig(levels){
+  const key=levels.join(',');
+  if(!configCache.has(key))configCache.set(key,loadConfig(cwd,levels));
+  return configCache.get(key);
+ }
  function visit(process,inherited,depth){
   if(visiting.has(process)||depth>=maxDepth)throw new Error('Цикл или глубина подпроцессов');visiting.add(process);
   const model=processModel(fs.readFileSync(inside(cwd,`processes/${process}/PROCESS.md`),'utf8'));
@@ -84,9 +183,9 @@ function resolveProcess(cwd,name,params={},overrides=params){
    for(const slot of ['taskStore','codeStore'].filter(slot=>meta.consumes.params.includes(slot))){
     try{
      const levels=model.data.requires?.config||[];if(!levels.length)throw new Error('requires.config не объявлен для сетевого шага');
-     const config=loadConfig(cwd,levels),effective=stepParams(values,step,overrides,{},meta.defaults),fields=requiredFields(cwd,process,effective);
+     const config=levelsConfig(levels),effective=stepParams(values,step,overrides,{},meta.defaults),spec=querySpec(cwd,process,effective),fields=requiredFields(cwd,process,effective);
      for(const file of config.files)configFiles.add(file);
-     const selected=resolveStore(cwd,config,slot,effective[slot],fields);
+     const selected=resolveStore(cwd,config,slot,effective[slot],fields,effective[slot+'McpServer'],spec.roles.length>0);
      connections.push({process,step:step.name,slot,...selected});
     }catch(error){missing.push({process,step:step.name,slot,reason:error.message});}
    }
@@ -96,7 +195,7 @@ function resolveProcess(cwd,name,params={},overrides=params){
  visit(name,params,0);
  return {ready:missing.length===0,process:name,configFiles:[...configFiles],connections,paramOrigins,legacySettings:[...configFiles].filter(file=>/^config\/(master|team|my)\/processes\//.test(file)),readFiles:[...new Set(connections.map(item=>item.adapterFile))],missing,note:'Доступность MCP-инструментов проверяется отдельно в среде агента.'};
 }
-module.exports={FILES,loadMaster,loadConfig,selectedStore,selectedResource,requiredFields,resolveStore,resolveProcess};
+module.exports={FILES,loadMaster,loadConfig,selectedStore,selectedResource,querySpec,requireQueryRoles,instanceRef,requiredFields,resolveService,isAlias,similarAliases,similarNames,resolveStore,resolveProcess};
 
 if(require.main===module){
  try{

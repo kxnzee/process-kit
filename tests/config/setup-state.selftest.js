@@ -44,7 +44,7 @@ try{
   assert.notEqual(spawnSync(process.execPath,['tools/kit.js','setup-status','unexpected'],{cwd:tmp}).status,0);
  });
  check('declared connections do not imply verified access or export addresses',()=>{
-  const store={kind:'jira',adapter:'adapters/jira/ADAPTER.md',mcpServer:'fixture',baseUrl:'https://PRIVATE_ENDPOINT.invalid',projects:['P']};
+  const store={kind:'jira',adapter:'adapters/jira/ADAPTER.md',mcpServer:'jira-sigma-alias',baseUrl:'https://PRIVATE_ENDPOINT.invalid',projects:['P']};
   write('config/my/config.json',JSON.stringify({...personal(),taskStores:[{...store,id:'active',enabled:true},{...store,id:'disabled',enabled:false}]}));
   const result=inspect(tmp);assert.equal(result.personalReady,true);assert.equal(result.connections.tasks,1);assert.equal(result.connections.access,'not-checked');assert.ok(!JSON.stringify(result).includes('PRIVATE_ENDPOINT'));
   write('config/my/config.json',JSON.stringify(personal()));

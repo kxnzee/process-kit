@@ -12,8 +12,9 @@ function checkContract(schema) {
   if (schema.required !== undefined && (!Array.isArray(schema.required) || schema.required.some(x=>typeof x!=='string') || new Set(schema.required).size!==schema.required.length)) throw new Error('required: нужен список уникальных имён');
   if (schema.enum !== undefined && (!Array.isArray(schema.enum) || !schema.enum.length)) throw new Error('enum: нужен непустой список');
   for (const key of ['minimum','minLength','minItems']) if (schema[key] !== undefined && (!Number.isFinite(schema[key]) || (key!=='minimum' && (!Number.isInteger(schema[key]) || schema[key]<0)))) throw new Error(`Некорректный ${key}`);
-  if (schema.additionalProperties !== undefined && typeof schema.additionalProperties !== 'boolean') throw new Error('additionalProperties: нужен boolean');
+  if (schema.additionalProperties !== undefined && typeof schema.additionalProperties !== 'boolean' && !object(schema.additionalProperties)) throw new Error('additionalProperties: нужен boolean или контракт значения');
   if (schema.properties !== undefined) { if (!object(schema.properties)) throw new Error('properties: нужен объект'); for(const value of Object.values(schema.properties))checkContract(value); }
+  if (object(schema.additionalProperties)) checkContract(schema.additionalProperties);
   if (schema.items !== undefined) checkContract(schema.items);
   if (schema.anyOf !== undefined) { if (!Array.isArray(schema.anyOf)||!schema.anyOf.length)throw new Error('anyOf: нужен непустой список');for(const value of schema.anyOf)checkContract(value); }
 }
@@ -33,6 +34,7 @@ function errors(schema, value, at = '$') {
     for(const [key,item] of Object.entries(value)) {
       if(schema.properties?.[key])result.push(...errors(schema.properties[key],item,`${at}.${key}`));
       else if(schema.additionalProperties===false)result.push(`${at}.${key}: неизвестное поле`);
+      else if(object(schema.additionalProperties))result.push(...errors(schema.additionalProperties,item,`${at}.${key}`));
     }
   }
   return result;

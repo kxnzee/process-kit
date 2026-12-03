@@ -984,12 +984,12 @@ function rulePublication() {
     const file = path.join(folder, 'publication.json');
     if (!exists(file)) continue;
     let receipt = null;
-    try { receipt = JSON.parse(read(file)); } catch { W('публикация', file, 0, 'свидетельство публикации не читается как JSON: предпусковой допуск процесс не примет — выполни definition validate/test/publish'); continue; }
+    try { receipt = JSON.parse(read(file)); } catch { W('публикация', file, 0, 'свидетельство публикации не читается как JSON: предпусковой допуск процесс не примет — выполни definition publish'); continue; }
     if (current(ROOT, receipt, base)) continue;
     if (!validReceipt(receipt, base)) {
       W('публикация', file, 0, receipt && receipt.process && receipt.process !== base
-        ? `свидетельство публикации выпущено для другого процесса (${receipt.process}): предпусковой допуск его не примет — выполни definition validate/test/publish`
-        : 'свидетельство публикации не является действующим для этого процесса: предпусковой допуск его не примет — выполни definition validate/test/publish');
+        ? `свидетельство публикации выпущено для другого процесса (${receipt.process}): предпусковой допуск его не примет — выполни definition publish`
+        : 'свидетельство публикации не является действующим для этого процесса: предпусковой допуск его не примет — выполни definition publish');
       continue;
     }
     const stale = Object.entries(receipt.files).filter(([rel, digest]) => {
@@ -997,7 +997,7 @@ function rulePublication() {
     });
     if (!stale.length) continue;
     const shown = stale.slice(0, 5).map(([rel]) => rel).join(', ') + (stale.length > 5 ? ' …' : '');
-    W('публикация', file, 0, `свидетельство публикации протухло: после публикации изменилось файлов ${stale.length}: ${shown} — выполни definition validate/test/publish`);
+    W('публикация', file, 0, `свидетельство публикации протухло: после публикации изменилось файлов ${stale.length}: ${shown} — выполни definition publish`);
   }
 }
 

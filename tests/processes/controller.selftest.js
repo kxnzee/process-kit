@@ -97,7 +97,7 @@ try{
   assert.throws(()=>start({process:'my-receipt'}));
   assert.equal(lifecycle(tmp,'validate',{process:'my-receipt'}).status,'validated');
   assert.equal(read('processes/my-receipt/publication.json').status,'validated');
-  assert.throws(()=>lifecycle(tmp,'publish',{process:'my-receipt'}),/definition test/);
+  assert.equal(lifecycle(tmp,'publish',{process:'my-receipt'}).scope,'definition');
  });
  check('computed branches reject the other declared target and recover the chosen pending step',()=>{
   const output=journal.start(tmp,{process:'sdd-stories-report',mode:'demo',params:{wantsMail:true,dataFile:'processes/sdd-stories-report/fixture.json'}}).output;
@@ -118,20 +118,20 @@ try{
   assert.equal(lifecycle(tmp,'status',spec).status,'draft');
   assert.throws(()=>start(spec),/не опубликовано/);
   assert.equal(lifecycle(tmp,'validate',spec).status,'validated');
-  assert.throws(()=>lifecycle(tmp,'publish',spec),/definition test/);
+  assert.equal(lifecycle(tmp,'publish',spec).scope,'definition');
   assert.throws(()=>start({...spec,mode:'live',definitionTest:true}),/local\/demo/);
   const output=start({...spec,definitionTest:true});
   assert.throws(()=>lifecycle(tmp,'test',{...spec,outputs:[output]}),/завершённый/);
   for(const step of ['edit','draft']){journal.operation(tmp,'begin',{output,step});save(output,step);}
   journal.operation(tmp,'finish',{output,resultName:'result.md'});
-  assert.equal(lifecycle(tmp,'test',{...spec,outputs:[output]}).status,'tested');
+  assert.equal(lifecycle(tmp,'test',{...spec,outputs:[output]}).scope,'local/demo');
   assert.equal(lifecycle(tmp,'publish',spec).status,'published');
   assert.equal(state(start(spec)).status,'running');
   const actionFile='actions/edit-text/rules/before-after.md',old=fs.readFileSync(path.join(tmp,actionFile),'utf8');
   write(actionFile,old+'\nИзменение правила.');assert.equal(lifecycle(tmp,'status',spec).status,'draft');assert.throws(()=>start(spec),/не опубликовано/);
   write(actionFile,old);
   write('processes/my-published/PROCESS.md',fs.readFileSync(path.join(tmp,'processes/my-published/PROCESS.md'),'utf8').replace('version: 1.0.0','version: 1.0.1'));
-  assert.throws(()=>lifecycle(tmp,'publish',spec),/definition validate/);
+  assert.equal(lifecycle(tmp,'publish',spec).scope,'definition');
  });
  check('unmarked definitions require publication and legacy is rejected',()=>{
   const original=fs.readFileSync(path.join(tmp,'processes/example/PROCESS.md'),'utf8');
@@ -155,7 +155,7 @@ try{
   assert.throws(()=>journal.operation(tmp,'begin',{output,step:'read'}),/только в live или demo/);
   assert.equal(fs.readFileSync(trace,'utf8'),selectedTrace);assert.deepEqual(state(output),chosen);
  });
- check('publication requires all branch outcomes from completed tests, not one successful run',()=>{
+ check('optional route verification requires all branch outcomes from completed tests, not one successful run',()=>{
   const source=fs.readFileSync(path.join(tmp,'processes/sdd-stories-report/PROCESS.md'),'utf8');
   write('processes/sdd-stories-report/PROCESS.md',source.replace('publication: required','publication: required'));
   const spec={process:'sdd-stories-report',mode:'demo',params:{dataFile:'processes/sdd-stories-report/fixture.json'}};
@@ -169,7 +169,7 @@ try{
   for(const step of ['fetch','read-code','assess','compose','prepare-mail-data','compose-mail']){const card=journal.operation(tmp,'next',{output:mail});if(card.operation==='choose')journal.operation(tmp,'choose',{...card.spec,target:card.targets[0]});journal.execute(tmp,{output:mail,step});}
   journal.execute(tmp,{output:mail,step:'notify'});
   journal.operation(tmp,'finish',{output:mail,resultName:'mail.md'});
-  assert.equal(lifecycle(tmp,'test',{process:spec.process,outputs:[output,mail]}).status,'tested');
+  assert.equal(lifecycle(tmp,'test',{process:spec.process,outputs:[output,mail]}).scope,'local/demo');
   assert.equal(lifecycle(tmp,'publish',{process:spec.process}).status,'published');
   assert.equal(journal.start(tmp,spec).state.status,'running');
  });

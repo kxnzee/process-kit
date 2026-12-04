@@ -35,6 +35,9 @@ function effectiveParams(cwd,spec,defaults={}){
 function humanDate(value){const date=new Date(value);if(Number.isNaN(+date))return String(value);return date.toLocaleDateString('ru-RU',{day:'numeric',month:'long',year:'numeric'});}
 // Файлы для человека вне .run/: имя артефакта → имя файла, заданное при finish.
 function humanFiles(state){const result=state.result?{[state.stepResult||'result']:state.result}:{};return {...result,...(state.published||{})};}
+function completionText(state){
+ return state.completion?.beforeAct?'результат сохранён, запись '+state.completion.beforeAct+' не выполнялась':'готово';
+}
 // Факты для выбора на развилке: только счётчики из уже сохранённых артефактов, без чтения служебных файлов агентом.
 function facts(artifacts){
  const result=[];
@@ -66,16 +69,16 @@ function brief(command,response){
   note:'Полное состояние: .run/state.json этого прогона; ответ целиком — run с --full.'};
 }
 function summary(cwd,output,state,spec={}){
- const folder=inside(cwd,'outputs/'+output),demo=state.identity.mode==='demo',testing=state.identity.definitionTest,status=state.status==='completed'?'готово':state.status==='failed'?'не получилось: '+(spec.reason||state.failure?.reason||'шаг остановлен'):'выполняется',files=humanFiles(state);
+ const folder=inside(cwd,'outputs/'+output),demo=state.identity.mode==='demo',testing=state.identity.definitionTest,status=state.status==='completed'?completionText(state):state.status==='failed'?'не получилось: '+(spec.reason||state.failure?.reason||'шаг остановлен'):'выполняется',files=humanFiles(state);
  const listed=[...new Set(Object.values(files))];
- atomic(inside(folder,'итог.md'),`# ${state.title}\nДата: ${humanDate(state.identity.date||state.updated)}\nЧем закончилось: ${demo&&status==='готово'?'пробный прогон на вымышленных данных, ничего не отправлялось':demo?'пробный прогон, ничего не отправлялось; '+status:status}\nЧто сделано: ${testing?'Проверочный прогон определения. ':''}${spec.summary||state.summary||'Завершено шагов: '+state.last_step+'.'}\nОткуда данные: ${demo?'тестовые данные выбранной фикстуры':state.identity.mode==='local'?(state.sourceDescription||'локальные файлы и артефакты процесса'):'внешние источники процесса'}\nЧто отправлено и кому: ${state.identity.mode==='live'?'см. подтверждённые результаты шагов':'ничего не отправлено'}\n${listed.length?'Файлы в этой папке:\n'+listed.map(name=>'- '+name).join('\n')+'\n':''}`);}
+ atomic(inside(folder,'итог.md'),`# ${state.title}\nДата: ${humanDate(state.identity.date||state.updated)}\nЧем закончилось: ${demo&&status==='готово'?'пробный прогон на вымышленных данных, ничего не отправлялось':demo?'пробный прогон, ничего не отправлялось; '+status:status}\nЧто сделано: ${testing?'Проверочный прогон определения. ':''}${spec.summary||state.summary||'Завершено шагов: '+state.last_step+'.'}\nОткуда данные: ${demo?'тестовые данные выбранной фикстуры':state.identity.mode==='local'?(state.sourceDescription||'локальные файлы и артефакты процесса'):'внешние источники процесса'}\nЧто отправлено и кому: ${state.identity.mode==='live'&&!state.completion?'см. подтверждённые результаты шагов':'ничего не отправлено'}\n${listed.length?'Файлы в этой папке:\n'+listed.map(name=>'- '+name).join('\n')+'\n':''}`);}
 function start(cwd,spec,environment={}){
  if(spec.idempotencyKey!==undefined)return require('./start-requests').start(cwd,spec,environment,
   request=>startNew(cwd,spec,environment,request),output=>{
    operation(cwd,'recover',{output},environment);
    const dir=inside(cwd,`outputs/${output}/.run`),state=json(inside(dir,'state.json')),identity=state.identity;
    const input=path.relative(cwd,inside(dir,'inputs/input.md')),generatedInput=identity.params.input===input?input:null;
-   const resolved=require('../entities/entities').manifest(cwd,identity.process,identity.params,identity.mode,identity.overrides,{generatedInput});
+   const resolved=require('../entities/entities').manifest(cwd,identity.process,identity.params,identity.mode,identity.overrides,{generatedInput,authorizedActs:identity.authorizedActs});
    return {output,outputDir:path.dirname(dir),summaryFile:path.join(path.dirname(dir),'итог.md'),...(identity.startRequest?.requestFileHash?{startRequestFile:inside(dir,'start-request.json')}:{}),state,connections:resolved.connections,access:accessBinding(cwd,identity.mode,resolved.connections?.connections),entities:resolved.entities,readFiles:resolved.readFiles,files:Object.keys(identity.files),note:'Повторный start вернул существующий запуск. Продолжайте через run next; новый запуск не создан.'};
   });
  return startNew(cwd,spec,environment);
@@ -102,13 +105,16 @@ function startNew(cwd,spec,environment={},request={}){
  const proposed=request.output?inside(cwd,'outputs/'+request.output):runFolderUnique(cwd,`${spec.date}_${slug}`);if(!proposed)throw new Error('Неверное/занятое имя output');const output=path.basename(proposed),dir=inside(cwd,`outputs/${output}/.run`);
  const generatedInput=spec.inputText!==undefined?path.relative(cwd,inside(dir,'inputs/input.md')):null;
  if(generatedInput){params.input=generatedInput;if(Object.hasOwn(overrides,'input'))overrides.input=generatedInput;}
- const dependencyOptions={generatedInput};
+ const authorizedActs=environment.agentActs&&spec.mode==='live'?(spec.authorizedActs??[]):undefined;
+ const dependencyOptions={generatedInput,authorizedActs};
  const resolved=require('../entities/entities').manifest(cwd,spec.process,params,spec.mode,overrides,dependencyOptions),connections=resolved.connections;
  if(connections&&!connections.ready)throw Object.assign(new Error(connections.missing.map(item=>item.reason).join('; ')),{recovery:{code:'run-connection-unavailable',process:spec.process}});
  const files=new Set([...dependencies(cwd,spec.process,params,spec.mode,spec.files||[],overrides,dependencyOptions),...(environment.files||[])]);
  if(!spec.definitionTest)require('../entities/process-release').assertPublishedTree(cwd,spec.process,params,spec.mode,overrides,[...files],dependencyOptions);
+ const caseInDefinition=spec.demoCase!==undefined&&files.has(spec.demoCase)&&
+  require('../entities/process-dependencies').definitionFiles(cwd,spec.process,params,overrides).includes(spec.demoCase);
  if(spec.demoCase!==undefined){
-  if(files.has(spec.demoCase))throw demo.error('demo-case-invalid','Сценарий demo должен быть отдельным файлом, переданным только в demoCase');
+  if(params.dataFile===spec.demoCase||spec.files?.includes(spec.demoCase)||files.has(spec.demoCase)&&!caseInDefinition)throw demo.error('demo-case-invalid','Сценарий demo должен быть отдельным файлом, переданным только в demoCase');
   files.add(spec.demoCase);
  }
  // Список подключений лежит в поле connections результата разрешения: без .connections здесь
@@ -118,7 +124,8 @@ function startNew(cwd,spec,environment={},request={}){
  if(generatedInput)snapshots[generatedInput]=hash(spec.inputText);
  const state={schemaVersion:2,revision:0,sourceDescription:spec.inputText!==undefined?'переданный текст пользователя':'локальные файлы и артефакты процесса',last_step:0,last_step_name:'',next_step:model.entry,status:'running',params,updated:now(),artifacts:{},artifactHashes:{},recordedArtifacts:{},published:{},pending:null,cursorProcess:spec.process,stack:[],scopeParams:structuredClone(params),title:String(spec.title||model.data.title||model.data.description||spec.process).replace(/[\r\n]/g,' '),identity:{runId:crypto.randomUUID(),environmentFiles:environment.files||[],definitionTest:spec.definitionTest===true,process:spec.process,mode:spec.mode,date:spec.date,extraFiles:spec.files||[],overrides,params:structuredClone(params),hashAlgorithm:'sha256',files:snapshots}};
  if(spec.demoCase!==undefined)state.identity.demoCase=spec.demoCase;
- if(spec.authorizedActs!==undefined)state.identity.authorizedActs=[...spec.authorizedActs];
+ if(caseInDefinition)state.identity.demoCaseIsDependency=true;
+ if(authorizedActs!==undefined)state.identity.authorizedActs=[...authorizedActs];
  state.identity.sourceRevision=require('../core/paths').gitRevision(cwd);
  if(request.identity)state.identity.startRequest=request.identity;
  const events=[{ts:now(),type:'started',process:spec.process,mode:spec.mode}];
@@ -147,7 +154,7 @@ function accessBinding(cwd,mode,connections){
  return {file:'.run/access.json',read:list.map(item=>({service:item.service,server:item.server,source:item.source,literal:item.literal,call:identityRead(item)})),note:"Перед первым сетевым шагом выполните указанное чтение идентичности и запишите ответ в .run/access.json (алиас, сервер, логин, адрес точки доступа, дата, уровень, источник). Без записи сетевой шаг считается незапущенным, а результат — неполученным. Строка call=null означает, что система или поднятое имя не определены: такое подключение называет человек, выполнять шаг по нему нельзя."};
 }
 function project(cwd,output,state,spec={},recover=false){ summary(cwd,output,state,spec);
- if(['completed','failed'].includes(state.status))updateHistory(cwd,{ts:state.updated,process:state.identity.process,режим:state.identity.mode,output,итог:(state.identity.definitionTest?'Проверочный прогон определения. ':'')+(state.identity.mode==='demo'?'Пробный прогон, ничего не отправлено. ':'')+(state.status==='completed'?'готово':'не получилось: '+(state.failure?.reason||'шаг остановлен')),outcome:state.status==='completed'?(state.last_artifact==='mail-draft'?'draft':'success'):'failed'},{recover});
+ if(['completed','failed'].includes(state.status))updateHistory(cwd,{ts:state.updated,process:state.identity.process,режим:state.identity.mode,output,итог:(state.identity.definitionTest?'Проверочный прогон определения. ':'')+(state.identity.mode==='demo'?'Пробный прогон, ничего не отправлено. ':'')+(state.status==='completed'?completionText(state):'не получилось: '+(state.failure?.reason||'шаг остановлен')),outcome:state.status==='completed'?(state.last_artifact==='mail-draft'?'draft':'success'):'failed'},{recover});
 }
 function saveRequest(cwd,state,output){
  if(!state.pending)return null;
@@ -196,7 +203,7 @@ function operationLocked(cwd,command,spec,environment={}){
   for(const file of [...dependencyModule.runtimeFiles(cwd),...dependencyModule.definitionFiles(cwd,state.identity.process,state.identity.params,state.identity.overrides)])if(!Object.hasOwn(state.identity.files,file))throw new Error('Изменён состав зависимостей; нужен новый запуск');
   const ownInput=path.relative(cwd,inside(dir,'inputs/input.md'));
   const generatedInput=state.identity.params.input===ownInput?ownInput:null;
-  const inventory=dependencies(cwd,state.identity.process,state.identity.params,state.identity.mode,state.identity.extraFiles||[],state.identity.overrides,{generatedInput});
+  const inventory=dependencies(cwd,state.identity.process,state.identity.params,state.identity.mode,state.identity.extraFiles||[],state.identity.overrides,{generatedInput,authorizedActs:state.identity.authorizedActs});
  if(state.identity.demoCase)inventory.push(state.identity.demoCase);
   const expected=Object.keys(state.identity.files).filter(file=>file!==generatedInput).sort();
   if(JSON.stringify([...new Set([...inventory,...(state.identity.environmentFiles||[])])].sort())!==JSON.stringify(expected))throw new Error('Изменён состав зависимостей; нужен новый запуск');
@@ -211,6 +218,14 @@ function operationLocked(cwd,command,spec,environment={}){
   const model=validateDefinition(cwd,state.cursorProcess);
   const checkingDemo=state.identity.mode==='demo'&&state.identity.definitionTest;
   function isAuthorizedAct(path){return environment.agentActs&&state.identity.authorizedActs?.includes(path);}
+  function lastArtifact(){
+   return state.last_artifact||state.stack.slice().reverse().find(frame=>frame.last_artifact)?.last_artifact;
+  }
+  function reportOnly(step){
+   return state.status==='running'&&state.identity.mode==='live'&&environment.agentActs&&
+    state.identity.authorizedActs?.length===0&&!state.pending&&lastArtifact()&&
+    step?.kind==='action'&&action(cwd,step.ref).kind==='act';
+  }
   function demoAttempt(step){
    if(state.pending?.simulation)return state.pending.simulation;
    const route=actScope.route(state.stack,step.name);
@@ -230,6 +245,14 @@ function operationLocked(cwd,command,spec,environment={}){
    const attempt=state.pending.simulation;
    if(!spec[simulate]||!attempt||demoReply(attempt)?.outcome!==outcome)throw demo.error('demo-effect-unavailable','Исход demo определяет контроллер по сценарию');
    return {verification:'simulated',outcome};
+  }
+  function verifyNotApplied(){
+   const effect=verifyEffect('not-applied');
+   const prefix=String(state.pending.index).padStart(2,'0')+'-'+state.pending.step+'.';
+   if(fs.readdirSync(dir).some(file=>file.startsWith(prefix)))throw Object.assign(
+    new Error('Есть результат незавершённого save: сверьте текущую попытку и восстановите её сохранение'),
+    {recovery:{code:'act-save-incomplete',attemptId:state.pending.id}});
+   return effect;
   }
   function decision(step){return branchChoice(cwd,state.cursorProcess,model,step,state.params,Object.fromEntries(Object.entries(state.artifacts).map(([name,file])=>[name,file.endsWith('.json')?json(inside(dir,file)):fs.readFileSync(inside(dir,file),'utf8')])));}
   function approvalFor(branch,target){return trust.request(state,spec.output,'user-decision',{step:branch.name,target,params:state.params});}
@@ -255,7 +278,7 @@ function operationLocked(cwd,command,spec,environment={}){
   const responsePaths={stepStatus,mode:state.identity.mode,outputDir:path.dirname(dir),summaryFile:path.join(path.dirname(dir),'итог.md'),resultFile:state.result?path.join(path.dirname(dir),state.result):null,...(state.identity.startRequest?.requestFileHash?{startRequestFile:inside(dir,'start-request.json')}:{} )};
   if(command==='next'||command==='recover'){
    if(command==='recover')project(cwd,spec.output,state,{},true);
-   if(state.status!=='running')return {...responsePaths,status:state.status,operation:'done',output:spec.output,result:state.result||null,failure:state.failure||null};
+   if(state.status!=='running')return {...responsePaths,status:state.status,operation:'done',output:spec.output,result:state.result||null,failure:state.failure||null,...(state.completion?{completion:state.completion}:{})};
    if(state.next_step==='end')return {...responsePaths,status:state.status,operation:state.stack.length?'leave':'finish',spec:{output:spec.output},lastArtifact:state.last_artifact};
    const step=model.steps.find(item=>item.name===state.next_step);
    if(!step)throw new Error('Текущий шаг отсутствует в процессе');
@@ -269,8 +292,8 @@ function operationLocked(cwd,command,spec,environment={}){
    if(meta.kind==='act'){
     const route=actScope.route(state.stack,step.name);
     const target={output:spec.output,step:step.name,...(state.pending?{attemptId:state.pending.id}:{})};
-    const saved=[state,...state.stack.slice().reverse()].find(frame=>frame.last_artifact);
-    const partialResult=saved?inside(dir,saved.artifacts[saved.last_artifact]):null;
+    const artifact=lastArtifact();
+    const partialResult=artifact?inside(dir,state.artifacts[artifact]):null;
     const card={...responsePaths,status:state.status,action:step.ref,kind:'act',route,spec:target,partialResult};
     if(state.identity.mode!=='live'){
      const attempt=demoAttempt(step),reply=demoReply(attempt);
@@ -288,7 +311,11 @@ function operationLocked(cwd,command,spec,environment={}){
      return {...card,operation:'reconcile',params:state.pending.params,readFiles:[`actions/${step.ref}/ACTION.md`],save:saveRequest(cwd,state,spec.output),effectRequest:effectRequest(),verificationAvailable:!recovery,...(recovery?{recovery}:{}),attemptId:state.pending.id,instruction:'Сверьте исход текущей попытки. Applied разрешает save, not-applied — retry, unknown сохраняет попытку. Внешний вызов не повторяйте.'};
     }
     if(environment.agentActs){
-     if(!isAuthorizedAct(route))return {...card,stepStatus:'blocked',operation:'blocked',recovery:actScope.blocked(route),instruction:'Запись не входит в исходное поручение этого прогона. Используйте уже сохранённые результаты.'};
+     if(!isAuthorizedAct(route)){
+      if(reportOnly(step))return {...card,operation:'finish',spec:{output:spec.output,beforeAct:route},lastArtifact:artifact,recovery:actScope.blocked(route),
+       instruction:'Если сохранённый результат отвечает поручению, завершите его через finish с этим spec и именем файла. Запись пропущена.'};
+      return {...card,stepStatus:'blocked',operation:'blocked',recovery:actScope.blocked(route),instruction:'Запись не входит в исходное поручение этого прогона. Используйте уже сохранённые результаты.'};
+     }
      return {...card,operation:'begin',params:prepareAction(step,meta),readFiles:[`actions/${step.ref}/ACTION.md`],
       instruction:'Действие входит в исходное поручение. Вызовите begin, выполните один вызов по pending.params и перейдите к сверке через next.'};
     }
@@ -361,8 +388,7 @@ function operationLocked(cwd,command,spec,environment={}){
   }else if(command==='retry'){
    if(state.status!=='running'||!state.pending||spec.attemptId!==state.pending.id)throw new Error('Retry требует текущий attemptId');
    if(action(cwd,model.steps.find(s=>s.name===state.pending.step).ref).kind!=='act')throw new Error('Retry предназначен только для внешнего действия');
-   const effect=verifyEffect('not-applied');
-   const prefix=String(state.pending.index).padStart(2,'0')+'-'+state.pending.step+'.';if(fs.readdirSync(dir).some(file=>file.startsWith(prefix)))throw new Error('Есть результат незавершённого save: сначала восстановите его, не повторяйте действие');
+   const effect=verifyNotApplied();
    event(dir,'step_retry_authorized',{id:state.pending.id,step:state.pending.step,effect});state.pending=null;
   }else if(command==='save'){
    if(state.status!=='running'||!state.pending||state.pending.step!==spec.step)throw new Error('Сначала begin этого шага');
@@ -377,7 +403,10 @@ function operationLocked(cwd,command,spec,environment={}){
    const context={cwd,processName:state.cursorProcess,actionName:step.ref,meta,params:state.pending.params,inputs,mode:state.identity.mode};
    const effect=meta.kind==='act'?verifyEffect('applied'):null;
    const policy=require('../actions/action-runtime').runtime(cwd,step.ref,meta);
-   if(demoCase&&meta.kind==='source'&&!spec[computed]&&canExecute(policy,context))throw demo.error('demo-source-execute-required','Источник в этом сценарии сохраняется через run execute');
+   if(demoCase&&meta.kind!=='act'&&!spec[computed]&&canExecute(policy,context)){
+    const code=meta.kind==='source'?'demo-source-execute-required':'demo-step-execute-required';
+    throw demo.error(code,'Вычисляемый шаг в этом сценарии сохраняется через run execute');
+   }
    if(policy.normalize)value=policy.normalize({...context,value});
    const port=Object.keys(meta.produces)[0];
    validateArtifact(cwd,step.ref,port,spec.extension,value,context);
@@ -393,8 +422,19 @@ function operationLocked(cwd,command,spec,environment={}){
    if(command==='finish'){
     if(state.status==='completed'&&spec.resultName!==state.result)throw new Error('Завершённый результат нельзя переименовать');
     if(!['running','completed'].includes(state.status)||state.pending||!state.last_step)throw new Error('Шаг не завершён или прогон остановлен');
-    if(state.stack.length||state.cursorProcess!==state.identity.process)throw new Error('Сначала leave: родительский процесс ещё не завершён');
-    requireEnd();
+    if(spec.beforeAct!==undefined){
+     if(state.status==='completed'){
+      if(spec.beforeAct!==state.completion?.beforeAct)throw new Error('Завершённый маршрут нельзя изменить');
+     }else{
+      const step=model.steps.find(item=>item.name===state.next_step);
+      if(!reportOnly(step)||spec.beforeAct!==actScope.route(state.stack,step.name))throw new Error('Завершение перед записью требует сохранённый результат и текущий шаг вне поручения');
+      state.last_artifact=lastArtifact();
+      state.completion={beforeAct:spec.beforeAct,artifact:state.last_artifact};
+     }
+    }else if(!state.completion){
+     if(state.stack.length||state.cursorProcess!==state.identity.process)throw new Error('Сначала leave: родительский процесс ещё не завершён');
+     requireEnd();
+    }
     const expectedEffects=Object.keys(demoCase?.effects||{});
     if(expectedEffects.length){
      const trace=rows(dir);
@@ -411,8 +451,15 @@ function operationLocked(cwd,command,spec,environment={}){
     if(!require('../core/paths').validResultName(spec.resultName))throw new Error('Нужно имя файла для человека');
     const last=state.artifacts[state.last_artifact],bytes=fs.readFileSync(inside(dir,last)),human=inside(cwd,`outputs/${spec.output}/${spec.resultName}`);
     if(fs.existsSync(human)&&!fs.readFileSync(human).equals(bytes))throw new Error('Другой результат уже существует');if(!fs.existsSync(human))fs.writeFileSync(human,bytes,{flag:'wx',mode:0o600});state.result=spec.resultName;state.stepResult='result:'+state.last_artifact;state.next_step='end';state.status='completed';
-   }else{if(state.pending&&action(cwd,model.steps.find(s=>s.name===state.pending.step).ref).kind==='act'){const effect=verifyEffect('not-applied');event(dir,'step_not_applied',{id:state.pending.id,step:state.pending.step,effect});state.pending=null;}if(state.status==='completed')throw new Error('Завершённый прогон нельзя объявить неудачным');state.status='failed';state.failure={reason:spec.reason||state.failure?.reason||'шаг остановлен'};}
-   if(!rows(dir).some(e=>e.type==='finished'&&e.status===state.status))event(dir,'finished',{status:state.status});
+   }else{
+    if(state.pending&&action(cwd,model.steps.find(s=>s.name===state.pending.step).ref).kind==='act'){
+     const effect=verifyNotApplied();
+     event(dir,'step_not_applied',{id:state.pending.id,step:state.pending.step,effect});state.pending=null;
+    }
+    if(state.status==='completed')throw new Error('Завершённый прогон нельзя объявить неудачным');
+    state.status='failed';state.failure={reason:spec.reason||state.failure?.reason||'шаг остановлен'};
+   }
+   if(!rows(dir).some(e=>e.type==='finished'&&e.status===state.status))event(dir,'finished',{status:state.status,...(state.completion?{completion:state.completion}:{})});
   }else if(command==='publish'){
    if(state.status!=='completed')throw new Error('Публиковать файлы можно только в завершённом прогоне');
    if(!Object.hasOwn(state.artifacts,spec.artifact))throw new Error('Нет сохранённого артефакта '+spec.artifact);

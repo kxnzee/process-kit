@@ -7,8 +7,13 @@ const {validateDefinition}=require('./process-definition'),{dependencies}=requir
 const {atomic,hash,lock}=require('../runtime/run-storage');
 const relevant=file=>/^(processes|actions|context)\//.test(file)&&!file.endsWith('/publication.json')&&!require('../config/process-settings').levelOf(file);
 function publicationFiles(cwd,name,files,params={},overrides=params){
- const inputs=new Set(require('./process-dependencies').runtimeInputFiles(cwd,name,params,overrides));
- return files.filter(file=>file!==params.dataFile&&!inputs.has(file));
+ const {runtimeInputFiles,definitionFiles}=require('./process-dependencies');
+ const inputs=new Set(runtimeInputFiles(cwd,name,params,overrides));
+ if(params.dataFile)inputs.add(params.dataFile);
+ if(!inputs.size)return files;
+ // A data file can also belong to the protected directory of a rules or renderer module.
+ const protectedFiles=new Set(definitionFiles(cwd,name,params,overrides));
+ return files.filter(file=>!inputs.has(file)||protectedFiles.has(file));
 }
 function snapshot(cwd,files){return Object.fromEntries([...new Set(files)].filter(relevant).sort().map(file=>[file,hash(fs.readFileSync(inside(cwd,file)))]));}
 function validReceipt(receipt,process=receipt?.process){
@@ -47,7 +52,7 @@ function admitPublished(cwd,name,params={},overrides=params,stack=[]){
  const receipt=readReceipt(file);
  if(receipt?.status!=='published'||!current(cwd,receipt,name))throw publicationRequired(name,'Определение не опубликовано или изменилось после проверки: проверьте допуск через definition inspect');
  function covered(file){if(receipt.files[file]!==hash(fs.readFileSync(inside(cwd,file))))throw publicationRequired(name,'Выбранная зависимость не проверена при публикации: '+file);}
- for(const file of require('./process-dependencies').definitionFiles(cwd,name,params,overrides))covered(file);
+ for(const file of require('./process-dependencies').definitionFiles(cwd,name,params,overrides).filter(relevant))covered(file);
  const {childParams}=require('./process-dependencies'),values={...model.data.params,...params},declared=new Set(model.data.requires?.processes||[]);
  for(const step of model.steps.filter(s=>s.kind==='process')){declared.delete(step.ref);admitPublished(cwd,step.ref,childParams(cwd,model,step,values,{},overrides),overrides,[...stack,name]);}
  for(const ref of declared)admitPublished(cwd,ref,childParams(cwd,model,{ref,params:{}},values,{},overrides),overrides,[...stack,name]);
@@ -65,7 +70,10 @@ function assertPublishedTree(cwd,name,params,mode,overrides,files,options={}){
  const model=validateDefinition(cwd,name);
  assertPublished(cwd,name,files||dependencies(cwd,name,params,mode,[],overrides,options),params,overrides);
  const {childParams}=require('./process-dependencies');
- for(const step of model.steps.filter(s=>s.kind==='process'))assertPublishedTree(cwd,step.ref,childParams(cwd,model,step,params,{},overrides),mode,overrides,undefined,options);
+ for(const step of model.steps.filter(s=>s.kind==='process')){
+  const authorizedActs=require('../runtime/act-scope').forChild(options.authorizedActs,step.name);
+  assertPublishedTree(cwd,step.ref,childParams(cwd,model,step,params,{},overrides),mode,overrides,undefined,{...options,authorizedActs});
+ }
 }
 function lifecycle(cwd,operation,spec){
  if(operation==='inspect')return require('./process-inspect').inspect(cwd,spec);
@@ -77,7 +85,9 @@ function lifecycle(cwd,operation,spec){
   return {process:spec.process,status:valid?receipt.status:'draft',policy:model.data.publication||'required',scope:valid?receipt.scope||null:null};
  }
  if(!['validate','test','publish'].includes(operation))throw new Error('Нужна операция scaffold/inspect/validate/test/publish/status');
- const release=lock(dir,true,'.publication.lock');
+ const locks=inside(cwd,'.history/publication-locks');
+ fs.mkdirSync(locks,{recursive:true});
+ const release=lock(locks,true,spec.process);
  try{return writeReceipt(cwd,operation,spec,model,file);}finally{release();}
 }
 function writeReceipt(cwd,operation,spec,model,file){
@@ -92,7 +102,7 @@ function writeReceipt(cwd,operation,spec,model,file){
    const card=require('../runtime/run-journal').operation(cwd,'next',{output});
    const dir=inside(cwd,`outputs/${output}/.run`),state=JSON.parse(fs.readFileSync(inside(dir,'state.json'),'utf8'));
    if(card.status!=='completed'||state.identity.process!==spec.process||!state.identity.definitionTest||!['local','demo'].includes(state.identity.mode))throw new Error('Требуется завершённый local/demo definitionTest текущего процесса');
-   const runFiles=Object.keys(state.identity.files).filter(file=>file!==state.identity.demoCase);
+   const runFiles=Object.keys(state.identity.files).filter(file=>file!==state.identity.demoCase||state.identity.demoCaseIsDependency);
    for(const f of publicationFiles(cwd,spec.process,runFiles,state.identity.params,state.identity.overrides))allFiles.add(f);
    const rows=fs.readFileSync(inside(dir,'trace.jsonl'),'utf8').trim().split('\n').map(JSON.parse);
    for(const e of rows)if(e.type==='branch_decision')covered.add(`${e.process}:${e.step}:${e.next}`);

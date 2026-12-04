@@ -2,12 +2,12 @@
 const fs=require('node:fs');
 const {inside}=require('../core/safe-path');
 const {NAME,processModel}=require('../entities/process-model');
-const {action}=require('../entities/process-dependencies');
 
 function route(stack,step){
  return [...stack.map(frame=>frame.call),step].join('/');
 }
 function validate(cwd,model,paths){
+ const {action}=require('../entities/process-dependencies');
  if(!Array.isArray(paths)||new Set(paths).size!==paths.length||
     paths.some(value=>typeof value!=='string'||value.split('/').some(name=>!NAME.test(name)))){
   throw new Error('authorizedActs: нужен список уникальных путей к шагам act');
@@ -24,6 +24,13 @@ function validate(cwd,model,paths){
   if(!step||action(cwd,step.ref).kind!=='act')throw new Error('authorizedActs: путь должен вести к act: '+path);
  }
 }
+function forChild(paths,call){
+ const prefix=call+'/';
+ return paths?.filter(path=>path.startsWith(prefix)).map(path=>path.slice(prefix.length));
+}
+function needsConnection(kind,step,paths){
+ return kind!=='transform'&&(kind!=='act'||paths===undefined||paths.includes(step));
+}
 function blocked(path){
  return {code:'act-outside-request',route:path};
 }
@@ -37,4 +44,4 @@ function observation(request,effect,outcome){
  }
  return {verification:'agent-observed',requestId:request.id,outcome,evidence:effect.evidence,reference};
 }
-module.exports={route,validate,blocked,observation};
+module.exports={route,validate,forChild,needsConnection,blocked,observation};

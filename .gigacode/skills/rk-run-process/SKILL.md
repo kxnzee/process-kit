@@ -100,8 +100,9 @@ description: >
    возвращённые connections с adapterFile/mcpService/mcpServer/mcpSource/settings; не выбирай
    подключение по списку серверов. mcpService — алиас из mcpServersAlias, mcpServer —
    поднятый сервер, в который оно разрешилось, mcpSource — откуда взята привязка
-   (`my/mcpNames`, `team/mcpNames`, `defaultServer`, `параметр шага`). Ту же карту до запуска
-   печатает `node tools/kit.js access plan --process <процесс>`. До обращения к системе проверь
+   (`my/mcpNames`, `team/mcpNames`, `defaultServer`, `параметр шага`). Команда
+   `node tools/kit.js access plan --process <процесс>` показывает подключения всего определения.
+   Для запуска проверяй подключения из его `connections`. До обращения к системе проверь
    доступность нужного MCP-инструмента `mcp__<mcpServer>__*`.
    Transform не требует сети; environment-tool не доказывает наличия инструмента среды.
    В live start возвращает `access`: имя записи привязки (`.run/access.json`) и чтение
@@ -134,7 +135,7 @@ description: >
 | reconcile | При effectSource=agent-observed сам проверь исход через то же подключение MCP. Используй effectRequest.id и attemptId из карточки. В интеграции с receipts сверку выполняет проверяющий хост. Applied разрешает save, доказуемый not-applied — retry, unknown сохраняет pending. |
 | blocked | При act-outside-request используй уже полученный результат в пределах поручения. При demo-effect-unavailable исправь сценарий в пределах авторинга. При demo-effect-unknown сохрани попытку. |
 | enter / leave | Выполни указанную операцию по spec. End ребёнка не завершает родителя. |
-| finish | Сохрани главный файл через finish; затем требуемые дополнительные артефакты — через publish. |
+| finish | Сохрани главный файл через finish. Если карточка содержит beforeAct, проверь, что артефакт отвечает запросу, и передай spec карточки вместе с resultName. Тогда журнал отметит завершение перед записью. Дополнительные артефакты выдай через publish. |
 | done | Проверь status. Только completed означает техническое завершение; failed не разрешает следующий шаг. |
 
 До begin act проверь подключение, целевую запись или получателя и соответствие

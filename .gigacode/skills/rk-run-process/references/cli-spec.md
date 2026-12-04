@@ -28,13 +28,13 @@ JSON-строка на месте пути не принимается. Посл
 
 | Операция | Поля spec | Когда выполнять |
 |---|---|---|
-| start | process, mode: local/live/demo; необязательные date (только по явному требованию), slug, title, inputText, params, explicitParams, files | Один раз до первого действия. |
+| start | process, mode: local/live/demo; необязательные date, slug, title, inputText, params, explicitParams, files, idempotencyKey, definitionTest, demoCase | Один логический start до первого действия. Повтор после сбоя использует тот же spec и ключ. demoCase доступен только в demo. |
 | next | output | Получить проверенную карточку следующего шага без выполнения. |
-| choose | output, step текущей развилки, target; decision для model/user; для user — смысл явного ответа человека, approval: {source: adapter, requestId, proof} необязателен | Зафиксировать разрешённую ветку; поддерживает цепочки развилок. Затем next. |
+| choose | output, step текущей развилки, target; decision для model/user; для user — смысл явного ответа человека или тестовый выбор в demo с definitionTest; approval: {source: adapter, requestId, proof} необязателен | Зафиксировать разрешённую ветку; поддерживает цепочки развилок. Затем next. |
 | recover | output | Завершить прерванную запись и получить следующую карточку без повтора внешнего действия. |
 | retry | output, attemptId, effect: {source: adapter, requestId, proof} | VerifyEffect должен подтвердить not-applied; новый begin требует нового approval. |
-| execute | output, step; attemptId для уже начатой попытки | Выполнить объявленную локальную функцию и сохранить результат. Не вызывает MCP и не выполняет act. |
-| begin | output, step; для act approval: {source: adapter, requestId, proof} | Только текущий узел после choose. Результат содержит pending.params и attemptId. |
+| execute | output, step; attemptId для уже начатой попытки | Выполнить локальную функцию или симулировать act по demoCase. Внешних вызовов нет. При demo-source-execute-required получи карточку next и выполни её. |
+| begin | output, step; для live act approval: {source: adapter, requestId, proof} | Только текущий узел после choose. Для live act также нужен доступный verifyEffect. Результат содержит pending.params и attemptId. |
 | save | output, step, attemptId, artifact, extension: json/md/txt, content, next; для act effect: {source: adapter, requestId, proof}, проверенный verifyEffect с applied | После действия: artifact и next ровно из шага, JSON content — объект, текст — строка. |
 | enter | output, step | Для узла процесс:, step — узел родителя, не имя ребёнка. |
 | leave | output | После end ребёнка; возвращает параметры и продолжение родителя. |
@@ -43,7 +43,7 @@ JSON-строка на месте пути не принимается. Посл
 | fail | output, reason; для pending act effect: {source: adapter, requestId, proof} с verified not-applied | При остановке: безопасная причина без секретов. |
 | diagnose | output | По процедуре rk-diagnose после передачи точного output и безопасных фактов; не повторяет процесс. |
 
-Start возвращает state.params, entities, connections, readFiles (точки входа);
+Start и его повтор возвращают state.params, entities, connections, access, readFiles (точки входа);
 files (снимок целостности) доступен с --full. InputText автоматически копируется в .run/inputs/input.md, а params.input
 содержит путь копии. Не создавай этот файл вручную. Params/explicitParams — явные
 аргументы. Controller применяет [порядок параметров](../../../../docs/architecture.md#конфиг-и-контекст)
@@ -69,6 +69,9 @@ delegation:"agent" и требование передать шаг отдель�
 процесса или готовые ответы тестов не использовать. Для live нужны доступные средства
 чтения; для шагов с подключением также нужны connections и доступный MCP. Для act
 требуется разрешение на конкретное внешнее изменение.
+
+Формат demoCase, проверка ожидаемых результатов и обработка recovery описаны в
+[методике проверки процессов](../../../../docs/process-quality-and-recovery.md).
 
 Пример пары begin/save для первого шага учебного процесса:
 

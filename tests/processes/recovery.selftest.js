@@ -23,7 +23,7 @@ try{
   for(const target of ['trace.jsonl','state.json','checkpoint.json']){
    const output=start(),dir=path.join(tmp,'outputs',output,'.run');
    interrupt(path.join(dir,target),()=>journal.operation(tmp,'begin',{output,step:'edit'}));
-   assert.throws(()=>journal.operation(tmp,'next',{output}),/run recover/);
+   assert.throws(()=>journal.operation(tmp,'next',{output}),error=>error.recovery?.code==='run-recover-required');
    const card=journal.operation(tmp,'recover',{output});assert.equal(card.operation,'model');
    const attempt=state(output).pending.id;
    journal.operation(tmp,'recover',{output});assert.equal(state(output).pending.id,attempt);

@@ -27,7 +27,7 @@
     "actions/run-query/runtime.js": "963db802cbe3025d22b99167c6afbbb79c937d1e20ac7796626c3018dfebe4b3",
     "context/master/jira-instances/CONTEXT.md": "9a75018a35f7c268b5ab1d46385593706c7ff2ffd90a93bd2f1b2c93d651bdaa",
     "context/master/writing-style/CONTEXT.md": "b898810238830e75c766e70a96bef34366abac74296a455f907ce471abf0da03",
-    "processes/info-povod/PROCESS.md": "bfc82738fefd32592144f690f3291e84630d3b35178eef3c87d9829e6ca9732d",
+    "processes/info-povod/PROCESS.md": "eba21b558db0c2cb1fbebde43a525305ebfb749d86da795f3326d69ea28fbf4b",
     "processes/info-povod/contracts/report-data.json": "6b25cb1ac235b7bcfdc66d3bd9983eaa744568c790297d9e4cb7352772d75f55",
     "processes/info-povod/queries/releases.md": "2fee38bc1f4d4d61151d40e98c6446673f18c2d47731ac7167501658157154f7",
     "processes/info-povod/renderers/report-html.js": "80f3fbe4cea863be79b7c4420227bc6ba951ceb0ba4c2c5246347c2e2b5e6872",

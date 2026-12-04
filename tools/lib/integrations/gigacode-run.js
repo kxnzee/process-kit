@@ -32,10 +32,12 @@ function run(cwd,command,spec,host){
  else {
   const {inside}=require('../core/safe-path'),dir=inside(cwd,`outputs/${spec.output}/.run`);
   const stateFile=inside(dir,'state.json'),transaction=inside(dir,'transaction.json');
-  if(fs.existsSync(stateFile))access(JSON.parse(fs.readFileSync(stateFile,'utf8')));
-  else if(command!=='recover'||!fs.existsSync(transaction))throw new Error('Состояние отсутствует: требуется run recover');
+  const hasState=fs.existsSync(stateFile);
+  if(hasState)access(JSON.parse(fs.readFileSync(stateFile,'utf8')));
+  else if(!fs.existsSync(transaction))throw new Error('Состояние запуска отсутствует');
   // Admission is pure. The existing Controller alone validates/restores the transaction.
-  if(command==='recover'&&fs.existsSync(transaction))access(JSON.parse(JSON.parse(fs.readFileSync(transaction,'utf8')).state));
+  if(!hasState||command==='recover'&&fs.existsSync(transaction))access(JSON.parse(JSON.parse(fs.readFileSync(transaction,'utf8')).state));
+  if(!hasState&&command!=='recover')throw Object.assign(new Error('Незавершённая запись: используйте run recover'),{recovery:{code:'run-recover-required',output:spec.output}});
  }
  const options=environment(spec.mode);
  options.agentActs=host===undefined;

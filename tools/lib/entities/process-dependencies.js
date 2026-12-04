@@ -134,10 +134,11 @@ function definitionFiles(cwd,name,params={},overrides=params){
  visit(name,params);return [...files].sort();
 }
 function dependencies(cwd,name,params={},mode='local',extras=[],overrides=params,options={}){
+ const actScope=require('../runtime/act-scope');
  const files=new Set(),visiting=new Set();const include=file=>{const full=inside(cwd,file);if(!fs.statSync(full).isFile())throw new Error('Нет файла '+file);files.add(file);return fs.readFileSync(full,'utf8');};
  function entityFiles(folder){for(const item of fs.readdirSync(inside(cwd,folder),{withFileTypes:true})){const file=folder+'/'+item.name;if(item.isDirectory())entityFiles(file);else include(file);}}
  const maxDepth=require('../config/config').loadMaster(cwd).execution.maxProcessDepth;include('config/master/config.json');
- function visit(process,values,depth=0){
+ function visit(process,values,depth,paths){
   if(!NAME.test(process)||visiting.has(process)||depth>=maxDepth)throw new Error('Цикл или глубина подпроцессов');visiting.add(process);
   const model=processModel(include(`processes/${process}/PROCESS.md`));require('./entities').declarations(cwd,process,model);if(model.errors.length)throw new Error(model.errors.join('; '));
   const settings=processSettings(cwd,process,model);for(const file of settings.files)include(file);values={...model.data.params,...settings.params,...values};
@@ -148,7 +149,7 @@ function dependencies(cwd,name,params={},mode='local',extras=[],overrides=params
   if(config)for(const file of config.files)include(file);
   for(const ref of model.data.requires?.actions||[])entityFiles('actions/'+ref);
   for(const step of model.steps){
-   if(step.kind==='process'){if(!allowedReference(process,step.ref))throw new Error('Ссылка вниз по уровням');visit(step.ref,childParams(cwd,model,step,values,{},overrides),depth+1);continue;}
+   if(step.kind==='process'){if(!allowedReference(process,step.ref))throw new Error('Ссылка вниз по уровням');visit(step.ref,childParams(cwd,model,step,values,{},overrides),depth+1,actScope.forChild(paths,step.name));continue;}
    if(step.kind!=='action')continue;
    if(!allowedReference(process,step.ref))throw new Error('Ссылка вниз по уровням');include(`actions/${step.ref}/ACTION.md`);const meta=action(cwd,step.ref);
    const effective=stepParams(values,step,overrides,{},meta.defaults);
@@ -163,7 +164,7 @@ function dependencies(cwd,name,params={},mode='local',extras=[],overrides=params
    const recipe=fs.readFileSync(inside(cwd,`actions/${step.ref}/ACTION.md`),'utf8');
    for(const m of recipe.matchAll(/(?:^|[\s`(])((?:rules|templates|queries)\/[a-z0-9][a-z0-9.-]*\.md)/gm))include(`actions/${step.ref}/${m[1]}`);
    for(const ref of Object.values(meta.contracts))if(ref.startsWith('contracts/')){include(`actions/${step.ref}/${ref}`);loadContract(cwd,`actions/${step.ref}/${ref}`);}
-   if(mode==='live'&&meta.kind!=='transform')for(const slot of ['taskStore','codeStore'])if(meta.consumes.params.includes(slot)){
+   if(mode==='live'&&actScope.needsConnection(meta.kind,step.name,paths))for(const slot of ['taskStore','codeStore'])if(meta.consumes.params.includes(slot)){
     if(!config)throw new Error('requires.config не объявлен для сетевого шага');
     const fields=require('../config/config').requiredFields(cwd,process,effective);
     const roles=require('../config/config').querySpec(cwd,process,effective).roles;
@@ -174,7 +175,7 @@ function dependencies(cwd,name,params={},mode='local',extras=[],overrides=params
  }
  for(const file of runtimeInputFiles(cwd,name,params,overrides))include(file);
  for(const file of definitionFiles(cwd,name,params,overrides))include(file);
- visit(name,params);
+ visit(name,params,0,options.authorizedActs);
  for(const file of extras)if(!files.has(file)){
   if(file.startsWith('context/'))require('../actions/action-support').resource(cwd,name,file);
   if(!/^(processes|actions|context|adapters|config|docs|tools)\//.test(file))throw new Error('Неверный дополнительный файл');include(file);

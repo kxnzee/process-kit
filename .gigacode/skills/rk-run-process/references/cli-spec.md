@@ -33,12 +33,12 @@ JSON-строка на месте пути не принимается. Посл
 | choose | output, step текущей развилки, target; decision для model/user; для user — смысл явного ответа человека или тестовый выбор в demo с definitionTest; approval: {source: adapter, requestId, proof} необязателен | Зафиксировать разрешённую ветку; поддерживает цепочки развилок. Затем next. |
 | recover | output | Завершить прерванную запись и получить следующую карточку без повтора внешнего действия. |
 | retry | output, attemptId, effect текущей попытки | Только при установленном not-applied. Затем next и новый begin в пределах исходного поручения. |
-| execute | output, step; attemptId для уже начатой попытки | Выполнить локальную функцию или симулировать act по demoCase. Внешних вызовов нет. При demo-source-execute-required получи карточку next и выполни её. |
+| execute | output, step; attemptId для уже начатой попытки | Выполнить локальную функцию или симулировать act по demoCase. Внешних вызовов нет. При demo-source-execute-required или demo-step-execute-required получи карточку next и выполни её. |
 | begin | output, step | Только текущий узел после choose. В live CLI запись допускает scope из start. Интеграция с независимой проверкой добавляет approval receipt. Результат содержит pending.params и pending.id. |
 | save | output, step, attemptId, artifact, extension: json/md/txt, content, next; для act effect текущей попытки | После действия: artifact и next ровно из шага, JSON content — объект, текст — строка. Для act нужен установленный applied. |
 | enter | output, step | Для узла процесс:, step — узел родителя, не имя ребёнка. |
 | leave | output | После end ребёнка; возвращает параметры и продолжение родителя. |
-| finish | output, resultName; необязательный summary | После конца корневого маршрута без pending и без stack. |
+| finish | output, resultName; необязательные summary, beforeAct | В конце корневого маршрута или по карточке finish с beforeAct, когда готов запрошенный отчёт и список разрешённых записей пуст. |
 | publish | output, artifact, name | После finish, только если рядом с главным результатом нужен ещё один артефакт прогона: отчёт при черновике письма. |
 | fail | output, reason; для pending act effect текущей попытки | При остановке укажи безопасную причину. Для начатого act нужен установленный not-applied. |
 | diagnose | output | По процедуре rk-diagnose после передачи точного output и безопасных фактов; не повторяет процесс. |

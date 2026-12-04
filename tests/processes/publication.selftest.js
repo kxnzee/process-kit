@@ -55,8 +55,8 @@ try{
   assert.throws(()=>integration.run(tmp,'finish',{output:mismatch.output,resultName:'receipt.json'}),error=>error.recovery?.code==='demo-result-mismatch');
   write(mismatch.request.demoCase,JSON.stringify({effects:{write:[applied]}}));
   assert.throws(()=>integration.run(tmp,'recover',{output:mismatch.output}),error=>error.recovery?.code==='demo-case-changed');
-  const {output}=integration.run(tmp,'start',{...spec,mode:'live'});
   const host=require('../trusted-integration')(),onlyApproval={verifyApproval:host.environment.verifyApproval};
+  const {output}=integration.run(tmp,'start',{...spec,mode:'live'},host.environment);
   const blockedLive=integration.run(tmp,'next',{output},onlyApproval);
   assert.equal(blockedLive.operation,'approval-required');
   assert.deepEqual(blockedLive.recovery.missing,['verifyEffect']);
@@ -97,6 +97,11 @@ try{
   const reconcile=run(tmp,'next',{output});
   assert.throws(()=>run(tmp,'save',{...reconcile.save,content:{text:'receipt'},effect:{...effect,outcome:'applied'}}),error=>error.recovery?.code==='act-effect-unconfirmed');
   const observed={...effect,requestId:reconcile.effectRequest.id,outcome:'applied'};
+  // The result reached disk just before the save transaction was staged.
+  fs.writeFileSync(path.join(reconcile.outputDir,'.run','01-write.json'),JSON.stringify({text:'receipt'},null,2)+'\n');
+  for(const command of ['fail','retry']){
+   assert.throws(()=>run(tmp,command,{...reconcile.spec,effect:{...observed,outcome:'not-applied'}}),error=>error.recovery?.code==='act-save-incomplete');
+  }
   run(tmp,'save',{...reconcile.save,content:{text:'receipt'},effect:observed});
   const rows=fs.readFileSync(path.join(tmp,'outputs',output,'.run/trace.jsonl'),'utf8').trim().split('\n').map(JSON.parse);
   assert.equal(rows.find(row=>row.type==='step_completed').effect.verification,'agent-observed');
@@ -110,11 +115,43 @@ try{
   const begun=journal.operation(tmp,'begin',{output,step:'fetch'});
   const actual=JSON.parse(fs.readFileSync(path.join(tmp,dataFile),'utf8')).result;
   assert.throws(()=>journal.operation(tmp,'save',{...begun.save,content:actual}),error=>error.recovery?.code==='demo-source-execute-required');
-  for(const step of ['fetch','read-code','assess','compose'])journal.execute(tmp,{output,step});
+  for(const step of ['fetch','read-code','assess'])journal.execute(tmp,{output,step});
+  const compose=journal.operation(tmp,'begin',{output,step:'compose'});
+  assert.throws(()=>journal.operation(tmp,'save',{...compose.save,content:'Подставленный отчёт'}),error=>error.recovery?.code==='demo-step-execute-required');
+  journal.execute(tmp,{output,step:'compose',attemptId:compose.pending.id});
   const gate=journal.operation(tmp,'next',{output});
   journal.operation(tmp,'choose',gate.spec);
   assert.throws(()=>journal.operation(tmp,'finish',{output,resultName:'report.md'}),error=>error.recovery?.code==='demo-effect-unexercised');
   assert.equal(fs.existsSync(path.join(tmp,'outputs',output,'report.md')),false);
+ });
+ check('report-only finishes before a Jira write without connecting to the write provider',()=>{
+  const {run}=require('../../tools/lib/integrations/gigacode-run');
+  const process='my-report-before-write',act='my-report-write',source='my-publication-act';
+  fs.cpSync(path.join(tmp,'actions',source),path.join(tmp,'actions',act),{recursive:true});
+  const recipe=fs.readFileSync(path.join(tmp,'actions',act,'ACTION.md'),'utf8');
+  write(`actions/${act}/ACTION.md`,recipe.replace('name: '+source,'name: '+act).replace('[text, rule]','[text, rule, taskStore]'));
+  const definition=fs.readFileSync(path.join(tmp,'processes',source,'PROCESS.md'),'utf8');
+  write(`processes/${process}/PROCESS.md`,definition.replace('name: '+source,'name: '+process)
+   .replace('entry: write','entry: report').replace('actions: ['+source+']',`actions: [example, ${act}]`)
+   .replace('config: []','config: [master, my]').replace('  rule: default','  rule: default\n  taskStore: missing-jira')
+   .replace('### write','### report\n- действие: example\n- артефакт: report\n- следующий: write\n\n### write').replace('действие: '+source,'действие: '+act));
+  lifecycle(tmp,'publish',{process});
+  const spec={process,mode:'live',idempotencyKey:'report-without-jira'};
+  assert.throws(()=>run(tmp,'start',{...spec,authorizedActs:['write']}),error=>error.recovery?.code==='run-connection-unavailable');
+  const started=run(tmp,'start',spec),output=started.output;
+  assert.deepEqual(started.connections.connections,[]);
+  assert.equal(run(tmp,'start',spec).output,output);
+  const begun=run(tmp,'begin',run(tmp,'next',{output}).spec);
+  run(tmp,'save',{...begun.save,content:{text:'Результат проверки'}});
+  const card=run(tmp,'next',{output});
+  assert.equal(card.operation,'finish');
+  assert.equal(card.spec.beforeAct,'write');
+  assert.throws(()=>run(tmp,'finish',{...card.spec,beforeAct:'other',resultName:'report.json'}));
+  const finished=run(tmp,'finish',{...card.spec,resultName:'report.json'});
+  assert.deepEqual(JSON.parse(fs.readFileSync(finished.resultFile)),{text:'Результат проверки'});
+  assert.deepEqual(run(tmp,'recover',{output}).completion,{beforeAct:'write',artifact:'report'});
+  const rows=fs.readFileSync(path.join(finished.outputDir,'.run/trace.jsonl'),'utf8').trim().split('\n').map(JSON.parse);
+  assert.deepEqual(rows.filter(e=>e.type==='step_started').map(e=>e.step),['report']);
  });
  for(const process of ['example','sdd-stories-report','info-povod'])check(`${process}: validate, every branch, publish and normal run`,()=>{
   const published=publishDefinition(tmp,process);
@@ -199,6 +236,28 @@ try{
   const file=path.join(tmp,'actions/edit-text/ACTION.md'),original=fs.readFileSync(file,'utf8');
   fs.unlinkSync(file);
   try{assert.throws(()=>lifecycle(tmp,'publish',{process:'example'}));}finally{fs.writeFileSync(file,original);}
+ });
+ check('publishing a root renderer keeps a current receipt and pins its colocated demo',()=>{
+  const process='sdd-stories-report',dir=path.join(tmp,'processes',process);
+  const definition=path.join(dir,'PROCESS.md'),receipt=path.join(dir,'publication.json');
+  const original=fs.readFileSync(definition,'utf8'),published=fs.readFileSync(receipt);
+  const renderer=path.join(dir,'report.js'),demoCase=`processes/${process}/demo/root-renderer.json`;
+  try{
+   fs.copyFileSync(path.join(dir,'renderers/report.js'),renderer);
+   fs.writeFileSync(definition,original.replace('/renderers/report.js','/report.js'));
+   write(demoCase,JSON.stringify({expect:{'task-records':{meta:{label:'SDD'}}}}));
+   const params={dataFile:`processes/${process}/fixture.json`,wantsMail:false};
+   lifecycle(tmp,'publish',{process,mode:'demo',params});
+   assert.equal(lifecycle(tmp,'status',{process}).status,'published');
+   const run=journal.start(tmp,{process,mode:'demo',demoCase,params});
+   assert.equal(journal.operation(tmp,'next',{output:run.output}).operation,'execute');
+   write(demoCase,JSON.stringify({expect:{'task-records':{meta:{label:'other'}}}}));
+   assert.throws(()=>journal.operation(tmp,'next',{output:run.output}),error=>error.recovery?.code==='demo-case-changed');
+   assert.equal(lifecycle(tmp,'status',{process}).status,'draft');
+  }finally{
+   fs.writeFileSync(definition,original);fs.writeFileSync(receipt,published);
+   fs.rmSync(renderer,{force:true});fs.rmSync(path.join(tmp,demoCase),{force:true});
+  }
  });
  check('classification rejects inconsistent counters and missing members before advancing',()=>{
   const params={dataFile:'processes/info-povod/fixture.json',methodologyCheck:'no',runDate:'2026-11-07'};

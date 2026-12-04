@@ -154,7 +154,8 @@ function resolveStore(cwd,config,slot,explicit,fields=[],serverOverride=undefine
  const binding=resolveService(config,String(entry.mcpServer),serverOverride,{level:config.origins[entry.id]});
  return {id:entry.id,configFile:FILES[config.origins[entry.id]],adapterFile,mcpServer:binding.server,mcpService:binding.service,mcpSource:binding.source,mcpLiteral:!!binding.literal,fields,settings:entry};
 }
-function resolveProcess(cwd,name,params={},overrides=params){
+function resolveProcess(cwd,name,params={},overrides=params,authorizedActs){
+ const actScope=require('../runtime/act-scope');
  const {processModel,NAME}=require('../entities/process-model'),{stepParams,childParams,action,processSettings}=require('../entities/process-dependencies');
  if(!NAME.test(name||'')||!object(params))throw new Error('Нужны имя процесса и объект параметров');
  const configFiles=new Set(),connections=[],missing=[],visiting=new Set(),paramOrigins={},maxDepth=loadMaster(cwd).execution.maxProcessDepth;
@@ -167,7 +168,7 @@ function resolveProcess(cwd,name,params={},overrides=params){
   if(!configCache.has(key))configCache.set(key,loadConfig(cwd,levels));
   return configCache.get(key);
  }
- function visit(process,inherited,depth){
+ function visit(process,inherited,depth,paths){
   if(visiting.has(process)||depth>=maxDepth)throw new Error('Цикл или глубина подпроцессов');visiting.add(process);
   const model=processModel(fs.readFileSync(inside(cwd,`processes/${process}/PROCESS.md`),'utf8'));
   if(model.errors.length)throw new Error(model.errors.join('; '));
@@ -177,9 +178,9 @@ function resolveProcess(cwd,name,params={},overrides=params){
   for(const [key,rel]of Object.entries(settings.origins))paramOrigins[process+':'+key]=rel;
   const values={...model.data.params,...settings.params,...inherited};
   for(const step of model.steps){
-   if(step.kind==='process'){visit(step.ref,childParams(cwd,model,step,values,{},overrides),depth+1);continue;}
+   if(step.kind==='process'){visit(step.ref,childParams(cwd,model,step,values,{},overrides),depth+1,actScope.forChild(paths,step.name));continue;}
    if(step.kind!=='action')continue;
-   const meta=action(cwd,step.ref);if(meta.kind==='transform')continue;
+   const meta=action(cwd,step.ref);if(!actScope.needsConnection(meta.kind,step.name,paths))continue;
    for(const slot of ['taskStore','codeStore'].filter(slot=>meta.consumes.params.includes(slot))){
     try{
      const levels=model.data.requires?.config||[];if(!levels.length)throw new Error('requires.config не объявлен для сетевого шага');
@@ -192,7 +193,7 @@ function resolveProcess(cwd,name,params={},overrides=params){
   }
   visiting.delete(process);
  }
- visit(name,params,0);
+ visit(name,params,0,authorizedActs);
  return {ready:missing.length===0,process:name,configFiles:[...configFiles],connections,paramOrigins,legacySettings:[...configFiles].filter(file=>/^config\/(master|team|my)\/processes\//.test(file)),readFiles:[...new Set(connections.map(item=>item.adapterFile))],missing,note:'Доступность MCP-инструментов проверяется отдельно в среде агента.'};
 }
 module.exports={FILES,loadMaster,loadConfig,selectedStore,selectedResource,querySpec,requireQueryRoles,instanceRef,requiredFields,resolveService,isAlias,similarAliases,similarNames,resolveStore,resolveProcess};

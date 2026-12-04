@@ -9,6 +9,7 @@ const {dependencies,action,stepParams,childParams,declaredParams}=require('../en
 const {validateArtifact}=require('../contracts/artifact-contract');
 const {updateHistory}=require('./history');
 const storage=require('./run-storage'),trust=require('./trust'),demo=require('./demo-case');
+const actScope=require('./act-scope');
 const simulate=Symbol('simulate');
 const computed=Symbol('computed');
 const {validateDefinition,branchChoice,validateRunInput}=require('../entities/process-definition');
@@ -88,12 +89,14 @@ function startNew(cwd,spec,environment={},request={}){
  if(!NAME.test(spec.process||'')||!['local','live','demo'].includes(spec.mode))throw new Error('Нужны process и mode');
  if(spec.definitionTest&&spec.mode==='live')throw new Error('definitionTest допускает только local/demo без внешних изменений');
  if(spec.demoCase!==undefined&&spec.mode!=='demo')throw demo.error('demo-case-invalid','demoCase доступен только в demo');
+ if(spec.authorizedActs!==undefined&&(spec.mode!=='live'||!environment.agentActs))throw new Error('authorizedActs доступен только для штатного live-запуска через GigaCode');
  const draft=processModel(fs.readFileSync(inside(cwd,`processes/${spec.process}/PROCESS.md`),'utf8'));
  const params=effectiveParams(cwd,spec,declaredParams(cwd,spec.process,draft));
  const overrides=Object.fromEntries(Object.keys({...spec.params,...spec.explicitParams}).map(key=>[key,params[key]]));
  if(!spec.definitionTest)require('../entities/process-release').admitPublished(cwd,spec.process,params,overrides);
  if(spec.demoCase!==undefined)demo.read(cwd,spec.process,spec.demoCase);
  const model=validateDefinition(cwd,spec.process);if(model.data.status!=='действует')throw new Error('Процесс устарел');
+ if(spec.authorizedActs!==undefined)actScope.validate(cwd,model,spec.authorizedActs);
  const slug=(spec.mode==='demo'?'проба-':'')+(spec.slug||spec.process);
  validateRunInput(cwd,spec.process,model,params,{mode:spec.mode});
  const proposed=request.output?inside(cwd,'outputs/'+request.output):runFolderUnique(cwd,`${spec.date}_${slug}`);if(!proposed)throw new Error('Неверное/занятое имя output');const output=path.basename(proposed),dir=inside(cwd,`outputs/${output}/.run`);
@@ -115,6 +118,7 @@ function startNew(cwd,spec,environment={},request={}){
  if(generatedInput)snapshots[generatedInput]=hash(spec.inputText);
  const state={schemaVersion:2,revision:0,sourceDescription:spec.inputText!==undefined?'переданный текст пользователя':'локальные файлы и артефакты процесса',last_step:0,last_step_name:'',next_step:model.entry,status:'running',params,updated:now(),artifacts:{},artifactHashes:{},recordedArtifacts:{},published:{},pending:null,cursorProcess:spec.process,stack:[],scopeParams:structuredClone(params),title:String(spec.title||model.data.title||model.data.description||spec.process).replace(/[\r\n]/g,' '),identity:{runId:crypto.randomUUID(),environmentFiles:environment.files||[],definitionTest:spec.definitionTest===true,process:spec.process,mode:spec.mode,date:spec.date,extraFiles:spec.files||[],overrides,params:structuredClone(params),hashAlgorithm:'sha256',files:snapshots}};
  if(spec.demoCase!==undefined)state.identity.demoCase=spec.demoCase;
+ if(spec.authorizedActs!==undefined)state.identity.authorizedActs=[...spec.authorizedActs];
  state.identity.sourceRevision=require('../core/paths').gitRevision(cwd);
  if(request.identity)state.identity.startRequest=request.identity;
  const events=[{ts:now(),type:'started',process:spec.process,mode:spec.mode}];
@@ -179,6 +183,7 @@ function operationLocked(cwd,command,spec,environment={}){
   const verified=storage.verify(dir),state=json(inside(dir,'state.json'));
   if(state.schemaVersion===2&&!verified)throw new Error('Нарушена согласованность: отсутствует checkpoint');
   if(!['running','completed','failed'].includes(state.status))throw new Error('Недопустимый статус процесса');
+  if(state.identity.authorizedActs!==undefined&&!environment.agentActs)throw new Error('Запуск с authorizedActs продолжайте через штатный CLI');
   if(state.identity.startRequest?.requestFileHash&&hash(fs.readFileSync(inside(dir,'start-request.json')))!==state.identity.startRequest.requestFileHash)throw new Error('Изменён сохранённый запрос start');
   const events=[];
   function event(unused,type,data={}){const row={ts:now(),type,...data};events.push(row);return row;}
@@ -205,15 +210,23 @@ function operationLocked(cwd,command,spec,environment={}){
   }
   const model=validateDefinition(cwd,state.cursorProcess);
   const checkingDemo=state.identity.mode==='demo'&&state.identity.definitionTest;
+  function isAuthorizedAct(path){return environment.agentActs&&state.identity.authorizedActs?.includes(path);}
   function demoAttempt(step){
    if(state.pending?.simulation)return state.pending.simulation;
-   const route=[...state.stack.map(frame=>frame.call),step.name].join('/');
+   const route=actScope.route(state.stack,step.name);
    const index=rows(dir).filter(event=>event.type==='step_started'&&event.index===state.last_step+1&&event.simulation?.route===route).length;
    return {route,index};
   }
   function demoReply(attempt){return demoCase?.effects[attempt.route]?.[attempt.index];}
   function verifyEffect(outcome){
-   if(state.identity.mode==='live')return trust.verify(environment,'effect',effectRequest(),spec.effect,outcome);
+   if(state.identity.mode==='live'){
+    const request=effectRequest();
+    if(state.pending.approval?.verification==='run-scope-recorded'){
+     if(!isAuthorizedAct(actScope.route(state.stack,state.pending.step)))throw new Error('Действие отсутствует в области запуска');
+     return actScope.observation(request,spec.effect,outcome);
+    }
+    return trust.verify(environment,'effect',request,spec.effect,outcome);
+   }
    const attempt=state.pending.simulation;
    if(!spec[simulate]||!attempt||demoReply(attempt)?.outcome!==outcome)throw demo.error('demo-effect-unavailable','Исход demo определяет контроллер по сценарию');
    return {verification:'simulated',outcome};
@@ -254,10 +267,11 @@ function operationLocked(cwd,command,spec,environment={}){
    if(step.kind==='process')return {...responsePaths,status:state.status,operation:'enter',spec:{output:spec.output,step:step.name},process:step.ref};
    const meta=action(cwd,step.ref),params=state.pending?.params||stepParams(state.params,step,state.identity.overrides,Object.fromEntries(Object.entries(state.artifacts).map(([name,file])=>[name,path.relative(cwd,inside(dir,file))])),meta.defaults),context={cwd,processName:state.cursorProcess,actionName:step.ref,meta,params,mode:state.identity.mode};
    if(meta.kind==='act'){
+    const route=actScope.route(state.stack,step.name);
     const target={output:spec.output,step:step.name,...(state.pending?{attemptId:state.pending.id}:{})};
     const saved=[state,...state.stack.slice().reverse()].find(frame=>frame.last_artifact);
     const partialResult=saved?inside(dir,saved.artifacts[saved.last_artifact]):null;
-    const card={...responsePaths,status:state.status,action:step.ref,spec:target,partialResult};
+    const card={...responsePaths,status:state.status,action:step.ref,kind:'act',route,spec:target,partialResult};
     if(state.identity.mode!=='live'){
      const attempt=demoAttempt(step),reply=demoReply(attempt);
      const unknown=state.pending?.simulation&&reply?.outcome==='unknown';
@@ -265,8 +279,18 @@ function operationLocked(cwd,command,spec,environment={}){
      return {...card,stepStatus:'blocked',operation:'blocked',verificationAvailable:false,recovery:{code:unknown?'demo-effect-unknown':'demo-effect-unavailable',route:attempt.route},instruction:unknown?'Сценарий оставил исход неизвестным. Попытка сохранена; повтор запрещён.':'Для проверки этого шага используйте demo со сценарием и ответом для текущего пути. Внешний вызов недоступен.'};
     }
     if(state.pending){
+     if(state.pending.approval?.verification==='run-scope-recorded'&&isAuthorizedAct(route)){
+      return {...card,operation:'reconcile',params:state.pending.params,readFiles:[`actions/${step.ref}/ACTION.md`],
+       save:saveRequest(cwd,state,spec.output),effectRequest:effectRequest(),attemptId:state.pending.id,effectSource:'agent-observed',
+       instruction:'Сверьте исход текущей попытки чтением в той же системе. Applied разрешает save, подтверждённый not-applied — retry, unknown сохраняет попытку без повтора.'};
+     }
      const recovery=channel(environment,['verifyEffect']);
      return {...card,operation:'reconcile',params:state.pending.params,readFiles:[`actions/${step.ref}/ACTION.md`],save:saveRequest(cwd,state,spec.output),effectRequest:effectRequest(),verificationAvailable:!recovery,...(recovery?{recovery}:{}),attemptId:state.pending.id,instruction:'Сверьте исход текущей попытки. Applied разрешает save, not-applied — retry, unknown сохраняет попытку. Внешний вызов не повторяйте.'};
+    }
+    if(environment.agentActs){
+     if(!isAuthorizedAct(route))return {...card,stepStatus:'blocked',operation:'blocked',recovery:actScope.blocked(route),instruction:'Запись не входит в исходное поручение этого прогона. Используйте уже сохранённые результаты.'};
+     return {...card,operation:'begin',params:prepareAction(step,meta),readFiles:[`actions/${step.ref}/ACTION.md`],
+      instruction:'Действие входит в исходное поручение. Вызовите begin, выполните один вызов по pending.params и перейдите к сверке через next.'};
     }
     const recovery=channel(environment,['verifyApproval','verifyEffect']),prepared=prepareAction(step,meta);
     return {...card,stepStatus:'blocked',operation:'approval-required',params:prepared,approvalRequest:actionRequest(step,prepared),verificationAvailable:!recovery,...(recovery?{recovery}:{}),instruction:'До begin нужны проверенный approval и канал сверки исхода. При недоступности канала восстановите подключённую доверенную интеграцию.'};
@@ -320,11 +344,18 @@ function operationLocked(cwd,command,spec,environment={}){
    const simulation=simulating?demoAttempt(step):null;
    const reply=simulation?demoReply(simulation):null;
    if(simulating&&(!spec[simulate]||!reply))throw demo.error('demo-effect-unavailable','Внешнее изменение допустимо только в live; для симуляции используйте run execute со сценарием demo');
-   const unavailable=meta.kind==='act'&&!simulating?channel(environment,['verifyApproval','verifyEffect']):null;
+   const route=actScope.route(state.stack,step.name);
+   const agentAct=meta.kind==='act'&&!simulating&&environment.agentActs;
+   if(agentAct&&!isAuthorizedAct(route))throw Object.assign(new Error('Запись не входит в исходное поручение этого прогона'),{recovery:actScope.blocked(route)});
+   const unavailable=meta.kind==='act'&&!simulating&&!agentAct?channel(environment,['verifyApproval','verifyEffect']):null;
    if(unavailable)throw Object.assign(new Error('Нет доверенного канала '+unavailable.missing.join(', ')+'; операция заблокирована'),{recovery:unavailable});
    const params=prepareAction(step,meta);
    if(reply?.params&&!demo.matches(reply.params,params))throw demo.error('demo-params-mismatch','Подготовленные параметры действия не совпадают с ожидаемыми',{route:simulation.route});
-   const approval=meta.kind==='act'&&!simulation?trust.verify(environment,'approval',actionRequest(step,params),spec.approval,'approved'):null;
+   let approval=null;
+   if(meta.kind==='act'&&!simulation){
+    const request=actionRequest(step,params);
+    approval=agentAct?{verification:'run-scope-recorded',requestId:request.id}:trust.verify(environment,'approval',request,spec.approval,'approved');
+   }
    state.next_step=step.name;state.pending={id:crypto.randomUUID(),step:spec.step,process:state.cursorProcess,index:state.last_step+1,params,...(approval?{approval}:{}),...(simulation?{simulation}:{})};
    event(dir,'step_started',{id:state.pending.id,step:spec.step,process:state.cursorProcess,index:state.pending.index,...(simulation?{simulation}:{})});
   }else if(command==='retry'){
@@ -418,7 +449,7 @@ function executeLocked(cwd,spec,environment){
  else if(spec.step!==card.spec?.step)throw new Error('Текущий шаг карточки — '+card.spec?.step+': передайте его spec без изменений');
  else if(card.operation!=='execute'){
   if(card.recovery)throw Object.assign(new Error(card.instruction),{recovery:card.recovery,summaryFile:card.summaryFile});
-  const instruction=card.operation==='begin'?'Вызовите run begin с spec карточки next, выполните ACTION.md и сохраните результат через run save.':card.operation==='model'?'Шаг уже начат: выполните ACTION.md и сохраните результат через run save.':card.operation==='approval-required'?'Внешнее действие заблокировано до проверенного approval receipt доверенного хоста.':card.operation==='reconcile'?'Сначала получите проверенное свидетельство исхода через доверенный хост; повтор действия запрещён.':'Вызовите run next для допустимой операции.';
+  const instruction=card.operation==='reconcile'?'Сначала сверьте исход текущей попытки; повтор действия запрещён.':card.kind==='act'?card.instruction:card.operation==='begin'?'Вызовите run begin с spec карточки next, выполните ACTION.md и сохраните результат через run save.':card.operation==='model'?'Шаг уже начат: выполните ACTION.md и сохраните результат через run save.':'Вызовите run next для допустимой операции.';
   throw Object.assign(new Error('Этот шаг не имеет штатного локального вычисления. '+instruction),{summaryFile:card.summaryFile});
  }
  if(card.simulated){

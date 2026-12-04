@@ -66,6 +66,42 @@ try{
   assert.throws(()=>integration.run(tmp,'begin',begin,failingHost),error=>error.recovery?.code==='act-channel-error'&&!error.message.includes('private-host-detail'));
   assert.equal(integration.run(tmp,'begin',begin,host.environment).pending.approval.verification,'adapter-verified');
  });
+ check('standard GigaCode uses the start scope and reconciles the attempt through MCP observations',()=>{
+  const {run}=require('../../tools/lib/integrations/gigacode-run');
+  const base={process:'my-publication-act',mode:'live',slug:'scope'};
+  const readOnly=run(tmp,'start',base).output;
+  const blocked=run(tmp,'next',{output:readOnly});
+  assert.equal(blocked.recovery.code,'act-outside-request');
+  assert.throws(()=>run(tmp,'begin',{...blocked.spec,authorizedActs:['write']}),error=>error.recovery?.code==='act-outside-request');
+  for(const path of ['missing','write/child'])assert.throws(()=>run(tmp,'start',{...base,authorizedActs:[path]}),/authorizedActs/);
+  assert.throws(()=>run(tmp,'start',{...base,mode:'demo',authorizedActs:['write']}),/authorizedActs/);
+  const request={...base,authorizedActs:['write'],idempotencyKey:'act-scope'};
+  const {output}=run(tmp,'start',request);
+  assert.equal(run(tmp,'start',request).output,output);
+  assert.throws(()=>run(tmp,'start',{...request,authorizedActs:[]}),/с другими параметрами/);
+  const card=run(tmp,'next',{output});
+  assert.equal(card.operation,'begin');
+  assert.equal(card.kind,'act');
+  const begun=run(tmp,'begin',card.spec);
+  assert.equal(begun.pending.approval.verification,'run-scope-recorded');
+  const attempt=run(tmp,'recover',{output});
+  assert.equal(attempt.operation,'reconcile');
+  assert.equal(attempt.attemptId,begun.pending.id);
+  const effect={source:'agent-observed',requestId:attempt.effectRequest.id,evidence:'read-back',reference:'CRTEST-412'};
+  for(const command of ['save','retry','fail']){
+   assert.throws(()=>run(tmp,command,{...attempt.save,content:{text:'receipt'},effect:{...effect,outcome:'unknown'}}),error=>error.recovery?.code==='act-effect-unconfirmed');
+  }
+  run(tmp,'retry',{...attempt.spec,effect:{...effect,outcome:'not-applied',evidence:'provider-rejection'}});
+  const second=run(tmp,'begin',run(tmp,'next',{output}).spec);
+  assert.notEqual(second.pending.id,attempt.attemptId);
+  const reconcile=run(tmp,'next',{output});
+  assert.throws(()=>run(tmp,'save',{...reconcile.save,content:{text:'receipt'},effect:{...effect,outcome:'applied'}}),error=>error.recovery?.code==='act-effect-unconfirmed');
+  const observed={...effect,requestId:reconcile.effectRequest.id,outcome:'applied'};
+  run(tmp,'save',{...reconcile.save,content:{text:'receipt'},effect:observed});
+  const rows=fs.readFileSync(path.join(tmp,'outputs',output,'.run/trace.jsonl'),'utf8').trim().split('\n').map(JSON.parse);
+  assert.equal(rows.find(row=>row.type==='step_completed').effect.verification,'agent-observed');
+  assert.equal(run(tmp,'finish',{output,resultName:'receipt.json'}).status,'completed');
+ });
  check('demo completion requires simulated routes and automatic sources must use fixtures',()=>{
   const demoCase='processes/sdd-stories-report/demo/exercise.json';
   write(demoCase,JSON.stringify({effects:{'expected-write':[{outcome:'applied',content:{text:'unused'}}]}}));

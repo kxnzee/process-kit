@@ -28,19 +28,19 @@ JSON-строка на месте пути не принимается. Посл
 
 | Операция | Поля spec | Когда выполнять |
 |---|---|---|
-| start | process, mode: local/live/demo; необязательные date, slug, title, inputText, params, explicitParams, files, idempotencyKey, definitionTest, demoCase | Один логический start до первого действия. Повтор после сбоя использует тот же spec и ключ. demoCase доступен только в demo. |
+| start | process, mode: local/live/demo; необязательные date, slug, title, inputText, params, explicitParams, files, idempotencyKey, definitionTest, demoCase, authorizedActs | Один логический start. При повторе сохрани spec и ключ. Для порученных записей в live перечисли точные пути шагов act в authorizedActs. |
 | next | output | Получить проверенную карточку следующего шага без выполнения. |
 | choose | output, step текущей развилки, target; decision для model/user; для user — смысл явного ответа человека или тестовый выбор в demo с definitionTest; approval: {source: adapter, requestId, proof} необязателен | Зафиксировать разрешённую ветку; поддерживает цепочки развилок. Затем next. |
 | recover | output | Завершить прерванную запись и получить следующую карточку без повтора внешнего действия. |
-| retry | output, attemptId, effect: {source: adapter, requestId, proof} | VerifyEffect должен подтвердить not-applied; новый begin требует нового approval. |
+| retry | output, attemptId, effect текущей попытки | Только при установленном not-applied. Затем next и новый begin в пределах исходного поручения. |
 | execute | output, step; attemptId для уже начатой попытки | Выполнить локальную функцию или симулировать act по demoCase. Внешних вызовов нет. При demo-source-execute-required получи карточку next и выполни её. |
-| begin | output, step; для live act approval: {source: adapter, requestId, proof} | Только текущий узел после choose. Для live act также нужен доступный verifyEffect. Результат содержит pending.params и attemptId. |
-| save | output, step, attemptId, artifact, extension: json/md/txt, content, next; для act effect: {source: adapter, requestId, proof}, проверенный verifyEffect с applied | После действия: artifact и next ровно из шага, JSON content — объект, текст — строка. |
+| begin | output, step | Только текущий узел после choose. В live CLI запись допускает scope из start. Интеграция с независимой проверкой добавляет approval receipt. Результат содержит pending.params и pending.id. |
+| save | output, step, attemptId, artifact, extension: json/md/txt, content, next; для act effect текущей попытки | После действия: artifact и next ровно из шага, JSON content — объект, текст — строка. Для act нужен установленный applied. |
 | enter | output, step | Для узла процесс:, step — узел родителя, не имя ребёнка. |
 | leave | output | После end ребёнка; возвращает параметры и продолжение родителя. |
 | finish | output, resultName; необязательный summary | После конца корневого маршрута без pending и без stack. |
 | publish | output, artifact, name | После finish, только если рядом с главным результатом нужен ещё один артефакт прогона: отчёт при черновике письма. |
-| fail | output, reason; для pending act effect: {source: adapter, requestId, proof} с verified not-applied | При остановке: безопасная причина без секретов. |
+| fail | output, reason; для pending act effect текущей попытки | При остановке укажи безопасную причину. Для начатого act нужен установленный not-applied. |
 | diagnose | output | По процедуре rk-diagnose после передачи точного output и безопасных фактов; не повторяет процесс. |
 
 Start и его повтор возвращают state.params, entities, connections, access, readFiles (точки входа);
@@ -69,6 +69,16 @@ delegation:"agent" и требование передать шаг отдель�
 процесса или готовые ответы тестов не использовать. Для live нужны доступные средства
 чтения; для шагов с подключением также нужны connections и доступный MCP. Для act
 требуется разрешение на конкретное внешнее изменение.
+
+В штатном live scope задаётся массивом `authorizedActs` при start. Например,
+`["apply-outcome"]` или `["check-cr/apply-outcome"]` для шага внутри подпроцесса.
+Старт со scope разрешает только перечисленные шаги в исходном поручении.
+На `reconcile` с `effectSource: "agent-observed"` используй
+`effect: {source: "agent-observed", requestId, outcome, evidence, reference}`.
+Возьми requestId из effectRequest.id. Для applied используй read-back.
+Для not-applied используй однозначное read-back или явный provider-rejection.
+В reference передавай короткий ID объекта, операции или ответа без URL и секретов.
+Интеграция с независимой проверкой использует effect с source=adapter, requestId и proof.
 
 Формат demoCase, проверка ожидаемых результатов и обработка recovery описаны в
 [методике проверки процессов](../../../../docs/process-quality-and-recovery.md).

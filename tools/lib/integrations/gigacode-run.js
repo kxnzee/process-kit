@@ -14,7 +14,7 @@ function environment(mode){
   }
  };
 }
-function run(cwd,command,spec){
+function run(cwd,command,spec,host={}){
  if(!commands.includes(command))throw new Error('Неизвестная операция run');
  if(!spec||typeof spec!=='object'||Array.isArray(spec))throw new Error('Нужен объект spec');
  if(command!=='start'){
@@ -38,6 +38,8 @@ function run(cwd,command,spec){
   if(command==='recover'&&fs.existsSync(transaction))access(JSON.parse(JSON.parse(fs.readFileSync(transaction,'utf8')).state));
  }
  const options=environment(spec.mode);
+ // Only the embedding host can supply verifiers. CLI JSON never configures them.
+ for(const method of ['verifyApproval','verifyEffect'])if(typeof host?.[method]==='function')options[method]=host[method].bind(host);
  if(command==='start')return controller.start(cwd,spec,options);
  if(command==='execute')return controller.execute(cwd,spec,options);
  return controller.operation(cwd,command,spec,options);

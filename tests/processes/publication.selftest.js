@@ -6,24 +6,79 @@ try{
  // The public GigaCode seam requires a real personal scope for private definitions.
  require('node:child_process').execFileSync('git',['init','-b','my'],{cwd:tmp,stdio:'ignore'});
  write('config/my/config.json',JSON.stringify({schemaVersion:2,teamId:null,profile:{name:'Test',email:'test@example.invalid'},storage:{mode:'local'},taskStores:[],codeStores:[],defaults:{},preferences:{}}));
- check('definitionTest does not bypass act approval in local/demo and incomplete runs cannot certify route coverage',()=>{
+ check('act simulation uses a pinned demo case and cannot certify a live effect',()=>{
   fs.cpSync(path.join(tmp,'actions/example'),path.join(tmp,'actions/my-publication-act'),{recursive:true});
   const file=path.join(tmp,'actions/my-publication-act/ACTION.md');
   fs.writeFileSync(file,fs.readFileSync(file,'utf8').replace('name: example','name: my-publication-act').replace('kind: transform','kind: act').replace('adapter: none','adapter: jira'));
-  write('processes/my-publication-act/PROCESS.md','---\nname: my-publication-act\nversion: 1.0.0\narea: test\nstatus: действует\npublication: required\ndescription: Definition approval regression\nexample: test\nentry: write\nparams:\n  text: receipt\n  rule: default\n---\n## Шаги\n### write\n- действие: my-publication-act\n- артефакт: receipt\n- следующий: end\n');
+  write('processes/my-publication-act/PROCESS.md','---\nname: my-publication-act\nversion: 1.0.0\narea: test\nstatus: действует\npublication: required\ndescription: Definition approval regression\nexample: test\nentry: write\nrequires:\n  actions: [my-publication-act]\n  processes: []\n  context: []\n  config: []\nparams:\n  text: receipt\n  rule: default\n---\n## Шаги\n### write\n- действие: my-publication-act\n- артефакт: receipt\n- следующий: end\n');
   assert.equal(lifecycle(tmp,'validate',{process:'my-publication-act'}).status,'validated');
   const integration=require('../../tools/lib/integrations/gigacode-run');
-  for(const mode of ['local','demo']){
-   const {output}=integration.run(tmp,'start',{process:'my-publication-act',mode,definitionTest:true});
-   const card=integration.run(tmp,'next',{output});assert.equal(card.operation,'approval-required');assert.equal(card.verificationAvailable,false);
-   assert.throws(()=>integration.run(tmp,'begin',card.spec),/Нет доверенного канала verifyApproval/);
-   assert.throws(()=>lifecycle(tmp,'test',{process:'my-publication-act',outputs:[output]}),/Требуется завершённый/);
-  }
   const spec={process:'my-publication-act'};
+  for(const mode of ['local','demo']){
+   const {output}=integration.run(tmp,'start',{...spec,mode,definitionTest:true});
+   const card=integration.run(tmp,'next',{output});assert.equal(card.operation,'blocked');assert.equal(card.recovery.code,'demo-effect-unavailable');
+   assert.throws(()=>integration.run(tmp,'begin',card.spec),error=>error.recovery?.code==='demo-effect-unavailable');
+   assert.throws(()=>lifecycle(tmp,'test',{...spec,outputs:[output]}),/Требуется завершённый/);
+  }
   assert.equal(lifecycle(tmp,'publish',spec).scope,'definition');
   assert.equal(lifecycle(tmp,'validate',spec).status,'published');
+  const startCase=(name,scenario)=>{
+   const demoCase=`processes/${spec.process}/demo/${name}.json`;
+   write(demoCase,JSON.stringify(scenario));
+   const request={...spec,mode:'demo',definitionTest:true,demoCase,idempotencyKey:'demo-'+name};
+   return {request,output:integration.run(tmp,'start',request).output};
+  };
+  const applied={outcome:'applied',params:{text:'receipt'},content:{text:'receipt'}};
+  const fixture=startCase('applied',{effects:{write:[{outcome:'not-applied'},applied]},expect:{receipt:{text:'receipt'}}});
+  const run=operation=>integration.run(tmp,operation,{output:fixture.output,step:'write'});
+  assert.equal(integration.run(tmp,'start',fixture.request).output,fixture.output);
+  assert.equal(run('next').simulated,true);
+  assert.throws(()=>run('begin'),error=>error.recovery?.code==='demo-effect-unavailable');
+  run('execute');
+  run('execute');
+  assert.equal(integration.run(tmp,'finish',{output:fixture.output,resultName:'receipt.json'}).status,'completed');
+  const rows=fs.readFileSync(path.join(tmp,'outputs',fixture.output,'.run/trace.jsonl'),'utf8').trim().split('\n').map(JSON.parse);
+  assert.equal(rows.filter(row=>row.type==='step_started').length,2);
+  assert.deepEqual(rows.find(row=>row.type==='step_completed').effect,{verification:'simulated',outcome:'applied'});
+  assert.equal(lifecycle(tmp,'test',{...spec,outputs:[fixture.output]}).scope,'local/demo');
+  assert.equal(JSON.parse(fs.readFileSync(path.join(tmp,'processes',spec.process,'publication.json'))).files[fixture.request.demoCase],undefined);
+  assert.throws(()=>integration.run(tmp,'start',{...spec,mode:'live',demoCase:fixture.request.demoCase}),/только в demo/);
+  const unknown=startCase('unknown',{effects:{write:[{outcome:'unknown'}]}});
+  const blocked=integration.run(tmp,'execute',{output:unknown.output,step:'write'});
+  assert.equal(blocked.recovery.code,'demo-effect-unknown');
+  assert.equal(integration.run(tmp,'recover',{output:unknown.output}).spec.attemptId,blocked.spec.attemptId);
+  assert.throws(()=>integration.run(tmp,'retry',blocked.spec),error=>error.recovery?.code==='demo-effect-unavailable');
+  fs.unlinkSync(path.join(tmp,unknown.request.demoCase));
+  assert.throws(()=>integration.run(tmp,'recover',{output:unknown.output}),error=>error.recovery?.code==='demo-case-changed');
+  const mismatch=startCase('mismatch',{effects:{write:[applied]},expect:{receipt:{text:'different'}}});
+  integration.run(tmp,'execute',{output:mismatch.output,step:'write'});
+  assert.throws(()=>integration.run(tmp,'finish',{output:mismatch.output,resultName:'receipt.json'}),error=>error.recovery?.code==='demo-result-mismatch');
+  write(mismatch.request.demoCase,JSON.stringify({effects:{write:[applied]}}));
+  assert.throws(()=>integration.run(tmp,'recover',{output:mismatch.output}),error=>error.recovery?.code==='demo-case-changed');
   const {output}=integration.run(tmp,'start',{...spec,mode:'live'});
-  assert.equal(integration.run(tmp,'next',{output}).operation,'approval-required');
+  const host=require('../trusted-integration')(),onlyApproval={verifyApproval:host.environment.verifyApproval};
+  const blockedLive=integration.run(tmp,'next',{output},onlyApproval);
+  assert.equal(blockedLive.operation,'approval-required');
+  assert.deepEqual(blockedLive.recovery.missing,['verifyEffect']);
+  const begin={...blockedLive.spec,approval:host.receipt(blockedLive.approvalRequest)};
+  assert.throws(()=>integration.run(tmp,'begin',begin,onlyApproval),error=>error.recovery?.code==='act-channel-unavailable');
+  const failingHost={...host.environment,verifyApproval(){throw new Error('private-host-detail');}};
+  assert.throws(()=>integration.run(tmp,'begin',begin,failingHost),error=>error.recovery?.code==='act-channel-error'&&!error.message.includes('private-host-detail'));
+  assert.equal(integration.run(tmp,'begin',begin,host.environment).pending.approval.verification,'adapter-verified');
+ });
+ check('demo completion requires simulated routes and automatic sources must use fixtures',()=>{
+  const demoCase='processes/sdd-stories-report/demo/exercise.json';
+  write(demoCase,JSON.stringify({effects:{'expected-write':[{outcome:'applied',content:{text:'unused'}}]}}));
+  const process='sdd-stories-report',dataFile=`processes/${process}/fixture.json`;
+  const {output}=journal.start(tmp,{process,mode:'demo',definitionTest:true,demoCase,params:{dataFile,wantsMail:false}});
+  const begun=journal.operation(tmp,'begin',{output,step:'fetch'});
+  const actual=JSON.parse(fs.readFileSync(path.join(tmp,dataFile),'utf8')).result;
+  assert.throws(()=>journal.operation(tmp,'save',{...begun.save,content:actual}),error=>error.recovery?.code==='demo-source-execute-required');
+  for(const step of ['fetch','read-code','assess','compose'])journal.execute(tmp,{output,step});
+  const gate=journal.operation(tmp,'next',{output});
+  journal.operation(tmp,'choose',gate.spec);
+  assert.throws(()=>journal.operation(tmp,'finish',{output,resultName:'report.md'}),error=>error.recovery?.code==='demo-effect-unexercised');
+  assert.equal(fs.existsSync(path.join(tmp,'outputs',output,'report.md')),false);
  });
  for(const process of ['example','sdd-stories-report','info-povod'])check(`${process}: validate, every branch, publish and normal run`,()=>{
   const published=publishDefinition(tmp,process);

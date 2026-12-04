@@ -92,7 +92,8 @@ function writeReceipt(cwd,operation,spec,model,file){
    const card=require('../runtime/run-journal').operation(cwd,'next',{output});
    const dir=inside(cwd,`outputs/${output}/.run`),state=JSON.parse(fs.readFileSync(inside(dir,'state.json'),'utf8'));
    if(card.status!=='completed'||state.identity.process!==spec.process||!state.identity.definitionTest||!['local','demo'].includes(state.identity.mode))throw new Error('Требуется завершённый local/demo definitionTest текущего процесса');
-   for(const f of publicationFiles(cwd,spec.process,Object.keys(state.identity.files),state.identity.params,state.identity.overrides))allFiles.add(f);
+   const runFiles=Object.keys(state.identity.files).filter(file=>file!==state.identity.demoCase);
+   for(const f of publicationFiles(cwd,spec.process,runFiles,state.identity.params,state.identity.overrides))allFiles.add(f);
    const rows=fs.readFileSync(inside(dir,'trace.jsonl'),'utf8').trim().split('\n').map(JSON.parse);
    for(const e of rows)if(e.type==='branch_decision')covered.add(`${e.process}:${e.step}:${e.next}`);
   }

@@ -26,7 +26,7 @@ Git clone обращается только к переданному и зар�
 
 ```javascript
 'use strict';
-const fs=require('node:fs'),path=require('node:path'),{execFileSync}=require('node:child_process');
+const fs=require('node:fs'),path=require('node:path'),{execFileSync,spawnSync}=require('node:child_process');
 const [origin,revision,target,name,email,...extra]=process.argv.slice(2);
 if(extra.length||!origin||origin.startsWith('-')||!/^[a-f0-9]{40}$/.test(revision||'')||!target||!name||!email)throw new Error('Нужны источник, полный SHA, новая папка, имя и email');
 const destination=path.resolve(target);
@@ -42,7 +42,8 @@ git('config','--local','branch.my.pushRemote','no_push');
 const config={schemaVersion:2,teamId:null,profile:{name,email},storage:{mode:'local'},taskStores:[],codeStores:[],defaults:{},preferences:{}};
 fs.writeFileSync(path.join(destination,'config/my/config.json'),JSON.stringify(config,null,2)+'\n',{flag:'wx',mode:0o600});
 execFileSync(process.execPath,['tools/kit.js','hooks-install'],{cwd:destination,stdio:'pipe'});
-const state=JSON.parse(execFileSync(process.execPath,['tools/kit.js','setup-status'],{cwd:destination,encoding:'utf8'}));
+const probe=spawnSync(process.execPath,['tools/kit.js','setup-status'],{cwd:destination,encoding:'utf8'});
+const state=JSON.parse(probe.stdout);
 if(!state.personalReady)throw new Error('Установка не готова: '+state.issues.join(', '));
 git('add','--','config/my/config.json');
 git('-c','commit.gpgsign=false','commit','-m','Личная настройка пилота RocKit','--only','--','config/my/config.json');

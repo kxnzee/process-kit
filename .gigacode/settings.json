@@ -94,29 +94,6 @@
         ]
       }
     ],
-    "SessionStart": [
-      {
-        "matcher": "startup|clear|resume",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "node .gigacode/skills/rk-agent-improvement/scripts/hook.cjs",
-            "timeout": 2000
-          }
-        ]
-      }
-    ],
-    "UserPromptSubmit": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "node .gigacode/skills/rk-agent-improvement/scripts/hook.cjs",
-            "timeout": 2000
-          }
-        ]
-      }
-    ],
     "Stop": [
       {
         "hooks": [

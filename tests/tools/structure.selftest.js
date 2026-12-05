@@ -153,6 +153,34 @@ try {
       assert.deepEqual(names,['.gitignore','README.md']);
     }finally{c.close();}
   });
+  check('описание скилла без реплик человека и раздутое описание дают предупреждения', () => {
+    const c = fixture({ copy: false });
+    const skill = (name, text) => c.write(`.gigacode/skills/${name}/SKILL.md`, `---\nname: ${name}\ndescription: >\n  ${text}\n---\n# ${name}\n`);
+    try {
+      skill('rk-a', 'Делает нужное. Применяй, когда человек говорит: «сделай по регламенту».');
+      skill('rk-bare', 'Делает полезное, но ни одной реплики человека в описании нет.');
+      skill('rk-long', 'Применяй, когда человек говорит: «доведи до результата». ' + 'Описание длинное и сигнал отбора в нём размывается. '.repeat(14));
+      c.write('GIGACODE.md', '## Карта скиллов и инструментов\n\n| Ситуация | Ответственный скилл |\n| --- | --- |\n'
+        + '| «сделай по регламенту» | [rk-a](.gigacode/skills/rk-a/SKILL.md) |\n'
+        + '| «сделай по регламенту» | [rk-bare](.gigacode/skills/rk-bare/SKILL.md) |\n'
+        + '| «доведи до результата» | [rk-long](.gigacode/skills/rk-long/SKILL.md) |\n');
+      c.validate(['--only', 'skills'], true, 'в description нет ни одной реплики человека');
+      c.validate(['--only', 'skills'], true, 'description длиннее 500 символов');
+      c.validate(['--only', 'skills'], true, 'уже есть в строке');
+    } finally { c.close(); }
+  });
+  check('скилл вне карты правил и ссылка карты на несуществующий скилл дают ошибки', () => {
+    const c = fixture({ copy: false });
+    const skill = (name, text) => c.write(`.gigacode/skills/${name}/SKILL.md`, `---\nname: ${name}\ndescription: >\n  ${text}\n---\n# ${name}\n`);
+    try {
+      skill('rk-a', 'Делает нужное. Применяй, когда человек говорит: «сделай по регламенту».');
+      skill('rk-orphan', 'Делает другое. Применяй, когда человек говорит: «собери отчёт отдельно».');
+      c.write('GIGACODE.md', '## Карта скиллов и инструментов\n\n| Ситуация | Ответственный скилл |\n| --- | --- |\n'
+        + '| «сделай по регламенту» | [rk-a](.gigacode/skills/rk-a/SKILL.md), [rk-ghost](.gigacode/skills/rk-ghost/SKILL.md) |\n');
+      c.validate(['--only', 'skills'], false, 'не назван ни в одной строке карты');
+      c.validate(['--only', 'skills'], false, 'карта ведёт на несуществующий скилл rk-ghost');
+    } finally { c.close(); }
+  });
   check('повтор поля в шапке', () => assert.ok(parseFrontmatter('---\nname: one\nname: two\n---').error));
   check('неподдерживаемая шапка', () => assert.ok(parseFrontmatter('---\nname: one\nnot yaml\n---').error));
 } finally { ctx.close(); }

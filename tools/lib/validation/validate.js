@@ -24,7 +24,7 @@ const fs = require('fs');
 const path = require('path');
 const { processModel, parameter, NAME } = require('../entities/process-model');
 const { execFileSync } = require('child_process');
-const { SETTINGS_FILE, clientPermissionsOnly } = require('../config/gigacode-settings');
+const { SETTINGS_FILE, clientOwnedOnly } = require('../config/gigacode-settings');
 const { inside } = require('../core/safe-path');
 
 // ---------- аргументы и корень ----------
@@ -258,11 +258,11 @@ function ruleLevels() {
       const actual=raw===expected?raw:stat?.isFile()&&!stat.isSymbolicLink()?git(['hash-object','--path',rel,'--',rel],ROOT):null;
       const entry=git(['ls-tree',baseline,'--',rel],ROOT),mode=entry?.split(' ')[0];
       const sameMode=stat&&(mode==='100755')===!!(stat.mode&0o111);
-      const localPermissions=rel===SETTINGS_FILE&&actual!==null&&actual!==expected&&sameMode&&
-        (mode==='100644'||mode==='100755')&&clientPermissionsOnly(
+      const localClientSettings=rel===SETTINGS_FILE&&actual!==null&&actual!==expected&&sameMode&&
+        (mode==='100644'||mode==='100755')&&clientOwnedOnly(
           git(['show',`${baseline}:${rel}`],ROOT),read(inside(ROOT,rel))
         );
-      if(!sameMode||actual!==expected&&!localPermissions)E('уровни',file,0,'унаследованный файл изменён или удалён; создайте свой вариант с префиксом');
+      if(!sameMode||actual!==expected&&!localClientSettings)E('уровни',file,0,'унаследованный файл изменён или удалён; создайте свой вариант с префиксом');
     }
   }
   checkInherited('origin/master');
@@ -350,6 +350,42 @@ function ruleSkills() {
     if (fm.data.name !== name) E('скилл', file, 2, `name «${fm.data.name || ''}» не совпадает с папкой «${name}»`);
     const desc = String(fm.data.description || '');
     if (!desc) E('скилл', file, 2, 'нет description');
+    else {
+      // Отбор скилла строится по репликам человека: без них описание не сопоставить с поручением.
+      if (!/«[^»]{3,}»/.test(desc)) W('скилл', file, 2, 'в description нет ни одной реплики человека — скилл плохо отбирается');
+      if (desc.length > 500) W('скилл', file, 2, `description длиннее 500 символов (${desc.length}): сигнал отбора размывается`);
+    }
+  }
+
+  // Карта правил — путь к скиллу для обычного поручения: скилл вне карты агент не отберёт,
+  // а ссылка карты на несуществующую папку уводит в никуда.
+  const guide = path.join(ROOT, 'GIGACODE.md');
+  if (exists(guide)) {
+    const rows = lines(read(guide));
+    const from = rows.findIndex((l) => l.startsWith('## Карта скиллов'));
+    if (from >= 0) {
+      let to = rows.findIndex((l, i) => i > from && l.startsWith('## '));
+      if (to < 0) to = rows.length;
+      const linked = new Set();
+      const said = new Map();
+      for (let i = from + 1; i < to; i++) {
+        const row = rows[i];
+        if (!row.startsWith('|')) continue;
+        for (const m of row.matchAll(/\[[^\]]+\]\(([^)\s]+\/SKILL\.md)\)/g)) linked.add(path.basename(path.dirname(m[1])));
+        for (const m of (row.split('|')[1] || '').matchAll(/«([^»]{3,})»/g)) {
+          const phrase = m[1].trim();
+          if (said.has(phrase)) W('скилл', guide, i + 1, `реплика «${phrase}» уже есть в строке ${said.get(phrase)}: отбор становится неоднозначным`);
+          else said.set(phrase, i + 1);
+        }
+      }
+      for (const name of ls(dir)) {
+        if (!isDir(path.join(dir, name))) continue;
+        if (linked.has(name)) continue;
+        if (name.startsWith('rk-')) E('скилл', guide, from + 1, `скилл ${name} не назван ни в одной строке карты — агент его не отберёт`);
+        else W('скилл', guide, from + 1, `скилл ${name} не назван ни в одной строке карты`);
+      }
+      for (const name of linked) if (!isDir(path.join(dir, name))) E('скилл', guide, from + 1, `карта ведёт на несуществующий скилл ${name}`);
+    }
   }
   const commands=require('../../kit').commands;
   function inspect(file){

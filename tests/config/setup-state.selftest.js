@@ -23,6 +23,10 @@ try{
  check('missing personal setup reports absence without inventing saved choices',()=>{
   const result=inspect(tmp);assert.equal(result.personal.state,'missing');assert.equal(result.personalReady,false);assert.equal(result.known.team,'unknown');
   assert.equal(result.personal.configPresent,false);
+  assert.ok(result.issues.includes('personal-copy-missing'));
+  assert.ok(result.summary.some(row=>row.includes('Личная копия ещё не создана')));
+  const cli=spawnSync(process.execPath,['tools/kit.js','setup-status'],{cwd:tmp,encoding:'utf8'});
+  assert.equal(cli.status,1,cli.stderr);assert.deepEqual(JSON.parse(cli.stdout),result);
  });
  git('switch','-c','my','--no-track');ready();
  check('existing no-team local setup exports only safe facts',()=>{

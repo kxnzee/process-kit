@@ -2,18 +2,20 @@
 // Read-only application input. Export facts, never instructions, settings or raw errors.
 const fs=require('node:fs'),path=require('node:path'),{execFileSync}=require('node:child_process');
 const {inside}=require('../core/safe-path'),{loadConfig,loadMaster}=require('./config');
-const {SETTINGS_FILE,clientPermissionsOnly}=require('./gigacode-settings');
+const {SETTINGS_FILE,clientOwnedOnly}=require('./gigacode-settings');
 
-function unstagedClientPermissions(cwd,git){
+function unstagedClientSettings(cwd,git){
  if(git('diff','--cached','--quiet','--',SETTINGS_FILE)!==''||git('diff','--quiet','--',SETTINGS_FILE)==='')return false;
  const mode=git('ls-tree','HEAD','--',SETTINGS_FILE)?.split(' ')[0];
  if(!['100644','100755'].includes(mode))return false;
  try{
   const file=inside(cwd,SETTINGS_FILE),stat=fs.lstatSync(file);
   return stat.isFile()&&(mode==='100755')===!!(stat.mode&0o111)&&
-   clientPermissionsOnly(git('show','HEAD:'+SETTINGS_FILE),fs.readFileSync(file,'utf8'));
+   clientOwnedOnly(git('show','HEAD:'+SETTINGS_FILE),fs.readFileSync(file,'utf8'));
  }catch{return false;}
 }
+// Ближайший шаг неготовой копии человек читает в summary, а не выводит из personal.state.
+const UNFINISHED={missing:'Личная копия ещё не создана. Настройка не завершена: нужны выбор команды и способ хранения.',invalid:'Личные настройки повреждены. Пересоздавать копию нельзя, нужна проверка конкретной причины.',incomplete:'Настройка личной копии не завершена. Ближайший шаг — устранить причину из issues.','outside-personal':'Личная копия создана в другой ветке. Настройка продолжится после её открытия.'};
 function inspect(cwd){
  const git=(...args)=>{try{return execFileSync('git',args,{cwd,encoding:'utf8',stdio:['ignore','pipe','ignore'],env:{...process.env,GIT_OPTIONAL_LOCKS:'0'}}).trim();}catch{return null;}};
  const result={version:1,personalReady:false,personal:{state:'unknown',configPresent:null,branch:'unknown'},known:{profile:'unknown',team:'unknown',storage:'unknown'},protection:{hooks:false,push:false},connections:{tasks:0,code:0,access:'not-checked'},configuration:{state:'unknown',files:[],missing:[]},issues:[],summary:[]};
@@ -26,13 +28,14 @@ function inspect(cwd){
   if(result.known.storage==='repository')result.summary.push('Хранение в личном репозитории уже выбрано.');
   if(state==='ready')result.summary.push(result.connections.tasks+result.connections.code?'Подключения объявлены; доступ к системам ещё не проверен.':'Подключения к системам пока не настроены.');
   if(result.configuration.state==='incomplete')result.summary.push('В настройках остались незаполненные поля: '+result.configuration.missing.length+'. Личная готовность не означает завершённую настройку подключений.');
+  if(!result.personalReady&&UNFINISHED[state])result.summary.push(UNFINISHED[state]);
   return result;
  }
  if(git('rev-parse','--is-inside-work-tree')!=='true'){result.issues.push('git-unavailable');return finish('unknown');}
  const branch=git('symbolic-ref','--quiet','--short','HEAD');
  if(branch===null){result.issues.push('branch-unavailable');return finish('unknown');}
  result.personal.branch=branch==='my'?'personal':'other';
- if(unstagedClientPermissions(cwd,git))result.summary.push('В .gigacode/settings.json изменились только локальные разрешения клиента. Файл не подготовлен к коммиту.');
+ if(unstagedClientSettings(cwd,git))result.summary.push('В .gigacode/settings.json изменились только локальные блоки клиента: разрешения и список серверов доступа. Файл не подготовлен к коммиту.');
  const hasMy=branch==='my'||git('show-ref','--verify','--quiet','refs/heads/my')!==null;
  try{loadMaster(cwd);}catch{
   result.issues.push('shared-config-unavailable');
@@ -63,7 +66,7 @@ function inspect(cwd){
  if(!result.personal.configPresent){
   configuration();
   if(hasMy){result.issues.push(branch==='my'?'personal-config-missing':'open-existing-personal-copy');return finish('incomplete');}
-  return finish('missing');
+  result.issues.push('personal-copy-missing');return finish('missing');
  }
  let config;
  try{config=loadConfig(cwd);}catch{result.issues.push('selected-config-unavailable');return finish('incomplete');}
@@ -100,5 +103,5 @@ module.exports={inspect};
 if(require.main===module){
  const args=process.argv.slice(2);
  if(args.length){console.error('Использование: node tools/kit.js setup-status');process.exitCode=2;}
- else console.log(JSON.stringify(inspect(process.cwd()),null,2));
+ else{const state=inspect(process.cwd());console.log(JSON.stringify(state,null,2));if(!state.personalReady)process.exitCode=1;}
 }

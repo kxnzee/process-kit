@@ -7,7 +7,7 @@ const crypto = require('node:crypto');
 const { execFileSync } = require('node:child_process');
 const { root } = require('../core/paths');
 const { owner } = require('../entities/process-model');
-const { SETTINGS_FILE, parseSettings, hasClientPermissions, clientPermissionsOnly } = require('../config/gigacode-settings');
+const { SETTINGS_FILE, parseSettings, hasClientPermissions, clientOwnedOnly } = require('../config/gigacode-settings');
 function promotionPlan(cwd, targetRef) {
   if (!/^(?:origin\/)?(?:master|team-[a-z0-9]+)$/.test(targetRef)) throw new Error('Target must be master or team-<code>, optionally under origin/');
   const git = (...args) => execFileSync('git', args, {
@@ -62,11 +62,14 @@ function promotionPlan(cwd, targetRef) {
     if (equal(source, base) || equal(source, target)) continue;
     if (file === SETTINGS_FILE && source) {
       const baseContent = base ? git('show', `${baseCommit}:${file}`) : null;
+      // Правка только локальных блоков клиента не переносится ни на один уровень.
+      const onlyLocal = base?.mode === source.mode && clientOwnedOnly(baseContent, content);
+      if (onlyLocal) {
+        excluded.push({ path: file, reason: 'local GigaCode settings (client permissions and server list)' });
+        continue;
+      }
       if (hasClientPermissions(parseSettings(baseContent)) || hasClientPermissions(parseSettings(content))) {
-        const onlyPermissions = base?.mode === source.mode && clientPermissionsOnly(baseContent, content);
-        const reason = onlyPermissions ? 'local GigaCode permissions' :
-          'shared settings also changed; prepare them separately from local GigaCode permissions';
-        excluded.push({ path: file, reason });
+        excluded.push({ path: file, reason: 'shared settings also changed; prepare them separately from local GigaCode settings' });
         continue;
       }
     }

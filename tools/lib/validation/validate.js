@@ -401,6 +401,57 @@ function ruleSkills() {
   if(exists(path.join(ROOT,'GIGACODE.md')))inspect(path.join(ROOT,'GIGACODE.md'));
 }
 
+function rulePublicCli() {
+  const {commands} = require('../../kit');
+  const file = inside(ROOT, 'tools/kit.js');
+  const runtime = path.resolve(__dirname, '../../kit.js');
+  if (!exists(file) || (file !== runtime && !fs.readFileSync(file).equals(fs.readFileSync(runtime)))) {
+    E('CLI', file, 0, 'каталог CLI отличается от текущего. Запустите check из доверенной проверяемой копии');
+    return;
+  }
+  const scopes = new Map([
+    ['read-only', false],
+    ['definition-code', false],
+    ['local-execution', false],
+    ['local-write', true],
+    ['git-local-write', true],
+    ['temporary-files', true],
+  ]);
+  const reject = (name, message) => E('CLI', file, 0, `${name}: ${message}`);
+  function checkEffects(name, entry) {
+    if (!entry || !scopes.has(entry.scope)) {
+      reject(name, 'укажите допустимый scope');
+      return;
+    }
+    const {writes} = entry;
+    if (!Array.isArray(writes) || writes.some(zone => typeof zone !== 'string' || !zone.trim())) {
+      reject(name, 'укажите зоны записи в writes или пустой массив при их отсутствии');
+    } else if (scopes.get(entry.scope) !== (writes.length > 0)) {
+      reject(name, 'scope и зоны записи в writes противоречат друг другу');
+    }
+  }
+  for (const [name, command] of Object.entries(commands)) {
+    if (!command || typeof command !== 'object') {
+      reject(name, 'укажите описание публичной команды');
+      continue;
+    }
+    if (typeof command.purpose !== 'string' || !command.purpose.trim() || typeof command.usage !== 'string') {
+      reject(name, 'укажите назначение purpose и строку usage');
+    }
+    if (!Object.hasOwn(command, 'operations')) {
+      checkEffects(name, command);
+      continue;
+    }
+    const {operations} = command;
+    if (!operations || typeof operations !== 'object' || Array.isArray(operations) || !Object.keys(operations).length) {
+      reject(name, 'operations должен содержать описания публичных операций');
+      continue;
+    }
+    if (!scopes.has(command.scope)) reject(name, 'укажите допустимый scope');
+    for (const [operation, entry] of Object.entries(operations)) checkEffects(`${name} ${operation}`, entry);
+  }
+}
+
 // ---------- процессы ----------
 
 // Шаги процесса — по одному месту для двух правил: «процесс» и предпусковая проверка.
@@ -1043,6 +1094,7 @@ const RULES = {
   layout: ruleLayout,
   levels: ruleLevels,
   skills: ruleSkills,
+  cli: rulePublicCli,
   processes: ruleProcesses,
   actions: ruleActions,
   adapters: ruleAdapters,

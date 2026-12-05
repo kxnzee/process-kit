@@ -209,7 +209,6 @@ function pick(entry){return entry?{url:entry.url||null,urlKey:entry.urlKey||null
 
 module.exports={survey,settingsOf,machinesOf,sameAccess,addresses};
 
-const USAGE='Использование: node tools/kit.js access [survey|plan|status] [--list <файл вывода mcp list>] [--client <файл настроек клиента>] [--process <имя> [--params <файл>]] [--json]';
 
 // Все сигналы «сверяли было не с чем»: без них пустой список дублей читается как «дублей нет»,
 // хотя сравнение просто не выполнялось. Печатаются в каждом режиме, где есть обычный вывод.
@@ -222,11 +221,13 @@ function notesOf(result){
 }
 
 if(require.main===module){
+ const {operations,usage}=require('../../kit').commands.access;
+ const USAGE='Использование: node tools/kit.js access '+usage;
  const args=process.argv.slice(2),options={};
  let mode='survey';
  for(let i=0;i<args.length;i++){
   const arg=args[i];
-  if(['survey','plan','status'].includes(arg))mode=arg;
+  if(Object.hasOwn(operations,arg))mode=arg;
   else if(arg==='--list')options.listFile=args[++i];
   else if(arg==='--client')options.clientFile=args[++i];
   else if(arg==='--process'||arg==='--plan')options.plan=args[++i];

@@ -2,7 +2,7 @@
 'use strict';
 // Process controller: validates operations and persists transitions. Model/MCP execution stays in the harness.
 const fs=require('node:fs'),path=require('node:path'),crypto=require('node:crypto');
-const {runFolderUnique,validRunFolderName}=require('../core/paths');
+const {runFolderUnique,validRunFolderName,validResultName,reservedRunResultName}=require('../core/paths');
 const {processModel,NAME}=require('../entities/process-model');
 const {inside}=require('../core/safe-path');
 const {dependencies,action,stepParams,childParams,declaredParams}=require('../entities/process-dependencies');
@@ -79,7 +79,7 @@ function start(cwd,spec,environment={}){
    const dir=inside(cwd,`outputs/${output}/.run`),state=json(inside(dir,'state.json')),identity=state.identity;
    const input=path.relative(cwd,inside(dir,'inputs/input.md')),generatedInput=identity.params.input===input?input:null;
    const resolved=require('../entities/entities').manifest(cwd,identity.process,identity.params,identity.mode,identity.overrides,{generatedInput,authorizedActs:identity.authorizedActs});
-   return {output,outputDir:path.dirname(dir),summaryFile:path.join(path.dirname(dir),'итог.md'),...(identity.startRequest?.requestFileHash?{startRequestFile:inside(dir,'start-request.json')}:{}),state,connections:resolved.connections,access:accessBinding(cwd,identity.mode,resolved.connections?.connections),entities:resolved.entities,readFiles:resolved.readFiles,files:Object.keys(identity.files),note:'Повторный start вернул существующий запуск. Продолжайте через run next; новый запуск не создан.'};
+   return {output,outputDir:path.dirname(dir),summaryFile:path.join(path.dirname(dir),'итог.md'),...(identity.startRequest?.requestFileHash?{startRequestFile:inside(dir,'start-request.json')}:{}),state,connections:resolved.connections,access:accessBinding(cwd,identity.mode,resolved.connections?.connections,identity.runId),entities:resolved.entities,readFiles:resolved.readFiles,files:Object.keys(identity.files),note:'Повторный start вернул существующий запуск. Продолжайте через run next; новый запуск не создан.'};
   });
  return startNew(cwd,spec,environment);
 }
@@ -119,13 +119,17 @@ function startNew(cwd,spec,environment={},request={}){
  }
  // Список подключений лежит в поле connections результата разрешения: без .connections здесь
  // оказывался объект, у него нет length, и привязка молча возвращала null на любом live-прогоне.
- const access=accessBinding(cwd,spec.mode,connections?.connections);
+ const runId=crypto.randomUUID(),access=accessBinding(cwd,spec.mode,connections?.connections,runId);
  const snapshots={};for(const file of files){if(!/^(processes|actions|context|adapters|config|docs|tools)\//.test(file)&&!(environment.files||[]).includes(file))throw new Error('Недопустимый файл снимка');snapshots[file]=fingerprint(file,fs.readFileSync(inside(cwd,file)));}
  if(generatedInput)snapshots[generatedInput]=hash(spec.inputText);
- const state={schemaVersion:2,revision:0,sourceDescription:spec.inputText!==undefined?'переданный текст пользователя':'локальные файлы и артефакты процесса',last_step:0,last_step_name:'',next_step:model.entry,status:'running',params,updated:now(),artifacts:{},artifactHashes:{},recordedArtifacts:{},published:{},pending:null,cursorProcess:spec.process,stack:[],scopeParams:structuredClone(params),title:String(spec.title||model.data.title||model.data.description||spec.process).replace(/[\r\n]/g,' '),identity:{runId:crypto.randomUUID(),environmentFiles:environment.files||[],definitionTest:spec.definitionTest===true,process:spec.process,mode:spec.mode,date:spec.date,extraFiles:spec.files||[],overrides,params:structuredClone(params),hashAlgorithm:'sha256',files:snapshots}};
+ const state={schemaVersion:2,revision:0,sourceDescription:spec.inputText!==undefined?'переданный текст пользователя':'локальные файлы и артефакты процесса',last_step:0,last_step_name:'',next_step:model.entry,status:'running',params,updated:now(),artifacts:{},artifactHashes:{},recordedArtifacts:{},published:{},pending:null,cursorProcess:spec.process,stack:[],scopeParams:structuredClone(params),title:String(spec.title||model.data.title||model.data.description||spec.process).replace(/[\r\n]/g,' '),identity:{runId,environmentFiles:environment.files||[],definitionTest:spec.definitionTest===true,process:spec.process,mode:spec.mode,date:spec.date,extraFiles:spec.files||[],overrides,params:structuredClone(params),hashAlgorithm:'sha256',files:snapshots}};
  if(spec.demoCase!==undefined)state.identity.demoCase=spec.demoCase;
  if(caseInDefinition)state.identity.demoCaseIsDependency=true;
- if(authorizedActs!==undefined)state.identity.authorizedActs=[...authorizedActs];
+ if(model.data.reportArtifact)state.identity.reportArtifact=model.data.reportArtifact;
+ if(authorizedActs!==undefined){
+  state.identity.authorizedActs=[...authorizedActs];
+  if(authorizedActs.length)state.identity.actAccess=(access?.read||[]).filter(binding=>authorizedActs.includes(binding.route));
+ }
  state.identity.sourceRevision=require('../core/paths').gitRevision(cwd);
  if(request.identity)state.identity.startRequest=request.identity;
  const events=[{ts:now(),type:'started',process:spec.process,mode:spec.mode}];
@@ -136,22 +140,25 @@ function startNew(cwd,spec,environment={},request={}){
  storage.stage(dir,state,events);storage.restore(dir);project(cwd,output,state);storage.finish(dir);return {output,outputDir:path.dirname(dir),summaryFile:path.join(path.dirname(dir),'итог.md'),...(request.identity?{startRequestFile:inside(dir,'start-request.json')}:{}),state,connections,access,entities:resolved.entities,readFiles:resolved.readFiles,files:Object.keys(snapshots),note:'Используйте state.params как единственные эффективные параметры. Вы — исполнитель. Продолжайте через run next/execute до finish либо зафиксированного fail; preflight не завершает задачу.'};
 }
 // Привязка имени к поднятому серверу — это ещё не доступ: доступ подтверждает чтение
-// идентичности, записанное в .run/access.json. Сетевой шаг до такой записи не начинается.
+// идентичности, записанное в .run/access.json. Controller проверяет эту запись при
+// допуске act с подключением из плана.
 // У OneWork отдельного чтения идентичности нет: эталон поставки (about/instraction.html) называет
 // подтверждением готовности `grafinya_healthCheck`, поэтому берётся он, а не выдуманное имя.
 const ACCESS_READ={jira:'get_myself',confluence:'get_current_user',bitbucket:'bitbucket_get_me',mail:'get_current_user',meta:'get_current_user',onework:'grafinya_healthCheck'};
-// Чтение знает систему по алиасу. Без алиаса или без поднятого имени строку вызова не собрать:
-// заглушка в ней выглядела бы как инструмент, и исполнитель искал бы `mcp__null__…`.
+const ADAPTER_SERVICE={'adapters/jira/ADAPTER.md':'jira','adapters/bitbucket/ADAPTER.md':'bitbucket'};
 function identityRead(item){
- const system=item.service?String(item.service).split('-')[0]:null;
- if(!system||!item.server)return null;
- return "mcp__"+item.server+"__"+(ACCESS_READ[system]||"<чтение идентичности этого подключения>");
+ const system=item.service?String(item.service).split('-')[0]:ADAPTER_SERVICE[item.adapterFile];
+ const operation=Object.hasOwn(ACCESS_READ,system)?ACCESS_READ[system]:null;
+ return item.server&&operation?`mcp__${item.server}__${operation}`:null;
 }
-function accessBinding(cwd,mode,connections){
+function accessBinding(cwd,mode,connections,runId){
  // Локальный прогон не обращается к системам, демо идёт на данных файла.
  if(!connections||!connections.length||mode!=="live")return null;
- const list=connections.map(item=>({service:item.mcpService,server:item.mcpServer,source:item.mcpSource,literal:!!item.mcpLiteral,step:item.step}));
- return {file:'.run/access.json',read:list.map(item=>({service:item.service,server:item.server,source:item.source,literal:item.literal,call:identityRead(item)})),note:"Перед первым сетевым шагом выполните указанное чтение идентичности и запишите ответ в .run/access.json (алиас, сервер, логин, адрес точки доступа, дата, уровень, источник). Без записи сетевой шаг считается незапущенным, а результат — неполученным. Строка call=null означает, что система или поднятое имя не определены: такое подключение называет человек, выполнять шаг по нему нельзя."};
+ const read=connections.map(item=>{
+  const binding={service:item.mcpService,server:item.mcpServer,source:item.mcpSource,literal:!!item.mcpLiteral,route:item.route,slot:item.slot,adapterFile:item.adapterFile};
+  return {...binding,call:identityRead(binding),...(runId?{requestId:actScope.accessRequest(runId,item)}:{})};
+ });
+ return {file:'.run/'+actScope.accessFile,runId,read,note:'Перед сетевым шагом выполните чтение идентичности. Для act сохраните подтверждение привязки текущего Run по контракту access.json. При call=null возьмите безопасную операцию чтения из адаптера выбранного сервера.'};
 }
 function project(cwd,output,state,spec={},recover=false){ summary(cwd,output,state,spec);
  if(['completed','failed'].includes(state.status))updateHistory(cwd,{ts:state.updated,process:state.identity.process,режим:state.identity.mode,output,итог:(state.identity.definitionTest?'Проверочный прогон определения. ':'')+(state.identity.mode==='demo'?'Пробный прогон, ничего не отправлено. ':'')+(state.status==='completed'?completionText(state):'не получилось: '+(state.failure?.reason||'шаг остановлен')),outcome:state.status==='completed'?(state.last_artifact==='mail-draft'?'draft':'success'):'failed'},{recover});
@@ -221,10 +228,13 @@ function operationLocked(cwd,command,spec,environment={}){
   function lastArtifact(){
    return state.last_artifact||state.stack.slice().reverse().find(frame=>frame.last_artifact)?.last_artifact;
   }
-  function reportOnly(step){
-   return state.status==='running'&&state.identity.mode==='live'&&environment.agentActs&&
-    state.identity.authorizedActs?.length===0&&!state.pending&&lastArtifact()&&
-    step?.kind==='action'&&action(cwd,step.ref).kind==='act';
+  function reportBeforeAct(step){
+   if(state.status!=='running'||state.identity.mode!=='live'||!environment.agentActs||
+      state.identity.authorizedActs?.length!==0||state.pending||step?.kind!=='action'||action(cwd,step.ref).kind!=='act')return;
+   const artifact=state.identity.reportArtifact,rootScope=state.stack[0]??state;
+   if(artifact&&Object.hasOwn(rootScope.artifacts,artifact)){
+    return {artifact,file:rootScope.artifacts[artifact],hash:rootScope.artifactHashes[artifact]};
+   }
   }
   function demoAttempt(step){
    if(state.pending?.simulation)return state.pending.simulation;
@@ -279,7 +289,7 @@ function operationLocked(cwd,command,spec,environment={}){
   if(command==='next'||command==='recover'){
    if(command==='recover')project(cwd,spec.output,state,{},true);
    if(state.status!=='running')return {...responsePaths,status:state.status,operation:'done',output:spec.output,result:state.result||null,failure:state.failure||null,...(state.completion?{completion:state.completion}:{})};
-   if(state.next_step==='end')return {...responsePaths,status:state.status,operation:state.stack.length?'leave':'finish',spec:{output:spec.output},lastArtifact:state.last_artifact};
+   if(state.next_step==='end')return {...responsePaths,status:state.status,operation:state.stack.length?'leave':'finish',spec:{output:spec.output,...(!state.stack.length&&model.data.resultName?{resultName:model.data.resultName}:{})},lastArtifact:state.last_artifact};
    const step=model.steps.find(item=>item.name===state.next_step);
    if(!step)throw new Error('Текущий шаг отсутствует в процессе');
    if(step.kind==='branch'){
@@ -312,11 +322,15 @@ function operationLocked(cwd,command,spec,environment={}){
     }
     if(environment.agentActs){
      if(!isAuthorizedAct(route)){
-      if(reportOnly(step))return {...card,operation:'finish',spec:{output:spec.output,beforeAct:route},lastArtifact:artifact,recovery:actScope.blocked(route),
-       instruction:'Если сохранённый результат отвечает поручению, завершите его через finish с этим spec и именем файла. Запись пропущена.'};
+      const report=reportBeforeAct(step);
+      if(report)return {...card,operation:'finish',spec:{output:spec.output,beforeAct:route},lastArtifact:report.artifact,partialResult:inside(dir,report.file),recovery:actScope.blocked(route),
+       instruction:'Сохраните объявленный отчёт через finish со spec карточки и именем файла. Запись пропущена.'};
       return {...card,stepStatus:'blocked',operation:'blocked',recovery:actScope.blocked(route),instruction:'Запись не входит в исходное поручение этого прогона. Используйте уже сохранённые результаты.'};
      }
-     return {...card,operation:'begin',params:prepareAction(step,meta),readFiles:[`actions/${step.ref}/ACTION.md`],
+     const prepared=prepareAction(step,meta),request=actionRequest(step,prepared);
+     const recovery=actScope.checkAccess(dir,state.identity,route,request.adapter.connections);
+     if(recovery)return {...card,stepStatus:'blocked',operation:'blocked',recovery,instruction:recovery.message};
+     return {...card,operation:'begin',params:prepared,readFiles:[`actions/${step.ref}/ACTION.md`],
       instruction:'Действие входит в исходное поручение. Вызовите begin, выполните один вызов по pending.params и перейдите к сверке через next.'};
     }
     const recovery=channel(environment,['verifyApproval','verifyEffect']),prepared=prepareAction(step,meta);
@@ -381,6 +395,10 @@ function operationLocked(cwd,command,spec,environment={}){
    let approval=null;
    if(meta.kind==='act'&&!simulation){
     const request=actionRequest(step,params);
+    if(agentAct){
+     const recovery=actScope.checkAccess(dir,state.identity,route,request.adapter.connections);
+     if(recovery)throw Object.assign(new Error(recovery.message),{recovery});
+    }
     approval=agentAct?{verification:'run-scope-recorded',requestId:request.id}:trust.verify(environment,'approval',request,spec.approval,'approved');
    }
    state.next_step=step.name;state.pending={id:crypto.randomUUID(),step:spec.step,process:state.cursorProcess,index:state.last_step+1,params,...(approval?{approval}:{}),...(simulation?{simulation}:{})};
@@ -427,13 +445,17 @@ function operationLocked(cwd,command,spec,environment={}){
       if(spec.beforeAct!==state.completion?.beforeAct)throw new Error('Завершённый маршрут нельзя изменить');
      }else{
       const step=model.steps.find(item=>item.name===state.next_step);
-      if(!reportOnly(step)||spec.beforeAct!==actScope.route(state.stack,step.name))throw new Error('Завершение перед записью требует сохранённый результат и текущий шаг вне поручения');
-      state.last_artifact=lastArtifact();
-      state.completion={beforeAct:spec.beforeAct,artifact:state.last_artifact};
+      const report=reportBeforeAct(step);
+      if(!report||spec.beforeAct!==actScope.route(state.stack,step.name))throw new Error('Завершение перед записью требует сохранённый отчёт reportArtifact и текущий шаг вне поручения');
+      state.artifacts[report.artifact]=report.file;
+      state.artifactHashes[report.artifact]=report.hash;
+      state.last_artifact=report.artifact;
+      state.completion={beforeAct:spec.beforeAct,artifact:report.artifact};
      }
     }else if(!state.completion){
      if(state.stack.length||state.cursorProcess!==state.identity.process)throw new Error('Сначала leave: родительский процесс ещё не завершён');
      requireEnd();
+     if(model.data.resultName!==undefined&&spec.resultName!==model.data.resultName)throw new Error('Имя результата по определению: '+model.data.resultName);
     }
     const expectedEffects=Object.keys(demoCase?.effects||{});
     if(expectedEffects.length){
@@ -447,8 +469,8 @@ function operationLocked(cwd,command,spec,environment={}){
      const artifact=Object.hasOwn(state.artifacts,name)?state.artifacts[name]:null;
      if(!artifact||!demo.matches(wanted,artifact.endsWith('.json')?json(inside(dir,artifact)):fs.readFileSync(inside(dir,artifact),'utf8')))throw demo.error('demo-result-mismatch','Результат demo не совпал с ожиданием',{artifact:name});
     }
-    if(spec.resultName==='итог.md'||/^\d{2}-/.test(spec.resultName||''))throw new Error('Зарезервированное имя результата');
-    if(!require('../core/paths').validResultName(spec.resultName))throw new Error('Нужно имя файла для человека');
+    if(reservedRunResultName(spec.resultName))throw new Error('Зарезервированное имя результата');
+    if(!validResultName(spec.resultName))throw new Error('Нужно имя файла для человека');
     const last=state.artifacts[state.last_artifact],bytes=fs.readFileSync(inside(dir,last)),human=inside(cwd,`outputs/${spec.output}/${spec.resultName}`);
     if(fs.existsSync(human)&&!fs.readFileSync(human).equals(bytes))throw new Error('Другой результат уже существует');if(!fs.existsSync(human))fs.writeFileSync(human,bytes,{flag:'wx',mode:0o600});state.result=spec.resultName;state.stepResult='result:'+state.last_artifact;state.next_step='end';state.status='completed';
    }else{
@@ -463,7 +485,7 @@ function operationLocked(cwd,command,spec,environment={}){
   }else if(command==='publish'){
    if(state.status!=='completed')throw new Error('Публиковать файлы можно только в завершённом прогоне');
    if(!Object.hasOwn(state.artifacts,spec.artifact))throw new Error('Нет сохранённого артефакта '+spec.artifact);
-   if(!require('../core/paths').validResultName(spec.name)||spec.name==='итог.md'||/^\d{2}-/.test(spec.name))throw new Error('Нужно незанятое имя файла для человека');
+   if(!validResultName(spec.name)||reservedRunResultName(spec.name))throw new Error('Нужно незанятое имя файла для человека');
    const bytes=fs.readFileSync(inside(dir,state.artifacts[spec.artifact])),human=inside(cwd,`outputs/${spec.output}/${spec.name}`);
    if(fs.existsSync(human)&&!fs.readFileSync(human).equals(bytes))throw new Error('Другой файл уже существует');
    if(!fs.existsSync(human))fs.writeFileSync(human,bytes,{flag:'wx',mode:0o600});

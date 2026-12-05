@@ -5,12 +5,45 @@ const journal=require('../../tools/lib/runtime/run-journal'),{lifecycle}=require
 try{
  // The public GigaCode seam requires a real personal scope for private definitions.
  require('node:child_process').execFileSync('git',['init','-b','my'],{cwd:tmp,stdio:'ignore'});
- write('config/my/config.json',JSON.stringify({schemaVersion:2,teamId:null,profile:{name:'Test',email:'test@example.invalid'},storage:{mode:'local'},taskStores:[],codeStores:[],defaults:{},preferences:{}}));
+ const jiraStore={adapter:'adapters/jira/ADAPTER.md',fieldInstance:'sigma',enabled:true,
+  baseUrl:'https://example.invalid',projects:['DEMO'],modules:[]};
+ write('config/my/config.json',JSON.stringify({
+  schemaVersion:2,teamId:null,profile:{name:'Test',email:'test@example.invalid'},storage:{mode:'local'},
+  taskStores:[{...jiraStore,id:'receipt-jira',mcpServer:'jira-sigma-alias'},
+   {...jiraStore,id:'receipt-literal',mcpServer:'fixture-jira-mcp'}],
+  codeStores:[],defaults:{},preferences:{}
+ }));
+ check('checked publication requires the exact result name and data file inventory',()=>{
+  const process='my-exact-result',resultName='письмо-отделу.md',typo='письмо-отелу.md';
+  const dir=`processes/${process}`,definition=fs.readFileSync(path.join(tmp,'processes/example/PROCESS.md'),'utf8')
+   .replace('name: example',`name: ${process}\nresultName: ${resultName}`);
+  const expect={resultName,dataFiles:[]},spec={process,expect};
+  write(`${dir}/PROCESS.md`,definition.replace(resultName,typo));
+  assert.throws(()=>lifecycle(tmp,'validate',spec),/Имя в PROCESS\.md не совпало/);
+  write(`${dir}/PROCESS.md`,definition);
+  lifecycle(tmp,'validate',spec);
+  const {output}=journal.start(tmp,{process,mode:'local',definitionTest:true,inputText:'Исходный текст.',params:{to:'test@example.invalid',subject:'Итог'}});
+  journal.operation(tmp,'begin',journal.operation(tmp,'next',{output}).spec);
+  const edit=journal.operation(tmp,'next',{output});
+  journal.operation(tmp,'save',{...edit.save,content:'Сокращено.'});
+  journal.execute(tmp,journal.operation(tmp,'next',{output}).spec);
+  const finish=journal.operation(tmp,'next',{output}).spec;
+  assert.equal(finish.resultName,resultName);
+  assert.throws(()=>journal.operation(tmp,'finish',{...finish,resultName:typo}),/Имя результата по определению/);
+  assert.equal(journal.operation(tmp,'next',{output}).operation,'finish');
+  journal.operation(tmp,'finish',finish);
+  const stray=`${dir}/data/input.json`;
+  write(stray,'{}');
+  assert.throws(()=>lifecycle(tmp,'publish',{...spec,outputs:[output]}),/Лишние: data\/input\.json/);
+  assert.equal(lifecycle(tmp,'status',{process}).status,'validated');
+  fs.unlinkSync(path.join(tmp,stray));
+  assert.equal(lifecycle(tmp,'publish',{...spec,outputs:[output]}).scope,'local/demo');
+ });
  check('act simulation uses a pinned demo case and cannot certify a live effect',()=>{
   fs.cpSync(path.join(tmp,'actions/example'),path.join(tmp,'actions/my-publication-act'),{recursive:true});
   const file=path.join(tmp,'actions/my-publication-act/ACTION.md');
-  fs.writeFileSync(file,fs.readFileSync(file,'utf8').replace('name: example','name: my-publication-act').replace('kind: transform','kind: act').replace('adapter: none','adapter: jira'));
-  write('processes/my-publication-act/PROCESS.md','---\nname: my-publication-act\nversion: 1.0.0\narea: test\nstatus: действует\npublication: required\ndescription: Definition approval regression\nexample: test\nentry: write\nrequires:\n  actions: [my-publication-act]\n  processes: []\n  context: []\n  config: []\nparams:\n  text: receipt\n  rule: default\n---\n## Шаги\n### write\n- действие: my-publication-act\n- артефакт: receipt\n- следующий: end\n');
+  fs.writeFileSync(file,fs.readFileSync(file,'utf8').replace('name: example','name: my-publication-act').replace('kind: transform','kind: act').replace('adapter: none','adapter: jira').replace('[text, rule]','[text, rule, taskStore]'));
+  write('processes/my-publication-act/PROCESS.md','---\nname: my-publication-act\nversion: 1.0.0\narea: test\nstatus: действует\npublication: required\ndescription: Definition approval regression\nexample: test\nentry: write\nrequires:\n  actions: [my-publication-act]\n  processes: []\n  context: []\n  config: [master, my]\nparams:\n  text: receipt\n  rule: default\n  taskStore: receipt-jira\n---\n## Шаги\n### write\n- действие: my-publication-act\n- артефакт: receipt\n- следующий: end\n');
   assert.equal(lifecycle(tmp,'validate',{process:'my-publication-act'}).status,'validated');
   const integration=require('../../tools/lib/integrations/gigacode-run');
   const spec={process:'my-publication-act'};
@@ -76,9 +109,22 @@ try{
   for(const path of ['missing','write/child'])assert.throws(()=>run(tmp,'start',{...base,authorizedActs:[path]}),/authorizedActs/);
   assert.throws(()=>run(tmp,'start',{...base,mode:'demo',authorizedActs:['write']}),/authorizedActs/);
   const request={...base,authorizedActs:['write'],idempotencyKey:'act-scope'};
-  const {output}=run(tmp,'start',request);
+  const {output,access}=run(tmp,'start',request);
   assert.equal(run(tmp,'start',request).output,output);
   assert.throws(()=>run(tmp,'start',{...request,authorizedActs:[]}),/с другими параметрами/);
+  const waiting=run(tmp,'next',{output});
+  assert.equal(waiting.operation,'blocked');
+  assert.equal(waiting.recovery.code,'act-access-required');
+  assert.deepEqual(waiting.recovery.access.read,access.read);
+  assert.throws(()=>run(tmp,'begin',waiting.spec),error=>error.recovery?.code==='act-access-required');
+  const record={schemaVersion:1,runId:access.runId,bindings:[{requestId:access.read[0].requestId,identity:'test-user'}]};
+  const saveAccess=value=>write(`outputs/${output}/${access.file}`,JSON.stringify(value));
+  saveAccess({...record,runId:'other-run'});
+  assert.throws(()=>run(tmp,'begin',waiting.spec),error=>error.recovery?.code==='act-access-required');
+  saveAccess({...record,bindings:[{requestId:'other-connection',identity:'test-user'}]});
+  assert.equal(run(tmp,'next',{output}).recovery.code,'act-access-required');
+  assert.throws(()=>run(tmp,'begin',waiting.spec),error=>error.recovery?.code==='act-access-required');
+  saveAccess(record);
   const card=run(tmp,'next',{output});
   assert.equal(card.operation,'begin');
   assert.equal(card.kind,'act');
@@ -107,6 +153,43 @@ try{
   assert.equal(rows.find(row=>row.type==='step_completed').effect.verification,'agent-observed');
   assert.equal(run(tmp,'finish',{output,resultName:'receipt.json'}).status,'completed');
  });
+ check('live writes through a literal Jira server use identity read from the selected adapter',()=>{
+  const {run}=require('../../tools/lib/integrations/gigacode-run');
+  const started=run(tmp,'start',{process:'my-publication-act',mode:'live',authorizedActs:['write'],params:{taskStore:'receipt-literal'}});
+  const card=run(tmp,'next',{output:started.output}),access=card.recovery.access;
+  assert.equal(card.recovery.code,'act-access-required');
+  assert.equal(access.read[0].call,'mcp__fixture-jira-mcp__get_myself');
+  assert.throws(()=>run(tmp,'begin',card.spec),error=>error.recovery?.code==='act-access-required');
+  write(path.relative(tmp,path.join(started.outputDir,access.file)),JSON.stringify({schemaVersion:1,runId:access.runId,
+   bindings:access.read.map(({requestId})=>({requestId,identity:'fixture-only'}))}));
+  assert.equal(run(tmp,'begin',run(tmp,'next',{output:started.output}).spec).pending.approval.verification,'run-scope-recorded');
+ });
+ check('direct live actions keep the authorized adapter route without a planned store',()=>{
+  const {run}=require('../../tools/lib/integrations/gigacode-run');
+  const source='my-publication-act',process='my-direct-act';
+  fs.cpSync(path.join(tmp,'actions',source),path.join(tmp,'actions',process),{recursive:true});
+  const recipe=fs.readFileSync(path.join(tmp,'actions',source,'ACTION.md'),'utf8');
+  write(`actions/${process}/ACTION.md`,recipe.replace('name: '+source,'name: '+process).replace(', taskStore',''));
+  const definition=fs.readFileSync(path.join(tmp,'processes',source,'PROCESS.md'),'utf8');
+  write(`processes/${process}/PROCESS.md`,definition.replaceAll(source,process).replace('  taskStore: receipt-jira\n',''));
+  lifecycle(tmp,'publish',{process});
+
+  const spec={process,mode:'live'};
+  const denied=run(tmp,'start',spec);
+  const blocked=run(tmp,'next',{output:denied.output});
+  assert.equal(blocked.recovery.code,'act-outside-request');
+  assert.throws(()=>run(tmp,'begin',blocked.spec),error=>error.recovery?.code==='act-outside-request');
+
+  const started=run(tmp,'start',{...spec,authorizedActs:['write']});
+  assert.equal(started.access,null);
+  const card=run(tmp,'next',{output:started.output});
+  assert.equal(card.operation,'begin');
+  const begun=run(tmp,'begin',card.spec);
+  const attempt=run(tmp,'next',{output:started.output});
+  assert.equal(attempt.operation,'reconcile');
+  assert.equal(attempt.attemptId,begun.pending.id);
+  assert.throws(()=>run(tmp,'retry',attempt.spec),error=>error.recovery?.code==='act-effect-unconfirmed');
+ });
  check('demo completion requires simulated routes and automatic sources must use fixtures',()=>{
   const demoCase='processes/sdd-stories-report/demo/exercise.json';
   write(demoCase,JSON.stringify({effects:{'expected-write':[{outcome:'applied',content:{text:'unused'}}]}}));
@@ -129,11 +212,11 @@ try{
   const process='my-report-before-write',act='my-report-write',source='my-publication-act';
   fs.cpSync(path.join(tmp,'actions',source),path.join(tmp,'actions',act),{recursive:true});
   const recipe=fs.readFileSync(path.join(tmp,'actions',act,'ACTION.md'),'utf8');
-  write(`actions/${act}/ACTION.md`,recipe.replace('name: '+source,'name: '+act).replace('[text, rule]','[text, rule, taskStore]'));
+  write(`actions/${act}/ACTION.md`,recipe.replace('name: '+source,'name: '+act));
   const definition=fs.readFileSync(path.join(tmp,'processes',source,'PROCESS.md'),'utf8');
   write(`processes/${process}/PROCESS.md`,definition.replace('name: '+source,'name: '+process)
-   .replace('entry: write','entry: report').replace('actions: ['+source+']',`actions: [example, ${act}]`)
-   .replace('config: []','config: [master, my]').replace('  rule: default','  rule: default\n  taskStore: missing-jira')
+   .replace('entry: write','entry: report\nreportArtifact: report').replace('actions: ['+source+']',`actions: [example, ${act}]`)
+   .replace('taskStore: receipt-jira','taskStore: missing-jira')
    .replace('### write','### report\n- действие: example\n- артефакт: report\n- следующий: write\n\n### write').replace('действие: '+source,'действие: '+act));
   lifecycle(tmp,'publish',{process});
   const spec={process,mode:'live',idempotencyKey:'report-without-jira'};
@@ -152,6 +235,71 @@ try{
   assert.deepEqual(run(tmp,'recover',{output}).completion,{beforeAct:'write',artifact:'report'});
   const rows=fs.readFileSync(path.join(finished.outputDir,'.run/trace.jsonl'),'utf8').trim().split('\n').map(JSON.parse);
   assert.deepEqual(rows.filter(e=>e.type==='step_started').map(e=>e.step),['report']);
+
+  const delayed='my-report-after-write';
+  const withReportAfter=fs.readFileSync(path.join(tmp,`processes/${process}/PROCESS.md`),'utf8')
+   .replace('name: '+process,'name: '+delayed)
+   .replace('reportArtifact: report','reportArtifact: final-report')
+   .replace('- следующий: end','- следующий: format')
+   +'\n### format\n- действие: example\n- артефакт: final-report\n- следующий: end\n';
+  write(`processes/${delayed}/PROCESS.md`,withReportAfter);
+  lifecycle(tmp,'publish',{process:delayed});
+  const unfinished=run(tmp,'start',{process:delayed,mode:'live'}).output;
+  const pending=run(tmp,'begin',run(tmp,'next',{output:unfinished}).spec);
+  run(tmp,'save',{...pending.save,content:{text:'Промежуточный артефакт'}});
+  const blocked=run(tmp,'next',{output:unfinished});
+  assert.equal(blocked.operation,'blocked');
+  assert.equal(blocked.recovery.code,'act-outside-request');
+  assert.throws(()=>run(tmp,'finish',{output:unfinished,beforeAct:'write',resultName:'report.json'}),/reportArtifact/);
+  assert.equal(fs.existsSync(path.join(tmp,'outputs',unfinished,'report.json')),false);
+
+  const ambiguous='my-report-ambiguous';
+  write(`processes/${ambiguous}/PROCESS.md`,withReportAfter.replace('name: '+delayed,'name: '+ambiguous)
+   .replace('reportArtifact: final-report','reportArtifact: report').replace('артефакт: final-report','артефакт: report'));
+  assert.throws(()=>lifecycle(tmp,'publish',{process:ambiguous}),/reportArtifact.*ровно в одном шаге/);
+ });
+ check('report-only finishes with the root report when a child saves a same-named artifact',()=>{
+  const {run}=require('../../tools/lib/integrations/gigacode-run');
+  const source='my-report-before-write',child='my-shadow-report',process='my-root-report';
+  const definition=fs.readFileSync(path.join(tmp,'processes',source,'PROCESS.md'),'utf8');
+  write(`processes/${child}/PROCESS.md`,definition.replace('name: '+source,'name: '+child).replace('reportArtifact: report\n',''));
+  write(`processes/${process}/PROCESS.md`,definition.replace('name: '+source,'name: '+process)
+   .replace('actions: [example, my-report-write]','actions: [example]').replace('processes: []',`processes: [${child}]`)
+   .replace('- следующий: write','- следующий: child').replace(/### write[\s\S]*$/,
+    `### child\n- процесс: ${child}\n- артефакт: child-result\n- следующий: end\n`));
+  for(const name of [child,process])lifecycle(tmp,'publish',{process:name});
+
+  const {output}=run(tmp,'start',{process,mode:'live'});
+  const save=text=>{
+   const begun=run(tmp,'begin',run(tmp,'next',{output}).spec);
+   run(tmp,'save',{...begun.save,content:{text}});
+  };
+  save('Корневой отчёт');
+  run(tmp,'enter',run(tmp,'next',{output}).spec);
+  save('Промежуточный артефакт подпроцесса');
+  const card=run(tmp,'next',{output}),expected={text:'Корневой отчёт'};
+  const read=file=>JSON.parse(fs.readFileSync(file,'utf8'));
+  assert.equal(card.operation,'finish');
+  assert.equal(card.spec.beforeAct,'child/write');
+  assert.deepEqual(read(card.partialResult),expected);
+  const finished=run(tmp,'finish',{...card.spec,resultName:'report.json'});
+  assert.deepEqual(read(finished.resultFile),expected);
+  assert.equal(run(tmp,'recover',{output}).status,'completed');
+  run(tmp,'publish',{output,artifact:'report',name:'copy.json'});
+  assert.deepEqual(read(path.join(finished.outputDir,'copy.json')),expected);
+
+  const implicit='my-implicit-report',collector='my-report-collector';
+  write(`processes/${collector}/PROCESS.md`,definition.replace('name: '+source,'name: '+collector)
+   .replace('reportArtifact: report\n','').replace('actions: [example, my-report-write]','actions: [example]')
+   .replace('- следующий: write','- следующий: end').replace(/### write[\s\S]*$/,''));
+  write(`processes/${implicit}/PROCESS.md`,definition.replace('name: '+source,'name: '+implicit)
+   .replace('entry: report','entry: collect').replace('processes: []',`processes: [${collector}]`)
+   .replace('### report\n- действие: example\n- артефакт: report\n- следующий: write',
+    `### collect\n- процесс: ${collector}\n- следующий: write`)
+   .replace('- следующий: end','- следующий: report')
+   +'\n### report\n- действие: example\n- артефакт: report\n- следующий: end\n');
+  lifecycle(tmp,'publish',{process:collector});
+  assert.throws(()=>lifecycle(tmp,'publish',{process:implicit}),/reportArtifact.*ровно в одном шаге/);
  });
  for(const process of ['example','sdd-stories-report','info-povod'])check(`${process}: validate, every branch, publish and normal run`,()=>{
   const published=publishDefinition(tmp,process);

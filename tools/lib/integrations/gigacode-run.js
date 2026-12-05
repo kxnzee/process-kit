@@ -3,7 +3,7 @@
 // GigaCode integration boundary. Uses files and Node only; no private harness API or loop.
 const fs=require('node:fs'),crypto=require('node:crypto');
 const controller=require('../runtime/run-journal'),{root}=require('../core/paths');
-const commands=['start','next','choose','recover','retry','execute','enter','leave','begin','save','finish','fail','publish','diagnose'];
+const {operations,usage}=require('../../kit').commands.run;
 function environment(mode){
  return {
   files:['tools/lib/integrations/gigacode-run.js',...(mode==='live'?['.gigacode/settings.json']:[])],
@@ -15,7 +15,7 @@ function environment(mode){
  };
 }
 function run(cwd,command,spec,host){
- if(!commands.includes(command))throw new Error('Неизвестная операция run');
+ if(!Object.hasOwn(operations,command))throw new Error('Неизвестная операция run');
  if(!spec||typeof spec!=='object'||Array.isArray(spec))throw new Error('Нужен объект spec');
  if(command!=='start'){
   const match=typeof spec.output==='string'&&spec.output.match(/^outputs[/\\]([^/\\]+)[/\\]?$/);
@@ -49,8 +49,8 @@ function run(cwd,command,spec,host){
 }
 module.exports={run};
 if(require.main===module){try{
- const [command,...args]=process.argv.slice(2),usage='node tools/kit.js run <'+commands.join('|')+'> <spec.json>|--stdin|--output <имя> [--step <шаг>] [--attempt-id <id>] [--result-name <файл>] [--full]';
- if(!commands.includes(command))throw new Error(usage);
- const {spec,full}=require('../core/cli-spec').readSpec(args,{usage,allowFull:true,flags:{'--output':'output','--step':'step','--attempt-id':'attemptId','--result-name':'resultName'}});
+ const [command,...args]=process.argv.slice(2),help='node tools/kit.js run '+usage;
+ if(!Object.hasOwn(operations,command))throw new Error(help);
+ const {spec,full}=require('../core/cli-spec').readSpec(args,{usage:help,allowFull:true,flags:{'--output':'output','--step':'step','--attempt-id':'attemptId','--result-name':'resultName'}});
  const response=run(root(),command,spec);console.log(JSON.stringify(full?response:controller.brief(command,response),null,full?2:undefined));
 }catch(error){console.error(error.message);if(error.recovery)console.error(JSON.stringify({recovery:error.recovery}));if(error.summaryFile)console.error('Итог: '+error.summaryFile);process.exitCode=1;}}

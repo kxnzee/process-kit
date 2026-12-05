@@ -2,6 +2,7 @@
 // Shared definition checks for check, start and publication. No agent or network API.
 const fs=require('node:fs');
 const {inside}=require('../core/safe-path');
+const {validResultName,reservedRunResultName}=require('../core/paths');
 const {processModel,NAME,VERSION,STATUSES,allowedReference,parameter}=require('./process-model');
 function validateDefinition(cwd,name,stack=[],ruleChecks=[]){
  if(!NAME.test(name||''))throw new Error('Неверное имя процесса');
@@ -22,6 +23,7 @@ function validateDefinition(cwd,name,stack=[],ruleChecks=[]){
  if(!STATUSES.includes(d.status))add('status: действует или устарел',fieldLine('status'));
  if(!d.example&&!(Array.isArray(d.examples)&&d.examples.length))add('нет example/examples',fieldLine('example'));
  if(d.params!==undefined&&(!d.params||typeof d.params!=='object'||Array.isArray(d.params)))add('params: нужен объект',fieldLine('params'));
+ if(d.resultName!==undefined&&(!validResultName(d.resultName)||reservedRunResultName(d.resultName)))add('resultName: нужно допустимое имя итогового файла',fieldLine('resultName'));
  if(d.runtimeInputs!==undefined&&(!Array.isArray(d.runtimeInputs)||new Set(d.runtimeInputs).size!==d.runtimeInputs.length||d.runtimeInputs.some(key=>typeof key!=='string'||!Object.hasOwn(d.params||{},key))))add('runtimeInputs: нужен список уникальных имён из params',fieldLine('runtimeInputs'));
  if(d.publication!==undefined&&d.publication!=='required')add('publication: допускается только required; legacy нужно перевести через definition publish',fieldLine('publication'));
  if(d.branchRule!==undefined&&!/^rules\/[a-z0-9][a-z0-9.-]*\.js$/.test(d.branchRule))add('branchRule: нужен JS-файл в rules/ процесса',fieldLine('branchRule'));
@@ -53,7 +55,7 @@ function validateDefinition(cwd,name,stack=[],ruleChecks=[]){
  if(d.branchRule)ruleChecks.push({file,rule:`processes/${name}/${d.branchRule}`,line:fieldLine('branchRule')});
  const predecessors=new Map(model.steps.map(s=>[s.name,[]]));
  for(const step of model.steps)for(const target of step.kind==='branch'?step.targets:[step.next])if(predecessors.has(target))predecessors.get(target).push(step.name);
- const cache=new Map();
+ const cache=new Map(),outputs=new Map();
  function after(at){
   if(cache.has(at))return cache.get(at);
   const step=model.steps.find(s=>s.name===at),parents=predecessors.get(at)||[];
@@ -62,16 +64,23 @@ function validateDefinition(cwd,name,stack=[],ruleChecks=[]){
   const bindings=Object.values(step.params||{}).flatMap(v=>typeof v==='string'?[...v.matchAll(/\{([a-z0-9-]+)\}/g)].map(m=>m[1]):[]);
   const meta=metadata.get(at);
   for(const input of new Set([...bindings,...(meta?.consumes.artifacts||[])]))if(!available.has(input))add(`вход ${input} недоступен на всех путях к шагу ${at}`,step.ln);
-  if(meta)available.add(step.artifact);
+  let output=meta?step.artifact:null;
   if(step.kind==='process'){
    const ports=capture(()=>resultPorts(cwd,step.ref),step.ln)||[];
    if(!ports.length)add(`подпроцесс ${step.ref} не создаёт результата`,step.ln);
    if(!step.artifact&&ports.length!==1)add(`шаг ${at}: нужен псевдоним результата подпроцесса`,step.ln);
-   available.add(step.artifact||ports[0]);
+   output=step.artifact||ports[0];
   }
+  if(output){available.add(output);outputs.set(at,output);}
   cache.set(at,available);return available;
  }
  for(const step of model.steps)after(step.name);
+ if(d.reportArtifact!==undefined){
+  const producers=[...outputs.values()].filter(output=>output===d.reportArtifact);
+  if(typeof d.reportArtifact!=='string'||!NAME.test(d.reportArtifact)||producers.length!==1){
+   add('reportArtifact: укажите имя артефакта, получаемого ровно в одном шаге этого процесса',fieldLine('reportArtifact'));
+  }
+ }
  // Every terminating path must contain an action result; end itself is only a sentinel.
  function terminal(at,hasResult){
   if(at==='end'){if(!hasResult)add('Маршрут завершается без результата',fieldLine('entry'));return;}

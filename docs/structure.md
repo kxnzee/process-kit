@@ -54,6 +54,7 @@ $ git ls-remote origin team-urmepk
 │       ├── rk-mentor/SKILL.md   консультация; знакомство в references/guide.md
 │       ├── rk-init/SKILL.md     факты через setup-status; детали в references/
 │       ├── rk-diagnose/SKILL.md
+│       ├── rk-repair/SKILL.md
 │       ├── rk-run-process/SKILL.md
 │       ├── rk-run-action/SKILL.md
 │       ├── rk-create-process/SKILL.md
@@ -205,8 +206,8 @@ kit.js run next/execute либо begin/save для работы модели. Ф
 по обычной просьбе. Например, `/rk-init` соответствует `skills/rk-init/SKILL.md`
 в `.gigacode/`.
 
-В .gigacode/skills/ описаны одиннадцать самостоятельных способностей. Обязательных
-посредников нет. Общие инварианты и policy-driven продолжение — GIGACODE.md;
+Актуальные способности в `.gigacode/skills/` перечисляет `node tools/kit.js skills`.
+Общие инварианты и продолжение поручения описаны в GIGACODE.md;
 подробные случаи — [interaction.md](../.gigacode/references/interaction.md). Общая процедура двух переносов
 находится в [promotion.md](../.gigacode/references/promotion.md), правила назначения — в соответствующих skills.
 References одной способности хранятся рядом; рабочие данные процессов/Actions — у владельцев.

@@ -1,7 +1,9 @@
 'use strict';
 const fs=require('node:fs');
+const {createHash}=require('node:crypto');
 const {inside}=require('../core/safe-path');
 const {NAME,processModel}=require('../entities/process-model');
+const accessFile='access.json';
 
 function route(stack,step){
  return [...stack.map(frame=>frame.call),step].join('/');
@@ -34,6 +36,33 @@ function needsConnection(kind,step,paths){
 function blocked(path){
  return {code:'act-outside-request',route:path};
 }
+function accessRequest(runId,{id,slot,mcpService,mcpServer,mcpSource,adapterFile,settings}){
+ return createHash('sha256').update(JSON.stringify([
+  runId,id,slot,mcpService,mcpServer,mcpSource,adapterFile,settings?.baseUrl
+ ])).digest('hex');
+}
+function checkAccess(dir,identity,route,connections){
+ const read=identity.actAccess?.filter(binding=>binding.route===route);
+ // Direct adapters resolve and verify their server at the executor. A step
+ // with a planned binding still requires matching evidence for this Run.
+ if(!connections.length&&!read?.length)return null;
+ const requests=new Set(connections.map(connection=>accessRequest(identity.runId,connection)));
+ if(!requests.size||read?.length!==requests.size||read.some(binding=>!binding.server||!requests.has(binding.requestId))){
+  return {code:'act-access-unavailable',route,message:'Для записи нет проверяемой привязки текущего шага. Проверьте подключение в плане запуска.'};
+ }
+ let record;
+ try{
+  const file=inside(dir,accessFile);
+  if(fs.statSync(file,{throwIfNoEntry:false})?.isFile())record=JSON.parse(fs.readFileSync(file,'utf8'));
+ }catch{ /* Missing or unreadable local evidence requires a fresh identity read. */ }
+ if(record?.schemaVersion===1&&record.runId===identity.runId&&Array.isArray(record.bindings)&&
+    read.every(binding=>record.bindings.some(entry=>entry?.requestId===binding.requestId&&
+       typeof entry.identity==='string'&&entry.identity.trim()&&entry.identity.length<=128&&!/[\r\n]/.test(entry.identity)))){
+  return null;
+ }
+ return {code:'act-access-required',route,message:'Выполните чтение идентичности и сохраните подтверждение привязки этого запуска в .run/access.json.',
+  access:{file:'.run/'+accessFile,runId:identity.runId,read}};
+}
 function observation(request,effect,outcome){
  // This is the agent's record of a provider response, not an independently verified receipt.
  const reference=effect?.reference;
@@ -44,4 +73,4 @@ function observation(request,effect,outcome){
  }
  return {verification:'agent-observed',requestId:request.id,outcome,evidence:effect.evidence,reference};
 }
-module.exports={route,validate,forChild,needsConnection,blocked,observation};
+module.exports={route,validate,forChild,needsConnection,blocked,accessFile,accessRequest,checkAccess,observation};

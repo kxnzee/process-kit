@@ -168,7 +168,7 @@ function resolveProcess(cwd,name,params={},overrides=params,authorizedActs){
   if(!configCache.has(key))configCache.set(key,loadConfig(cwd,levels));
   return configCache.get(key);
  }
- function visit(process,inherited,depth,paths){
+ function visit(process,inherited,depth,paths,prefix=''){
   if(visiting.has(process)||depth>=maxDepth)throw new Error('Цикл или глубина подпроцессов');visiting.add(process);
   const model=processModel(fs.readFileSync(inside(cwd,`processes/${process}/PROCESS.md`),'utf8'));
   if(model.errors.length)throw new Error(model.errors.join('; '));
@@ -178,7 +178,8 @@ function resolveProcess(cwd,name,params={},overrides=params,authorizedActs){
   for(const [key,rel]of Object.entries(settings.origins))paramOrigins[process+':'+key]=rel;
   const values={...model.data.params,...settings.params,...inherited};
   for(const step of model.steps){
-   if(step.kind==='process'){visit(step.ref,childParams(cwd,model,step,values,{},overrides),depth+1,actScope.forChild(paths,step.name));continue;}
+   const route=prefix+step.name;
+   if(step.kind==='process'){visit(step.ref,childParams(cwd,model,step,values,{},overrides),depth+1,actScope.forChild(paths,step.name),route+'/');continue;}
    if(step.kind!=='action')continue;
    const meta=action(cwd,step.ref);if(!actScope.needsConnection(meta.kind,step.name,paths))continue;
    for(const slot of ['taskStore','codeStore'].filter(slot=>meta.consumes.params.includes(slot))){
@@ -187,7 +188,7 @@ function resolveProcess(cwd,name,params={},overrides=params,authorizedActs){
      const config=levelsConfig(levels),effective=stepParams(values,step,overrides,{},meta.defaults),spec=querySpec(cwd,process,effective),fields=requiredFields(cwd,process,effective);
      for(const file of config.files)configFiles.add(file);
      const selected=resolveStore(cwd,config,slot,effective[slot],fields,effective[slot+'McpServer'],spec.roles.length>0);
-     connections.push({process,step:step.name,slot,...selected});
+     connections.push({process,step:step.name,route,slot,...selected});
     }catch(error){missing.push({process,step:step.name,slot,reason:error.message});}
    }
   }
@@ -200,14 +201,19 @@ module.exports={FILES,loadMaster,loadConfig,selectedStore,selectedResource,query
 
 if(require.main===module){
  try{
-  const args=process.argv.slice(2);
-  if(args[0]==='--migrate-process-settings'&&(args.length===1||args.length===2&&args[1]==='--apply')){
-   const result=require('./migrate-process-settings').migrate(process.cwd(),{apply:args[1]==='--apply'});console.log(JSON.stringify(result,null,2));if(!result.ready)process.exitCode=1;
-  }else if(args[0]==='--rollback-process-settings'&&args.length===2)console.log(JSON.stringify(require('./migrate-process-settings').rollback(process.cwd(),args[1]),null,2));
-  else if(args.length===1&&args[0]==='--json')console.log(JSON.stringify(loadConfig(process.cwd()),null,2));
-  else if(args[0]==='--process'&&args[1]&&(args.length===2||args.length===4&&args[2]==='--params')){
+  const args=process.argv.slice(2),command=require('../../kit').commands.config;
+  const migration=args[0]==='--migrate-process-settings';
+  const apply=migration&&args.length===2&&args[1]==='--apply';
+  const operation=apply?args.join(' '):args[0];
+  const usage='Использование: node tools/kit.js config '+command.usage;
+  if(!Object.hasOwn(command.operations,operation))throw new Error(usage);
+  if(migration&&(args.length===1||apply)){
+   const result=require('./migrate-process-settings').migrate(process.cwd(),{apply});console.log(JSON.stringify(result,null,2));if(!result.ready)process.exitCode=1;
+  }else if(operation==='--rollback-process-settings'&&args.length===2)console.log(JSON.stringify(require('./migrate-process-settings').rollback(process.cwd(),args[1]),null,2));
+  else if(args.length===1&&operation==='--json')console.log(JSON.stringify(loadConfig(process.cwd()),null,2));
+  else if(operation==='--process'&&args[1]&&(args.length===2||args.length===4&&args[2]==='--params')){
    const params=args[2]?JSON.parse(fs.readFileSync(args[3],'utf8')):{};
    const result=resolveProcess(process.cwd(),args[1],params);console.log(JSON.stringify(result,null,2));if(!result.ready)process.exitCode=1;
-  }else throw new Error('Использование: node tools/kit.js config --json | --process <имя> [--params <JSON-файл>] | --migrate-process-settings [--apply] | --rollback-process-settings <id>');
+  }else throw new Error(usage);
  }catch(error){console.error(error.message);process.exitCode=1;}
 }

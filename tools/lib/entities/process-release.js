@@ -1,10 +1,21 @@
 #!/usr/bin/env node
 'use strict';
 // Definition authoring and lifecycle. Does not execute a process or publish to Git.
-const fs=require('node:fs');
-const {inside}=require('../core/safe-path'),{root}=require('../core/paths');
+const fs=require('node:fs'),path=require('node:path');
+const {inside}=require('../core/safe-path'),{root,validResultName,reservedRunResultName}=require('../core/paths');
 const {validateDefinition}=require('./process-definition'),{dependencies}=require('./process-dependencies');
+const {validateValue}=require('../contracts/value-contract');
 const {atomic,hash,lock}=require('../runtime/run-storage');
+const authoringExpectations={
+ type:'object',
+ properties:{
+  __proto__:null,
+  resultName:{type:'string',minLength:1},
+  dataFiles:{type:'array',items:{type:'string',minLength:1}}
+ },
+ additionalProperties:false,
+ anyOf:[{required:['resultName']},{required:['dataFiles']}]
+};
 const relevant=file=>/^(processes|actions|context)\//.test(file)&&!file.endsWith('/publication.json')&&!require('../config/process-settings').levelOf(file);
 function publicationFiles(cwd,name,files,params={},overrides=params){
  const {runtimeInputFiles,definitionFiles}=require('./process-dependencies');
@@ -90,11 +101,33 @@ function lifecycle(cwd,operation,spec){
  const release=lock(locks,true,spec.process);
  try{return writeReceipt(cwd,operation,spec,model,file);}finally{release();}
 }
+function verifyAuthoringExpectations(dir,model,expect){
+ try{validateValue(authoringExpectations,expect);}
+ catch(error){throw new Error('Некорректный expect. '+error.message);}
+ if(Object.hasOwn(expect,'resultName')){
+  if(!validResultName(expect.resultName)||reservedRunResultName(expect.resultName))throw new Error('expect.resultName: нужно допустимое имя итогового файла');
+  if(model.data.resultName!==expect.resultName)throw new Error('Имя в PROCESS.md не совпало с поручением: ожидалось '+expect.resultName+', указано '+(model.data.resultName??'нет поля resultName'));
+ }
+ if(Object.hasOwn(expect,'dataFiles')){
+  const expected=expect.dataFiles;
+  if(new Set(expected).size!==expected.length||expected.some(file=>!file.startsWith('data/')||/[\\:\0]/.test(file)||file.split('/').some(part=>!part||part==='.'||part==='..')))throw new Error('expect.dataFiles: нужен список уникальных путей data/ процесса');
+  const data=inside(dir,'data');
+  const entries=fs.existsSync(data)?fs.readdirSync(data,{withFileTypes:true,recursive:true}):[];
+  const actual=new Set(entries.filter(entry=>!entry.isDirectory()).map(entry=>path.relative(dir,path.join(entry.parentPath,entry.name)).split(path.sep).join('/')));
+  const missing=expected.filter(file=>!actual.has(file));
+  const allowed=new Set(expected),extra=[...actual].filter(file=>!allowed.has(file)).sort();
+  if(missing.length||extra.length)throw new Error('Файлы data/ не совпали с поручением. '+[missing.length&&'Отсутствуют: '+missing.join(', '),extra.length&&'Лишние: '+extra.join(', ')].filter(Boolean).join('. '));
+  for(const file of expected)if(!fs.statSync(inside(dir,file)).isFile())throw new Error('Ожидался файл '+file);
+ }
+}
 function writeReceipt(cwd,operation,spec,model,file){
  const previous=readReceipt(file);
  const valid=current(cwd,previous,spec.process);
+ if(spec.expect!==undefined)verifyAuthoringExpectations(path.dirname(file),model,spec.expect);
  let receipt;
- if(operation==='test'){
+ const checkedPublish=operation==='publish'&&(spec.expect!==undefined||spec.outputs!==undefined);
+ if(operation==='test'||checkedPublish){
+  if(checkedPublish&&(spec.params!==undefined||spec.mode!==undefined))throw new Error('Для публикации по прогонам передайте параметры и режим в run start');
   if(!valid)throw new Error('Сначала definition validate для текущей версии');
   if(!Array.isArray(spec.outputs)||!spec.outputs.length)throw new Error('Нужны outputs завершённых проверочных прогонов');
   const covered=new Set(),allFiles=new Set(previous.scope==='local/demo'?Object.keys(previous.files):[]);
@@ -102,6 +135,8 @@ function writeReceipt(cwd,operation,spec,model,file){
    const card=require('../runtime/run-journal').operation(cwd,'next',{output});
    const dir=inside(cwd,`outputs/${output}/.run`),state=JSON.parse(fs.readFileSync(inside(dir,'state.json'),'utf8'));
    if(card.status!=='completed'||state.identity.process!==spec.process||!state.identity.definitionTest||!['local','demo'].includes(state.identity.mode))throw new Error('Требуется завершённый local/demo definitionTest текущего процесса');
+   const resultName=spec.expect?.resultName??model.data.resultName;
+   if(resultName!==undefined&&card.result!==resultName)throw new Error('Имя файла в прогоне '+output+' не совпало с ожиданием: '+resultName);
    const runFiles=Object.keys(state.identity.files).filter(file=>file!==state.identity.demoCase||state.identity.demoCaseIsDependency);
    for(const f of publicationFiles(cwd,spec.process,runFiles,state.identity.params,state.identity.overrides))allFiles.add(f);
    const rows=fs.readFileSync(inside(dir,'trace.jsonl'),'utf8').trim().split('\n').map(JSON.parse);
@@ -120,7 +155,7 @@ function writeReceipt(cwd,operation,spec,model,file){
    const missing=Object.keys(previous.files).find(file=>!allFiles.has(file));
    if(missing)throw new Error('Для области local/demo нужен проверочный прогон с зависимостью '+missing);
   }
-  receipt={schemaVersion:2,process:spec.process,status:previous.status==='published'?'published':'tested',scope:'local/demo',files:snapshot(cwd,[...allFiles])};
+  receipt={schemaVersion:2,process:spec.process,status:checkedPublish||previous.status==='published'?'published':'tested',scope:'local/demo',files:snapshot(cwd,[...allFiles])};
  }else{
   // Preserve the dependencies selected for a completed optional test when promoting its receipt.
   const promoteTest=operation==='publish'&&valid&&previous.status==='tested'&&!spec.params&&!spec.mode;
@@ -143,7 +178,8 @@ module.exports={admitPublished,assertPublished,assertPublishedTree,lifecycle,cur
 if(require.main===module){
  const [operation,...args]=process.argv.slice(2);
  try{
-  const usage='node tools/kit.js definition '+require('../../kit').commands.definition.usage;
+  const command=require('../../kit').commands.definition,usage='node tools/kit.js definition '+command.usage;
+  if(!Object.hasOwn(command.operations,operation))throw new Error(usage);
   const {spec}=require('../core/cli-spec').readSpec(args,{usage,flags:{'--process':'process','--output':'outputs','--level':'level','--team':'team'},lists:['outputs']});
   const cwd=root();
   if(!['inspect','scaffold'].includes(operation)){

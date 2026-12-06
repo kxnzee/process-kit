@@ -6,7 +6,7 @@ try{
  // The public GigaCode seam requires a real personal scope for private definitions.
  require('node:child_process').execFileSync('git',['init','-b','my'],{cwd:tmp,stdio:'ignore'});
  write('config/my/config.json',JSON.stringify({schemaVersion:2,teamId:null,profile:{name:'Test',email:'test@example.invalid'},storage:{mode:'local'},taskStores:[],codeStores:[],defaults:{},preferences:{}}));
- check('definitionTest does not bypass act approval in local/demo or permit publication of incomplete runs',()=>{
+ check('act requires approval without a fixture and uses recorded outcomes in a demo test',()=>{
   fs.cpSync(path.join(tmp,'actions/example'),path.join(tmp,'actions/my-publication-act'),{recursive:true});
   const file=path.join(tmp,'actions/my-publication-act/ACTION.md');
   fs.writeFileSync(file,fs.readFileSync(file,'utf8').replace('name: example','name: my-publication-act').replace('kind: transform','kind: act'));
@@ -20,6 +20,26 @@ try{
    assert.throws(()=>lifecycle(tmp,'test',{process:'my-publication-act',outputs:[output]}),/Требуется завершённый/);
   }
   assert.throws(()=>lifecycle(tmp,'publish',{process:'my-publication-act'}),/Сначала definition test/);
+  const process='my-publication-act',demoCase=`processes/${process}/demo/write.json`;
+  const startMock=attempts=>{
+   write(demoCase,JSON.stringify({effects:{write:attempts}}));
+   return integration.run(tmp,'start',{process,mode:'demo',definitionTest:true,demoCase}).output;
+  };
+  const unknown=startMock([{outcome:'unknown'}]);
+  const pending=integration.run(tmp,'execute',{output:unknown,step:'write'});
+  assert.equal(pending.recovery.code,'demo-effect-unknown');
+  assert.deepEqual(integration.run(tmp,'recover',{output:unknown}).spec,pending.spec);
+  assert.throws(()=>integration.run(tmp,'retry',pending.spec),error=>error.recovery?.code==='demo-effect-unavailable');
+  const output=startMock([{outcome:'not-applied'},{outcome:'applied',content:{text:'receipt'}}]);
+  integration.run(tmp,'execute',{output,step:'write'});
+  integration.run(tmp,'execute',{output,step:'write'});
+  const trace=fs.readFileSync(path.join(tmp,'outputs',output,'.run/trace.jsonl'),'utf8').trim().split('\n').map(JSON.parse);
+  const effects=trace.filter(event=>event.effect);
+  assert.deepEqual(effects.map(event=>event.effect),[{verification:'simulated',outcome:'not-applied'},{verification:'simulated',outcome:'applied'}]);
+  assert.notEqual(effects[0].id,effects[1].id);
+  integration.run(tmp,'finish',{output,resultName:'receipt.json'});
+  assert.equal(lifecycle(tmp,'test',{process,outputs:[output]}).status,'tested');
+  assert.equal(lifecycle(tmp,'publish',{process}).scope,'local/demo');
  });
  for(const process of ['example','sdd-stories-report','info-povod'])check(`${process}: validate, every branch, publish and normal run`,()=>{
   const published=publishDefinition(tmp,process);

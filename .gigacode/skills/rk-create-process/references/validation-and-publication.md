@@ -24,10 +24,12 @@ node tools/kit.js check --process <имя> --params <JSON-файл аргуме�
 ([правило вопросов](../../../../GIGACODE.md#когда-задавать-вопросы)).
 Для demo/live укажи соответствующий режим.
 Для демо добавь --demo; он не доказывает готовность реальных подключений.
-Для готового определения передай process, mode=local/demo и params проверки через
-`node tools/kit.js definition validate --stdin`; если параметры не нужны, достаточно
-`definition validate --process <имя>`. Готовый JSON-файл также совместим: создай его
-до вызова, без shell-экранирования содержимого, и удали временный файл в finally.
+Для готового определения используй `node tools/kit.js definition validate --stdin`.
+Пример для поручения «отредактировать переданный текст и сохранить заметку»:
+`{"process":"note","expect":{"actions":["edit-text"],"dataFiles":[],"resultName":"заметка.md"}}`.
+Составь свой spec из поручения. Список actions включает прямые вызовы определения;
+вызванный подпроцесс проверяется своим маршрутом. Для определений без expect
+сохраняется `definition validate --process <имя>`.
 Проверь обычный маршрут и каждый исход развилок штатными
 local/demo-прогонами с start.definitionTest=true, без внешних изменений:
 start → next → begin/save или execute (enter/leave для подпроцессов) → finish.

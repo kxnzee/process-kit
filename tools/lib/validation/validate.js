@@ -240,37 +240,64 @@ function ruleLevels() {
   const isMine = base === 'my';
   const own = isMine ? 'my-' : team ? `team-${team}-` : null;
   if (!own) return; // команда не названа: об этом уже сказано в раскладке
+  // Branch-local setup metadata is consulted only on the branch that chose this base.
+  const localBase = branch === base && /^(my|team-[a-z0-9]+)$/.test(branch)
+    ? git(['config', '--local', '--get', `branch.${branch}.rockitBase`], ROOT) : null;
+  const inherited = new Map();
+  if (localBase !== null) {
+    if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(localBase) ||
+        git(['merge-base', '--is-ancestor', localBase, 'HEAD'], ROOT) === null) {
+      E('уровни', null, 0, 'локальное основание ветки недоступно или не входит в её историю'); return;
+    }
+    const files = treeSet(localBase);
+    if (!files) { E('уровни', null, 0, 'не удалось прочитать локальное основание ветки'); return; }
+    for (const file of files) inherited.set(file, localBase);
+  }
   const master = treeSet('origin/master');
-  if (!master) { W('уровни', null, 0, 'нет origin/master: какие файлы общие, неизвестно — проверка префиксов пропущена'); return; }
+  if (!master && localBase === null) { W('уровни', null, 0, 'нет origin/master: какие файлы общие, неизвестно — проверка префиксов пропущена'); return; }
   const teamSet = team ? treeSet(`origin/team-${team}`) : null;
-  const inTree = (set, rel) => set && [...set].some((p) => p === rel || p.startsWith(rel + '/'));
 
-  // Compare inherited content against the incorporated ancestor, not a newer remote tip.
-  // Personal connection values are an explicit local setup; other inherited files stay owned upstream.
-  function checkInherited(ref,skip=new Set()) {
-    const baseline=git(['merge-base','HEAD',ref],ROOT);if(!baseline)return;
-    const files=treeSet(baseline);if(!files)return;
-    for(const rel of files){
-      if(skip.has(rel))continue;
-      const file=path.join(ROOT,rel),stat=fs.lstatSync(file,{throwIfNoEntry:false});
-      const expected=git(['rev-parse',`${baseline}:${rel}`],ROOT);
-      const raw=stat?.isFile()&&!stat.isSymbolicLink()?git(['hash-object','--no-filters','--',rel],ROOT):null;
-      const actual=raw===expected?raw:stat?.isFile()&&!stat.isSymbolicLink()?git(['hash-object','--path',rel,'--',rel],ROOT):null;
-      const entry=git(['ls-tree',baseline,'--',rel],ROOT),mode=entry?.split(' ')[0];
-      const sameMode=stat&&(mode==='100755')===!!(stat.mode&0o111);
-      const localClientSettings=rel===SETTINGS_FILE&&actual!==null&&actual!==expected&&sameMode&&
-        (mode==='100644'||mode==='100755')&&clientOwnedOnly(
-          git(['show',`${baseline}:${rel}`],ROOT),read(inside(ROOT,rel))
-        );
-      if(!sameMode||actual!==expected&&!localClientSettings)E('уровни',file,0,'унаследованный файл изменён или удалён; создайте свой вариант с префиксом');
+  // Incorporate upstream changes only after they have reached this checkout.
+  function incorporate(ref, skip) {
+    const baseline = git(['merge-base', 'HEAD', ref], ROOT);
+    if (!baseline) return;
+    const previous = localBase && git(['merge-base', localBase, baseline], ROOT);
+    if (previous === baseline) return;
+    const files = treeSet(baseline);
+    if (!files) { E('уровни', null, 0, 'не удалось прочитать дерево ' + ref); return; }
+    let paths = files;
+    if (previous) {
+      const changed = git(['diff', '--name-only', '--no-renames', '-z', previous, baseline, '--'], ROOT);
+      if (changed === null) { E('уровни', null, 0, 'не удалось сравнить основание с ' + ref); return; }
+      paths = changed.split('\0').filter(Boolean);
+    }
+    for (const file of paths) {
+      if (skip?.has(file)) continue;
+      if (files.has(file)) inherited.set(file, baseline);
+      else inherited.delete(file);
     }
   }
-  checkInherited('origin/master');
-  if(isMine&&teamSet)checkInherited(`origin/team-${team}`,new Set(master));
+  if (master) incorporate('origin/master');
+  if (isMine && teamSet) incorporate(`origin/team-${team}`, master);
 
+  // Personal client permissions may still vary across checkouts.
+  for (const [rel, baseline] of inherited) {
+    const file=path.join(ROOT,rel),stat=fs.lstatSync(file,{throwIfNoEntry:false});
+    const expected=git(['rev-parse',`${baseline}:${rel}`],ROOT);
+    const raw=stat?.isFile()&&!stat.isSymbolicLink()?git(['hash-object','--no-filters','--',rel],ROOT):null;
+    const actual=raw===expected?raw:stat?.isFile()&&!stat.isSymbolicLink()?git(['hash-object','--path',rel,'--',rel],ROOT):null;
+    const entry=git(['ls-tree',baseline,'--',rel],ROOT),mode=entry?.split(' ')[0];
+    const sameMode=stat&&(mode==='100755')===!!(stat.mode&0o111);
+    const localClientSettings=rel===SETTINGS_FILE&&actual!==null&&actual!==expected&&sameMode&&
+      (mode==='100644'||mode==='100755')&&clientOwnedOnly(
+        git(['show',`${baseline}:${rel}`],ROOT),read(inside(ROOT,rel))
+      );
+    if(!sameMode||actual!==expected&&!localClientSettings)E('уровни',file,0,'унаследованный файл изменён или удалён; создайте свой вариант с префиксом');
+  }
+
+  const inheritedPaths = localBase === null ? [...master, ...(teamSet || [])] : [...inherited.keys()];
   for (const it of levelItems()) {
-    if (inTree(master, it.rel)) continue;
-    if (inTree(teamSet, it.rel)) continue;
+    if (inheritedPaths.some(p => p === it.rel || p.startsWith(it.rel + '/'))) continue;
     const file = path.join(ROOT, it.rel);
     if(it.contextLevel){if(it.contextLevel!==(isMine?'my':'team'))E('уровни',file,0,'новый контекст должен принадлежать уровню текущей ветки');continue;}
     if (!it.name.startsWith(own)) {

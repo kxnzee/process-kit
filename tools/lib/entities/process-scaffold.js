@@ -12,7 +12,7 @@ const { canonicalFile, scopeFor, visible } = require('./process-facts');
 
 function scaffold(cwd, spec) {
   const name = spec?.process;
-  if (typeof name !== 'string' || !Object.hasOwn(spec, 'process') || Object.keys(spec).some(key=>key!=='process'&&key!=='expect')) {
+  if (typeof name !== 'string' || !Object.hasOwn(spec, 'process') || Object.keys(spec).some(key=>!['process','expect','resultNameSource'].includes(key))) {
     throw new Error('scaffold: нужны имя process и необязательный независимый expect');
   }
   if (name.match(NAME)?.[0] !== name || name === 'example') throw new Error('Неверное имя процесса');
@@ -46,6 +46,16 @@ function scaffold(cwd, spec) {
   const body=spec.expect!==undefined ? plan.encode(spec.expect) : null;
   if(fs.existsSync(anchor)&&(!body||hash(body)!==fs.readFileSync(anchor,'utf8').trim())){
     throw new Error('Для этого имени уже сохранён иной план');
+  }
+  if (Object.hasOwn(spec, 'resultNameSource')) {
+    if (!body || typeof spec.resultNameSource !== 'string') {
+      throw new Error('Для сверки имени нужны expect и исходный текст поручения');
+    }
+    const literal = spec.expect.resultName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const filename = new RegExp(`(?:^|[^\\p{L}\\p{N}_./\\\\-])${literal}(?![\\p{L}\\p{N}_/\\\\-]|\\.[\\p{L}\\p{N}])`, 'u');
+    if (!filename.test(spec.resultNameSource)) {
+      throw new Error('Имя результата из плана отсутствует в исходном поручении: ' + spec.expect.resultName);
+    }
   }
   const target = inside(cwd, dir);
   try {

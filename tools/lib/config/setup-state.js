@@ -31,9 +31,17 @@ function inspect(cwd){
   if(!result.personalReady&&UNFINISHED[state])result.summary.push(UNFINISHED[state]);
   return result;
  }
- if(git('rev-parse','--is-inside-work-tree')!=='true'){result.issues.push('git-unavailable');return finish('unknown');}
+ if(git('rev-parse','--is-inside-work-tree')!=='true'){
+  result.issues.push('git-unavailable');
+  result.summary.push('Откройте рабочую папку RocKit с доступным Git и повторите проверку.');
+  return finish('unknown');
+ }
  const branch=git('symbolic-ref','--quiet','--short','HEAD');
- if(branch===null){result.issues.push('branch-unavailable');return finish('unknown');}
+ if(branch===null){
+  result.issues.push('branch-unavailable');
+  result.summary.push('Откройте нужную ветку RocKit и повторите проверку.');
+  return finish('unknown');
+ }
  result.personal.branch=branch==='my'?'personal':'other';
  if(unstagedClientSettings(cwd,git))result.summary.push('В .gigacode/settings.json изменились только локальные блоки клиента: разрешения и список серверов доступа. Файл не подготовлен к коммиту.');
  const hasMy=branch==='my'||git('show-ref','--verify','--quiet','refs/heads/my')!==null;

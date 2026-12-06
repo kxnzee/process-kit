@@ -398,7 +398,16 @@ function ruleSkills() {
       for (let i = from + 1; i < to; i++) {
         const row = rows[i];
         if (!row.startsWith('|')) continue;
-        for (const m of row.matchAll(/\[[^\]]+\]\(([^)\s]+\/SKILL\.md)\)/g)) linked.add(path.basename(path.dirname(m[1])));
+        for (const [, target] of row.matchAll(/\[[^\]]+\]\(([^)\s]+\/SKILL\.md)(?:#[^)\s]+)?\)/g)) {
+          const name = path.posix.basename(path.posix.dirname(target));
+          const file = path.resolve(ROOT, target);
+          if (path.isAbsolute(target) || file !== path.join(dir, name, 'SKILL.md') ||
+              !fs.statSync(file, { throwIfNoEntry: false })?.isFile()) {
+            E('скилл', guide, i + 1, `карта ведёт на несуществующий скилл ${name}: ${target}`);
+            continue;
+          }
+          linked.add(name);
+        }
         for (const m of (row.split('|')[1] || '').matchAll(/«([^»]{3,})»/g)) {
           const phrase = m[1].trim();
           if (said.has(phrase)) W('скилл', guide, i + 1, `реплика «${phrase}» уже есть в строке ${said.get(phrase)}: отбор становится неоднозначным`);
@@ -411,7 +420,6 @@ function ruleSkills() {
         if (name.startsWith('rk-')) E('скилл', guide, from + 1, `скилл ${name} не назван ни в одной строке карты — агент его не отберёт`);
         else W('скилл', guide, from + 1, `скилл ${name} не назван ни в одной строке карты`);
       }
-      for (const name of linked) if (!isDir(path.join(dir, name))) E('скилл', guide, from + 1, `карта ведёт на несуществующий скилл ${name}`);
     }
   }
   const commands=require('../../kit').commands;

@@ -5,6 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { execFileSync } = require('node:child_process');
+const { isDeepStrictEqual } = require('node:util');
 const { root } = require('../core/paths');
 const { owner } = require('../entities/process-model');
 const { SETTINGS_FILE, parseSettings, hasClientPermissions, clientOwnedOnly } = require('../config/gigacode-settings');
@@ -68,7 +69,10 @@ function promotionPlan(cwd, targetRef) {
         excluded.push({ path: file, reason: 'local GigaCode settings (client permissions and server list)' });
         continue;
       }
-      if (hasClientPermissions(parseSettings(baseContent)) || hasClientPermissions(parseSettings(content))) {
+      const baseSettings = parseSettings(baseContent);
+      const sourceSettings = parseSettings(content);
+      const mcpChanged = !isDeepStrictEqual(baseSettings?.mcpServers, sourceSettings?.mcpServers);
+      if (mcpChanged || hasClientPermissions(baseSettings) || hasClientPermissions(sourceSettings)) {
         excluded.push({ path: file, reason: 'shared settings also changed; prepare them separately from local GigaCode settings' });
         continue;
       }

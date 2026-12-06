@@ -175,8 +175,9 @@ function operationLocked(cwd,command,spec,environment={}){
   if(JSON.stringify(state.params)!==JSON.stringify(state.scopeParams||state.identity.params))throw new Error('Изменены параметры');
   for(const [name,file]of Object.entries(state.artifacts))if(hash(fs.readFileSync(inside(dir,file)))!==state.artifactHashes[name])throw new Error('Изменён результат: '+name);
   if(state.status==='completed'){
-   const files={...(state.result?{[state.last_artifact]:state.result}:{}),...(state.published||{})};
-   for(const [artifact,name]of Object.entries(files))if(!fs.readFileSync(inside(cwd,`outputs/${spec.output}/${name}`)).equals(fs.readFileSync(inside(dir,state.artifacts[artifact]))))throw new Error('Изменён опубликованный результат: '+name);
+   const files=Object.entries(state.published||{});
+   if(state.result)files.unshift([state.last_artifact,state.result]);
+   for(const [artifact,name]of files)if(!fs.readFileSync(inside(cwd,`outputs/${spec.output}/${name}`)).equals(fs.readFileSync(inside(dir,state.artifacts[artifact]))))throw new Error('Изменён опубликованный результат: '+name);
   }
   const model=validateDefinition(cwd,state.cursorProcess);
   function decision(step){return branchChoice(cwd,state.cursorProcess,model,step,state.params,Object.fromEntries(Object.entries(state.artifacts).map(([name,file])=>[name,file.endsWith('.json')?json(inside(dir,file)):fs.readFileSync(inside(dir,file),'utf8')])));}

@@ -107,7 +107,7 @@ function startNew(cwd,spec,environment={},request={}){
  // оказывался объект, у него нет length, и привязка молча возвращала null на любом live-прогоне.
  const access=accessBinding(cwd,spec.mode,connections?.connections);
  if(spec.demoCase!==undefined){
-  demo.read(cwd,spec.process,spec.demoCase);
+  demo.checkRoutes(cwd,model,demo.read(cwd,spec.process,spec.demoCase));
   if(files.has(spec.demoCase))throw demo.error('demo-case-invalid','Передайте отдельный сценарий только в demoCase');
   files.add(spec.demoCase);
  }

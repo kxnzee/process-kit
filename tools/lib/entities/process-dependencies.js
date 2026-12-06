@@ -116,6 +116,7 @@ function definitionFiles(cwd,name,params={},overrides=params){
   if(stack.includes(name)||stack.length>=maxDepth)throw new Error('Цикл или глубина подпроцессов');
   const file=`processes/${name}/PROCESS.md`;files.add(file);
   const model=processModel(fs.readFileSync(inside(cwd,file),'utf8')),values={...declaredParams(cwd,name,model),...inherited};
+  if(model.data.authoringPlan!==undefined)files.add(require('./authoring-plan').file(name));
   if(model.data.branchRule)tree(`processes/${name}/rules`);
   for(const ref of model.data.requires?.actions||[]){if(!NAME.test(ref))throw new Error('Неверное действие');tree('actions/'+ref);}
   for(const step of model.steps.filter(s=>s.kind==='action')){

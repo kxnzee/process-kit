@@ -53,27 +53,7 @@ function validateDefinition(cwd,name,stack=[],ruleChecks=[]){
  // or load its branch code just to collect follow-on failures.
  fail();
  if(d.branchRule)ruleChecks.push({file,rule:`processes/${name}/${d.branchRule}`,line:fieldLine('branchRule')});
- const predecessors=new Map(model.steps.map(s=>[s.name,[]]));
- for(const step of model.steps)for(const target of step.kind==='branch'?step.targets:[step.next])if(predecessors.has(target))predecessors.get(target).push(step.name);
- const cache=new Map();
- function after(at){
-  if(cache.has(at))return cache.get(at);
-  const step=model.steps.find(s=>s.name===at),parents=predecessors.get(at)||[];
-  let available=new Set();
-  if(parents.length&&at!==model.entry){available=new Set(after(parents[0]));for(const parent of parents.slice(1)){const other=after(parent);available=new Set([...available].filter(key=>other.has(key)));}}
-  const bindings=Object.values(step.params||{}).flatMap(v=>typeof v==='string'?[...v.matchAll(/\{([a-z0-9-]+)\}/g)].map(m=>m[1]):[]);
-  const meta=metadata.get(at);
-  for(const input of new Set([...bindings,...(meta?.consumes.artifacts||[])]))if(!available.has(input))add(`вход ${input} недоступен на всех путях к шагу ${at}`,step.ln);
-  if(meta)available.add(step.artifact);
-  if(step.kind==='process'){
-   const ports=capture(()=>resultPorts(cwd,step.ref),step.ln)||[];
-   if(!ports.length)add(`подпроцесс ${step.ref} не создаёт результата`,step.ln);
-   if(!step.artifact&&ports.length!==1)add(`шаг ${at}: нужен псевдоним результата подпроцесса`,step.ln);
-   available.add(step.artifact||ports[0]);
-  }
-  cache.set(at,available);return available;
- }
- for(const step of model.steps)after(step.name);
+ checkArtifactFlow(model,metadata,step=>capture(()=>resultPorts(cwd,step.ref),step.ln),add);
  // Every terminating path must contain an action result; end itself is only a sentinel.
  function terminal(at,hasResult){
   if(at==='end'){if(!hasResult)add('Маршрут завершается без результата',fieldLine('entry'));return;}
@@ -100,4 +80,27 @@ function validateRunInput(cwd,name,model,params,context={}){
  const file=inside(cwd,`processes/${name}/${model.data.branchRule}`);delete require.cache[require.resolve(file)];
  require(file).validateInput?.(params,context);
 }
-module.exports={validateDefinition,branchChoice,validateRunInput};
+function checkArtifactFlow(model,metadata,portsFor,add){
+ const predecessors=new Map(model.steps.map(s=>[s.name,[]]));
+ for(const step of model.steps)for(const target of step.kind==='branch'?step.targets:[step.next])if(predecessors.has(target))predecessors.get(target).push(step.name);
+ const cache=new Map();
+ function after(at){
+  if(cache.has(at))return cache.get(at);
+  const step=model.steps.find(s=>s.name===at),parents=predecessors.get(at)||[];
+  let available=new Set();
+  if(parents.length&&at!==model.entry){available=new Set(after(parents[0]));for(const parent of parents.slice(1)){const other=after(parent);available=new Set([...available].filter(key=>other.has(key)));}}
+  const bindings=Object.values(step.params||{}).flatMap(v=>typeof v==='string'?[...v.matchAll(/\{([a-z0-9-]+)\}/g)].map(m=>m[1]):[]);
+  const meta=metadata.get(at);
+  for(const input of new Set([...bindings,...(meta?.consumes.artifacts||[])]))if(!available.has(input))add(`вход ${input} недоступен на всех путях к шагу ${at}`,step.ln);
+  if(meta)available.add(step.artifact);
+  if(step.kind==='process'){
+   const ports=portsFor(step)||[];
+   if(!ports.length)add(`подпроцесс ${step.ref} не создаёт результата`,step.ln);
+   if(!step.artifact&&ports.length!==1)add(`шаг ${at}: нужен псевдоним результата подпроцесса`,step.ln);
+   available.add(step.artifact||ports[0]);
+  }
+  cache.set(at,available);return available;
+ }
+ for(const step of model.steps)after(step.name);
+}
+module.exports={checkArtifactFlow,validateDefinition,branchChoice,validateRunInput};

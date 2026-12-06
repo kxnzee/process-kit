@@ -9,7 +9,7 @@ const {dependencies,action,stepParams,childParams,declaredParams}=require('../en
 const {validateArtifact}=require('../contracts/artifact-contract');
 const {updateHistory}=require('./history');
 const storage=require('./run-storage'),trust=require('./trust');
-const demo=require('./demo-case');
+const demo=require('./demo-case'),authoring=require('../entities/authoring-plan');
 const simulate=Symbol('simulate');
 const {validateDefinition,branchChoice,validateRunInput}=require('../entities/process-definition');
 const hash=value=>crypto.createHash('sha256').update(value).digest('hex');
@@ -92,6 +92,8 @@ function startNew(cwd,spec,environment={},request={}){
  const overrides=Object.fromEntries(Object.keys({...spec.params,...spec.explicitParams}).map(key=>[key,params[key]]));
  if(!spec.definitionTest)require('../entities/process-release').admitPublished(cwd,spec.process,params,overrides);
  const model=validateDefinition(cwd,spec.process);if(model.data.status!=='действует')throw new Error('Процесс устарел');
+ const authoringPlan=authoring.read(cwd,spec.process,model.data.authoringPlan);
+ if(authoringPlan&&spec.definitionTest)authoring.verify(cwd,spec.process,model,authoringPlan);
  const slug=(spec.mode==='demo'?'проба-':'')+(spec.slug||spec.process);
  validateRunInput(cwd,spec.process,model,params,{mode:spec.mode});
  const proposed=request.output?inside(cwd,'outputs/'+request.output):runFolderUnique(cwd,`${spec.date}_${slug}`);if(!proposed)throw new Error('Неверное/занятое имя output');const output=path.basename(proposed),dir=inside(cwd,`outputs/${output}/.run`);
@@ -208,6 +210,13 @@ function operationLocked(cwd,command,spec,environment={}){
   function decision(step){return branchChoice(cwd,state.cursorProcess,model,step,state.params,Object.fromEntries(Object.entries(state.artifacts).map(([name,file])=>[name,file.endsWith('.json')?json(inside(dir,file)):fs.readFileSync(inside(dir,file),'utf8')])));}
   function approvalFor(branch,target){return trust.request(state,spec.output,'user-decision',{step:branch.name,target,params:state.params});}
   function needsApproval(target){return target!=='end'||state.stack.length>0;}
+  function verifyPlannedInputs(step,actual,defaults={}){
+   if(!state.identity.definitionTest)return;
+   const requirements=authoring.read(cwd,state.cursorProcess,model.data.authoringPlan);
+   if(!requirements)return;
+   const artifacts=Object.fromEntries(Object.entries(state.artifacts).map(([name,file])=>[name,path.relative(cwd,inside(dir,file))]));
+   authoring.checkParams(requirements,step,actual,{...defaults,...state.params,...state.identity.overrides},artifacts);
+  }
   function prepareAction(step,meta){
    const params=stepParams(state.params,step,state.identity.overrides,Object.fromEntries(Object.entries(state.artifacts).map(([name,file])=>[name,path.relative(cwd,inside(dir,file))])),meta.defaults);
    const inputs=Object.fromEntries(meta.consumes.artifacts.map(name=>[name,state.artifacts[name]?.endsWith('.json')?json(inside(dir,state.artifacts[name])):fs.readFileSync(inside(dir,state.artifacts[name]),'utf8')]));
@@ -278,6 +287,7 @@ function operationLocked(cwd,command,spec,environment={}){
   }else if(command==='enter'){
    const step=selected('process');if(state.stack.length+1>=require('../config/config').loadMaster(cwd).execution.maxProcessDepth)throw new Error('Глубина подпроцессов превышена');
    const params=childParams(cwd,model,step,state.params,Object.fromEntries(Object.entries(state.artifacts).map(([k,f])=>[k,path.relative(cwd,inside(dir,f))])),state.identity.overrides);
+   verifyPlannedInputs(step,params);
    const childFile=`processes/${step.ref}/PROCESS.md`;if(!Object.hasOwn(state.identity.files,childFile))throw new Error('Подпроцесс отсутствует в снимке');
    const child=processModel(fs.readFileSync(inside(cwd,childFile),'utf8'));validateRunInput(cwd,step.ref,child,params,{mode:state.identity.mode});
    state.stack.push({process:state.cursorProcess,call:step.name,next:step.next,alias:step.artifact||null,params:state.params,artifacts:structuredClone(state.artifacts),artifactHashes:structuredClone(state.artifactHashes),last_artifact:state.last_artifact||null});
@@ -295,6 +305,7 @@ function operationLocked(cwd,command,spec,environment={}){
    if(state.status==='completed')throw new Error('Завершённый прогон нельзя продолжить: нужен новый запуск');
    if(meta.kind==='act'&&state.identity.mode!=='live'&&!state.identity.definitionTest)throw new Error('Внешнее изменение допускается только в live; проверка — через definitionTest');
    const params=prepareAction(step,meta);
+   verifyPlannedInputs(step,params,meta.defaults);
    const simulation=effects&&meta.kind==='act'?demoAttempt(step):null;
    if(simulation){
     const reply=demoReply(simulation);

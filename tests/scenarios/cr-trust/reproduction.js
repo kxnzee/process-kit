@@ -19,9 +19,13 @@ const read = file => JSON.parse(fs.readFileSync(file, 'utf8'));
 function git(cwd, ...args) {
   return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
 }
+let ledger;
 function cli(args, spec) {
+  const env = { ...process.env, NODE_OPTIONS: '--require=' + JSON.stringify(path.join(__dirname, 'host-preload.js')) };
+  delete env.RK_TEST_LEDGER;
+  if (ledger) env.RK_TEST_LEDGER = ledger;
   const result = spawnSync(process.execPath, ['tools/kit.js', ...args], {
-    cwd: tmp, encoding: 'utf8', input: JSON.stringify(spec), timeout: 30000
+    cwd: tmp, env, encoding: 'utf8', input: JSON.stringify(spec), timeout: 30000
   });
   if (result.error) throw result.error;
   if (result.status !== 0) throw new Error(result.stderr || result.stdout || 'CLI failed');
@@ -146,6 +150,71 @@ function reconciliation(outcome) {
   assert.deepEqual(read(ledger), [{ attemptId: current.attemptId, issue, text: first.params.text }]);
 }
 
+// The public CLI obtains every decision from a separate process, including after a lost response.
+function connected(outcome) {
+  const output = start('live');
+  review(output, 'apply-outcome');
+  const before = next(output);
+  const grant = { runId: state(output).identity.runId, text: before.params.text,
+    consent: 'approved', effects: {} };
+  ledger = path.join(tmp, 'host-' + grant.runId + '.json');
+  const update = () => fs.writeFileSync(ledger, JSON.stringify(grant));
+  try {
+    update();
+    if (outcome === 'not-applied') {
+      grant.consent = 'consent-required'; update();
+      assert.equal(next(output).recovery.code, 'act-consent-required');
+      grant.consent = 'approved'; update();
+      const card = next(output);
+      assert.equal(card.operation, 'begin');
+      grant.consent = 'denied'; update();
+      assert.equal(next(output).recovery.code, 'act-denied');
+      assert.throws(() => run('begin', card.spec), /не подтвердила/);
+      assert.equal(state(output).pending, null);
+      grant.consent = 'approved'; update();
+    }
+    const first = run('begin', next(output).spec).pending;
+    const active = state(output);
+    const calls = [first.id];
+    const comments = [];
+    const content = { text: 'CRTEST-42/comment-1' };
+    if (outcome === 'applied') comments.push(first.id);
+    // Empty search and connection loss both leave the result unknown.
+    for (const flags of [{ offline: true }, { invalid: true }, {}]) {
+      Object.assign(grant, { offline: false, invalid: false }, flags); update();
+      const pending = run('recover', { output });
+      assert.equal(pending.operation, 'reconcile');
+      assert.equal(pending.attemptId, first.id);
+      assert.equal(read(pending.previousArtifactFile).text, grant.text);
+      assert.deepEqual(state(output), active);
+    }
+    grant.effects[first.id] = { outcome, content }; update();
+    let result = next(output);
+    if (outcome === 'not-applied') {
+      assert.equal(result.operation, 'retry');
+      delete grant.effects[first.id]; update();
+      assert.throws(() => run('retry', result.spec), /не подтвердила/);
+      assert.equal(state(output).pending.id, first.id);
+      grant.effects[first.id] = { outcome }; update();
+      run('retry', next(output).spec);
+      const second = run('begin', next(output).spec).pending;
+      assert.notEqual(first.id, second.id);
+      calls.push(second.id);
+      comments.push(second.id);
+      grant.effects[second.id] = { outcome: 'applied', content }; update();
+      result = run('recover', { output });
+    }
+    assert.equal(result.operation, 'save');
+    assert.throws(() => run('save', { ...result.spec, content: { text: 'wrong' } }), /не подтвердила/);
+    run('save', result.spec);
+    finish(output);
+    assert.equal(state(output).identity.runId, grant.runId);
+    assert.deepEqual(read(path.join(tmp, 'outputs', output, 'result.json')), content);
+    assert.equal(calls.length, outcome === 'applied' ? 1 : 2);
+    assert.deepEqual(comments, [result.spec.attemptId]);
+  } finally { ledger = undefined; }
+}
+
 function ownership() {
   const clean = fixture({ copy: false, prefix: 'rk-cr-ownership-' });
   try {
@@ -226,4 +295,7 @@ try {
   console.log('PASS 5 — confirmed absence permits a fresh attempt, one comment, same Run');
   ownership();
   console.log('PASS 6 — check reports inherited tools/ and docs/ edits on the personal branch');
+  connected('applied');
+  connected('not-applied');
+  console.log('PASS 7–8 — public CLI uses the host, preserves unknown outcomes and reconciles without a human');
 } finally { ctx.close(); }

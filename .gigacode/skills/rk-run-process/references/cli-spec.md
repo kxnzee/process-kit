@@ -28,22 +28,22 @@ JSON-строка на месте пути не принимается. Посл
 
 | Операция | Поля spec | Когда выполнять |
 |---|---|---|
-| start | process, mode: local/live/demo; необязательные date, slug, title, inputText, params, explicitParams, files, idempotencyKey, definitionTest, demoCase, authorizedActs | Один логический start. При повторе сохрани spec и ключ. Для порученных записей в live перечисли точные пути шагов act в authorizedActs. |
+| start | process, mode: local/live/demo; необязательные date (только по явному требованию), slug, title, inputText, params, explicitParams, files | Один раз до первого действия. |
 | next | output | Получить проверенную карточку следующего шага без выполнения. |
-| choose | output, step текущей развилки, target; decision для model/user; для user — смысл явного ответа человека или тестовый выбор в demo с definitionTest; approval: {source: adapter, requestId, proof} необязателен | Зафиксировать разрешённую ветку; поддерживает цепочки развилок. Затем next. |
+| choose | output, step текущей развилки, target; decision для model/user; для user — смысл явного ответа человека, approval: {source: adapter, requestId, proof} необязателен | Зафиксировать разрешённую ветку; поддерживает цепочки развилок. Затем next. |
 | recover | output | Завершить прерванную запись и получить следующую карточку без повтора внешнего действия. |
-| retry | output, attemptId, effect текущей попытки | Только при установленном not-applied. Затем next и новый begin в пределах исходного поручения. |
-| execute | output, step; attemptId для уже начатой попытки | Выполнить локальную функцию или симулировать act по demoCase. Внешних вызовов нет. При demo-source-execute-required или demo-step-execute-required получи карточку next и выполни её. |
-| begin | output, step | Только текущий узел после choose. В live CLI запись требует разрешённый путь из start. Для подключения из плана Controller также сверяет привязку MCP. Интеграция с независимой проверкой добавляет approval receipt. Результат содержит pending.params и pending.id. |
-| save | output, step, attemptId, artifact, extension: json/md/txt, content, next; для act effect текущей попытки | После действия: artifact и next ровно из шага, JSON content — объект, текст — строка. Для act нужен установленный applied. |
+| retry | output, attemptId, effect: {source: adapter, requestId, proof} | VerifyEffect должен подтвердить not-applied; новый begin требует нового approval. |
+| execute | output, step; attemptId для уже начатой попытки | Выполнить объявленную локальную функцию и сохранить результат. Не вызывает MCP и не выполняет act. |
+| begin | output, step; для act approval: {source: adapter, requestId, proof} | Только текущий узел после choose. Результат содержит pending.params и attemptId. |
+| save | output, step, attemptId, artifact, extension: json/md/txt, content, next; для act effect: {source: adapter, requestId, proof}, проверенный verifyEffect с applied | После действия: artifact и next ровно из шага, JSON content — объект, текст — строка. |
 | enter | output, step | Для узла процесс:, step — узел родителя, не имя ребёнка. |
 | leave | output | После end ребёнка; возвращает параметры и продолжение родителя. |
-| finish | output, resultName; необязательные summary, beforeAct | В конце корневого маршрута используй `resultName` из карточки, если оно задано определением. При `beforeAct` сохраняется объявленный `reportArtifact` перед записью вне поручения. |
+| finish | output, resultName; необязательный summary | После конца корневого маршрута без pending и без stack. |
 | publish | output, artifact, name | После finish, только если рядом с главным результатом нужен ещё один артефакт прогона: отчёт при черновике письма. |
-| fail | output, reason; для pending act effect текущей попытки | При остановке укажи безопасную причину. Для начатого act нужен установленный not-applied. |
+| fail | output, reason; для pending act effect: {source: adapter, requestId, proof} с verified not-applied | При остановке: безопасная причина без секретов. |
 | diagnose | output | По процедуре rk-diagnose после передачи точного output и безопасных фактов; не повторяет процесс. |
 
-Start и его повтор возвращают state.params, entities, connections, access, readFiles (точки входа);
+Start возвращает state.params, entities, connections, readFiles (точки входа);
 files (снимок целостности) доступен с --full. InputText автоматически копируется в .run/inputs/input.md, а params.input
 содержит путь копии. Не создавай этот файл вручную. Params/explicitParams — явные
 аргументы. Controller применяет [порядок параметров](../../../../docs/architecture.md#конфиг-и-контекст)
@@ -69,40 +69,6 @@ delegation:"agent" и требование передать шаг отдель�
 процесса или готовые ответы тестов не использовать. Для live нужны доступные средства
 чтения; для шагов с подключением также нужны connections и доступный MCP. Для act
 требуется разрешение на конкретное внешнее изменение.
-
-В штатном live scope задаётся массивом `authorizedActs` при start. Например,
-`["apply-outcome"]` или `["check-cr/apply-outcome"]` для шага внутри подпроцесса.
-Старт со scope разрешает только перечисленные шаги в исходном поручении.
-
-### Привязка MCP и сверка записи
-
-При `act-access-required` используй `recovery.access` из карточки. Выполни чтение
-идентичности через `read[].call`. При `call=null` установи операцию чтения по
-`adapterFile` и доступным инструментам указанного `server`. Подтверждение сохраняй
-только после успешного чтения через это подключение. В папке текущего прогона сохрани в
-`access.file` документ `{schemaVersion: 1, runId, bindings: [{requestId, identity}]}`.
-Возьми `runId` из `access.runId`, а `requestId` каждой привязки — из соответствующей
-записи `read`. В `identity` передай короткий идентификатор из ответа чтения, например
-логин, или статус успешного health check. Сохраняй уже подтверждённые записи текущего
-прогона. Секреты и полный ответ провайдера в файл не помещай. Затем вызови `next`.
-При `act-access-unavailable` проверь конфигурацию подключения операции.
-
-Для прямого `act` без `taskStore` и `codeStore` выбери сервер по определению
-действия, адаптеру и действующей настройке. До внешнего вызова подтверди выбранное
-подключение и учётную запись штатным чтением. При неясной привязке запись не начинай.
-Controller выдаёт `begin` для разрешённого пути, а проверку подключения выполняет агент.
-Файл `access.file` заполняется для привязок из плана Run.
-
-На `reconcile` с `effectSource: "agent-observed"` используй
-`effect: {source: "agent-observed", requestId, outcome, evidence, reference}`.
-Передай `effect.requestId = effectRequest.id` и `attemptId` из текущей карточки.
-Для applied используй read-back.
-Для not-applied используй однозначное read-back или явный provider-rejection.
-В reference передавай короткий ID объекта, операции или ответа без URL и секретов.
-Интеграция с независимой проверкой использует effect с source=adapter, requestId и proof.
-
-Формат demoCase и проверка ожидаемых результатов описаны в
-[методике проверки процессов](../../../../docs/process-quality-and-recovery.md#проверочный-запуск).
 
 Пример пары begin/save для первого шага учебного процесса:
 
@@ -134,8 +100,11 @@ Finish побайтно копирует последний артефакт, с
 Имена устройств Windows CON/PRN/AUX/NUL/COM1–COM9/LPT1–LPT9 с расширением тоже
 запрещены; итог.md и имена с префиксом NN- зарезервированы.
 
-Для незавершённого `save` с уже записанным файлом Controller отклоняет другой `content`.
-Ошибка обновления истории может возникнуть после сохранения результата.
+При ошибке оформления до save исправь черновик в том же pending. Если запись save
+прервалась, сначала вызови recover; если шаг всё ещё pending, повтори save с тем же
+attemptId и content. Другой content физического результата блокируется. Не повторяй
+внешнее действие ради записи файла. При ошибке истории сообщи её отдельно: результат
+может уже быть сохранён. Не удаляй чужие locks и не переписывай состояние вручную.
 
 Входы, параметры, хеши артефактов и состав зависимостей проверяются журналом перед
 каждой операцией. Изменение исходных файлов или добавление ресурса/темы требует

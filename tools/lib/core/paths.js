@@ -49,7 +49,7 @@ function validResultName(name) {
 }
 
 function reservedRunResultName(name) {
-  return name==='итог.md'||/^\d{2}-/.test(name||'');
+  return /^итог\.md$/i.test(name)||/^\d{2}-/.test(name||'');
 }
 
 function runFolderUnique(base, name) {

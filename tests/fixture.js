@@ -68,14 +68,20 @@ module.exports.declare=declare;
 
 module.exports.copyProject=copyProject;
 
-// Publish fixture definitions through the same structural checks as the public lifecycle.
+// Synthetic publication fixtures isolate runtime/config tests from the publication workflow.
+// Genuine lifecycle acceptance uses process-release + completed runs in publication.selftest.js.
+// This helper is never imported by tools/, skills, or a production run.
+// v2 receipts carry only portable fields, so no synthetic marker or run names are written into the file.
 function seedPublication(cwd,name,spec={}){
  if(path.resolve(cwd)===path.resolve(source))throw new Error('Synthetic publication is restricted to test copies');
  const model=require('../tools/lib/entities/process-definition').validateDefinition(cwd,name);
  const params=require('../tools/lib/runtime/run-journal').effectiveParams(cwd,{...spec,date:spec.date||new Date().toISOString().slice(0,10)},model.data.params||{});
  for(const step of model.steps.filter(step=>step.kind==='process')){const child=require('../tools/lib/entities/process-dependencies').childParams(cwd,model,step,params,{},spec.explicitParams||spec.params||{});seedPublication(cwd,step.ref,{...spec,params:child});}
  const release=require('../tools/lib/entities/process-release');
- release.lifecycle(cwd,'publish',{process:name,mode:spec.mode==='demo'?'demo':'local',params});
+ release.lifecycle(cwd,'validate',{process:name,mode:spec.mode==='demo'?'demo':'local',params});
+ const file=path.join(cwd,'processes',name,'publication.json'),receipt=JSON.parse(fs.readFileSync(file,'utf8'));
+ Object.assign(receipt,{status:'published',scope:'local/demo'});
+ fs.writeFileSync(file,JSON.stringify(receipt,null,2)+'\n');
 }
 module.exports.seedPublication=seedPublication;
 module.exports.runtimeJournal=function(){

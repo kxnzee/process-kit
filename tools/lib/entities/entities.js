@@ -35,7 +35,7 @@ function manifest(cwd,name,params={},mode='local',overrides=params,options={}){
   for(const step of model.steps.filter(step=>step.kind==='process'))visit(step.ref,childParams(cwd,model,step,values,{},overrides),[...stack,name]);
  }
  visit(name,params);
- const connections=mode==='live'?require('../config/config').resolveProcess(cwd,name,params,overrides,options.authorizedActs):null;
+ const connections=mode==='live'?require('../config/config').resolveProcess(cwd,name,params,overrides):null;
  if(connections&&!connections.ready)return {ready:false,entities,connections,missing:connections.missing,readFiles:[]};
  for(const connection of connections?.connections||[])add('adapter',connection.id,connection.adapterFile,{mcpServer:connection.mcpServer});
  const files=dependencies(cwd,name,params,mode,[],overrides,options);

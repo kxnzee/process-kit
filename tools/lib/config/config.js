@@ -154,8 +154,7 @@ function resolveStore(cwd,config,slot,explicit,fields=[],serverOverride=undefine
  const binding=resolveService(config,String(entry.mcpServer),serverOverride,{level:config.origins[entry.id]});
  return {id:entry.id,configFile:FILES[config.origins[entry.id]],adapterFile,mcpServer:binding.server,mcpService:binding.service,mcpSource:binding.source,mcpLiteral:!!binding.literal,fields,settings:entry};
 }
-function resolveProcess(cwd,name,params={},overrides=params,authorizedActs){
- const actScope=require('../runtime/act-scope');
+function resolveProcess(cwd,name,params={},overrides=params){
  const {processModel,NAME}=require('../entities/process-model'),{stepParams,childParams,action,processSettings}=require('../entities/process-dependencies');
  if(!NAME.test(name||'')||!object(params))throw new Error('Нужны имя процесса и объект параметров');
  const configFiles=new Set(),connections=[],missing=[],visiting=new Set(),paramOrigins={},maxDepth=loadMaster(cwd).execution.maxProcessDepth;
@@ -168,7 +167,7 @@ function resolveProcess(cwd,name,params={},overrides=params,authorizedActs){
   if(!configCache.has(key))configCache.set(key,loadConfig(cwd,levels));
   return configCache.get(key);
  }
- function visit(process,inherited,depth,paths,prefix=''){
+ function visit(process,inherited,depth){
   if(visiting.has(process)||depth>=maxDepth)throw new Error('Цикл или глубина подпроцессов');visiting.add(process);
   const model=processModel(fs.readFileSync(inside(cwd,`processes/${process}/PROCESS.md`),'utf8'));
   if(model.errors.length)throw new Error(model.errors.join('; '));
@@ -178,42 +177,36 @@ function resolveProcess(cwd,name,params={},overrides=params,authorizedActs){
   for(const [key,rel]of Object.entries(settings.origins))paramOrigins[process+':'+key]=rel;
   const values={...model.data.params,...settings.params,...inherited};
   for(const step of model.steps){
-   const route=prefix+step.name;
-   if(step.kind==='process'){visit(step.ref,childParams(cwd,model,step,values,{},overrides),depth+1,actScope.forChild(paths,step.name),route+'/');continue;}
+   if(step.kind==='process'){visit(step.ref,childParams(cwd,model,step,values,{},overrides),depth+1);continue;}
    if(step.kind!=='action')continue;
-   const meta=action(cwd,step.ref);if(!actScope.needsConnection(meta.kind,step.name,paths))continue;
+   const meta=action(cwd,step.ref);if(meta.kind==='transform')continue;
    for(const slot of ['taskStore','codeStore'].filter(slot=>meta.consumes.params.includes(slot))){
     try{
      const levels=model.data.requires?.config||[];if(!levels.length)throw new Error('requires.config не объявлен для сетевого шага');
      const config=levelsConfig(levels),effective=stepParams(values,step,overrides,{},meta.defaults),spec=querySpec(cwd,process,effective),fields=requiredFields(cwd,process,effective);
      for(const file of config.files)configFiles.add(file);
      const selected=resolveStore(cwd,config,slot,effective[slot],fields,effective[slot+'McpServer'],spec.roles.length>0);
-     connections.push({process,step:step.name,route,slot,...selected});
+     connections.push({process,step:step.name,slot,...selected});
     }catch(error){missing.push({process,step:step.name,slot,reason:error.message});}
    }
   }
   visiting.delete(process);
  }
- visit(name,params,0,authorizedActs);
+ visit(name,params,0);
  return {ready:missing.length===0,process:name,configFiles:[...configFiles],connections,paramOrigins,legacySettings:[...configFiles].filter(file=>/^config\/(master|team|my)\/processes\//.test(file)),readFiles:[...new Set(connections.map(item=>item.adapterFile))],missing,note:'Доступность MCP-инструментов проверяется отдельно в среде агента.'};
 }
 module.exports={FILES,loadMaster,loadConfig,selectedStore,selectedResource,querySpec,requireQueryRoles,instanceRef,requiredFields,resolveService,isAlias,similarAliases,similarNames,resolveStore,resolveProcess};
 
 if(require.main===module){
  try{
-  const args=process.argv.slice(2),command=require('../../kit').commands.config;
-  const migration=args[0]==='--migrate-process-settings';
-  const apply=migration&&args.length===2&&args[1]==='--apply';
-  const operation=apply?args.join(' '):args[0];
-  const usage='Использование: node tools/kit.js config '+command.usage;
-  if(!Object.hasOwn(command.operations,operation))throw new Error(usage);
-  if(migration&&(args.length===1||apply)){
-   const result=require('./migrate-process-settings').migrate(process.cwd(),{apply});console.log(JSON.stringify(result,null,2));if(!result.ready)process.exitCode=1;
-  }else if(operation==='--rollback-process-settings'&&args.length===2)console.log(JSON.stringify(require('./migrate-process-settings').rollback(process.cwd(),args[1]),null,2));
-  else if(args.length===1&&operation==='--json')console.log(JSON.stringify(loadConfig(process.cwd()),null,2));
-  else if(operation==='--process'&&args[1]&&(args.length===2||args.length===4&&args[2]==='--params')){
+  const args=process.argv.slice(2);
+  if(args[0]==='--migrate-process-settings'&&(args.length===1||args.length===2&&args[1]==='--apply')){
+   const result=require('./migrate-process-settings').migrate(process.cwd(),{apply:args[1]==='--apply'});console.log(JSON.stringify(result,null,2));if(!result.ready)process.exitCode=1;
+  }else if(args[0]==='--rollback-process-settings'&&args.length===2)console.log(JSON.stringify(require('./migrate-process-settings').rollback(process.cwd(),args[1]),null,2));
+  else if(args.length===1&&args[0]==='--json')console.log(JSON.stringify(loadConfig(process.cwd()),null,2));
+  else if(args[0]==='--process'&&args[1]&&(args.length===2||args.length===4&&args[2]==='--params')){
    const params=args[2]?JSON.parse(fs.readFileSync(args[3],'utf8')):{};
    const result=resolveProcess(process.cwd(),args[1],params);console.log(JSON.stringify(result,null,2));if(!result.ready)process.exitCode=1;
-  }else throw new Error(usage);
+  }else throw new Error('Использование: node tools/kit.js config --json | --process <имя> [--params <JSON-файл>] | --migrate-process-settings [--apply] | --rollback-process-settings <id>');
  }catch(error){console.error(error.message);process.exitCode=1;}
 }

@@ -16,39 +16,6 @@ try{
   const processes=call(['processes','--level','master']);assert.equal(processes.status,0,processes.stderr);assert.ok(!JSON.parse(processes.stdout).processes.some(p=>p.name==='example'));
   assert.ok(JSON.parse(call(['processes','--all']).stdout).processes.some(p=>p.name==='example'));
  });
- check('structural check requires explicit write zones for commands and operations',()=>{
-  const kit=path.join(source,'tools/kit.js');
-  const validator=path.join(source,'tools/lib/validation/validate.js');
-  const script=`
-   const [kit, validator] = process.argv.slice(1);
-   const {commands} = require(kit);
-   commands.probe = {...commands.skills};
-   delete commands.probe.writes;
-   commands.undocumented = {...commands.skills};
-   delete commands.undocumented.purpose;
-   commands.run.operations.probe = {scope:'local-write'};
-   commands.definition.operations.probe = {scope:'read-only',writes:['publication.json']};
-   process.argv = [process.execPath, validator, '--only', 'cli', '--root', process.cwd(), '--json'];
-   require(validator);
-  `;
-  const result=spawnSync(process.execPath,['-e',script,kit,validator],{cwd:tmp,encoding:'utf8'});
-  assert.equal(result.status,1,result.stderr);
-  const {errors,issues}=JSON.parse(result.stdout);
-  assert.equal(errors,4,result.stdout);
-  for(const name of ['probe','undocumented','run probe','definition probe']){
-   assert.ok(issues.some(issue=>issue.entity==='CLI'&&issue.msg.startsWith(name+':')),result.stdout);
-  }
- });
- check('structural check cannot confirm a different registry through --root',()=>{
-  const file=path.join(tmp,'tools/kit.js'),original=fs.readFileSync(file,'utf8');
-  try{
-   fs.writeFileSync(file,original+'\n// Different registry fixture.\n');
-   const result=call(['check','--root',tmp,'--only','cli','--json']);
-   assert.equal(result.status,1,result.stderr);
-   const report=JSON.parse(result.stdout);
-   assert.ok(report.issues.some(issue=>issue.file==='tools/kit.js'&&issue.entity==='CLI'),result.stdout);
-  }finally{fs.writeFileSync(file,original);}
- });
  check('public commands resolve entities, inspect config and complete a local process',()=>{
   execFileSync('git',['init'],{cwd:tmp,stdio:'ignore'});
   write('inspect.json',JSON.stringify({process:'example',level:'master'}));

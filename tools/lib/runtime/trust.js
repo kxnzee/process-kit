@@ -13,11 +13,10 @@ function request(state,output,purpose,details={}){
 }
 function verify(environment,kind,challenge,receipt,outcome){
  const method=kind==='approval'?'verifyApproval':'verifyEffect';
- if(typeof environment[method]!=='function')throw Object.assign(new Error(`Нет доверенного канала ${method}; операция заблокирована`),{recovery:{code:'act-channel-unavailable',missing:[method]}});
+ if(typeof environment[method]!=='function')throw new Error(`Нет доверенного канала ${method}; операция заблокирована`);
  if(!receipt||receipt.source!=='adapter'||receipt.requestId!==challenge.id||!Object.hasOwn(receipt,'proof'))throw new Error('Заявление агента не является проверенным подтверждением: нужен adapter receipt для текущего requestId');
  let result;
- try{result=environment[method]({request:structuredClone(challenge),proof:structuredClone(receipt.proof)});}
- catch{throw Object.assign(new Error('Доверенная интеграция не подтвердила требуемый исход для текущего запроса'),{recovery:{code:'act-channel-error',method}});}
+ try{result=environment[method]({request:structuredClone(challenge),proof:structuredClone(receipt.proof)});}catch{throw new Error('Доверенная интеграция не подтвердила требуемый исход для текущего запроса');}
  if(result&&typeof result.then==='function')Promise.resolve(result).catch(()=>{});
  if(!result||typeof result.then==='function'||result.requestId!==challenge.id||result.outcome!==outcome||typeof result.authority!=='string'||!result.authority.trim()||typeof result.reference!=='string'||!result.reference.trim())throw new Error('Доверенная интеграция не подтвердила требуемый исход для текущего запроса');
  return {verification:'adapter-verified',requestId:challenge.id,outcome,authority:result.authority,reference:result.reference,receiptHash:hash(JSON.stringify(canonical(receipt.proof)))};

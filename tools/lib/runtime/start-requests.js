@@ -58,7 +58,7 @@ function prepare(cwd,record,spec,body,environment){
 function start(cwd,spec,environment,create,resume){
  const key=spec.idempotencyKey;
  if(typeof key!=='string'||!/^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/.test(key))throw new Error('idempotencyKey: нужна непустая строка до 128 символов из букв, цифр, . _ : -');
- const fields=new Set(['process','mode','date','slug','title','inputText','params','explicitParams','files','definitionTest','demoCase','authorizedActs','idempotencyKey']);
+ const fields=new Set(['process','mode','date','slug','title','inputText','params','explicitParams','files','definitionTest','demoCase','idempotencyKey']);
  if(Object.keys(spec).some(field=>!fields.has(field)))throw new Error('Неизвестное поле запроса start с idempotencyKey');
  const body=JSON.stringify(canonical(spec),null,2)+'\n';
  const {idempotencyKey,...request}=spec,keyHash=hash(key),requestHash=hash(JSON.stringify(canonical({request,environmentFiles:environment.files||[]})));

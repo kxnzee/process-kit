@@ -39,7 +39,6 @@ try{
  });
  let outputs;
  check('GMI covers every branch through real validate/test/publish in an isolated fixture',()=>{
-  fs.unlinkSync(path.join(tmp,'processes',processName,'publication.json'));
   assert.equal(release.lifecycle(tmp,'validate',{process:processName,mode:'demo',params}).status,'validated');
   const first=route();assert.throws(()=>release.lifecycle(tmp,'test',{process:processName,outputs:[first]}),/Не проверена ветка/);
   outputs=[first,route({html:true}),route({mail:true}),route({methodologyCheck:'yes',review:false}),route({methodologyCheck:'yes',review:true})];

@@ -36,7 +36,7 @@ function lock(dir,recover=false,name='.journal.lock'){
   }finally{if(!published)fs.rmSync(candidate,{force:true});}
  }
  if(!claim()){
-  if(!recover)throw Object.assign(new Error('Журнал занят или прерван: используйте run recover, не удаляйте lock вручную'),{recovery:{code:'run-recover-required'}});
+  if(!recover)throw new Error('Журнал занят или прерван: используйте run recover, не удаляйте lock вручную');
   // The recovery guard uses the same owned protocol. A crashed recovery is recoverable too.
   const releaseGuard=lock(dir,true,name==='.journal.lock'?'.recovery.lock':name+'.recovery');
   try{

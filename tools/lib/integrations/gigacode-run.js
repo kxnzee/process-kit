@@ -3,7 +3,7 @@
 // GigaCode integration boundary. Uses files and Node only; no private harness API or loop.
 const fs=require('node:fs'),crypto=require('node:crypto');
 const controller=require('../runtime/run-journal'),{root}=require('../core/paths');
-const {operations,usage}=require('../../kit').commands.run;
+const commands=['start','next','choose','recover','retry','execute','enter','leave','begin','save','finish','fail','publish','diagnose'];
 function environment(mode){
  return {
   files:['tools/lib/integrations/gigacode-run.js',...(mode==='live'?['.gigacode/settings.json']:[])],
@@ -14,8 +14,8 @@ function environment(mode){
   }
  };
 }
-function run(cwd,command,spec,host){
- if(!Object.hasOwn(operations,command))throw new Error('Неизвестная операция run');
+function run(cwd,command,spec){
+ if(!commands.includes(command))throw new Error('Неизвестная операция run');
  if(!spec||typeof spec!=='object'||Array.isArray(spec))throw new Error('Нужен объект spec');
  if(command!=='start'){
   const match=typeof spec.output==='string'&&spec.output.match(/^outputs[/\\]([^/\\]+)[/\\]?$/);
@@ -32,25 +32,20 @@ function run(cwd,command,spec,host){
  else {
   const {inside}=require('../core/safe-path'),dir=inside(cwd,`outputs/${spec.output}/.run`);
   const stateFile=inside(dir,'state.json'),transaction=inside(dir,'transaction.json');
-  const hasState=fs.existsSync(stateFile);
-  if(hasState)access(JSON.parse(fs.readFileSync(stateFile,'utf8')));
-  else if(!fs.existsSync(transaction))throw new Error('Состояние запуска отсутствует');
+  if(fs.existsSync(stateFile))access(JSON.parse(fs.readFileSync(stateFile,'utf8')));
+  else if(command!=='recover'||!fs.existsSync(transaction))throw new Error('Состояние отсутствует: требуется run recover');
   // Admission is pure. The existing Controller alone validates/restores the transaction.
-  if(!hasState||command==='recover'&&fs.existsSync(transaction))access(JSON.parse(JSON.parse(fs.readFileSync(transaction,'utf8')).state));
-  if(!hasState&&command!=='recover')throw Object.assign(new Error('Незавершённая запись: используйте run recover'),{recovery:{code:'run-recover-required',output:spec.output}});
+  if(command==='recover'&&fs.existsSync(transaction))access(JSON.parse(JSON.parse(fs.readFileSync(transaction,'utf8')).state));
  }
  const options=environment(spec.mode);
- options.agentActs=host===undefined;
- // Only the embedding host can supply verifiers. CLI JSON never configures them.
- for(const method of ['verifyApproval','verifyEffect'])if(typeof host?.[method]==='function')options[method]=host[method].bind(host);
  if(command==='start')return controller.start(cwd,spec,options);
  if(command==='execute')return controller.execute(cwd,spec,options);
  return controller.operation(cwd,command,spec,options);
 }
 module.exports={run};
 if(require.main===module){try{
- const [command,...args]=process.argv.slice(2),help='node tools/kit.js run '+usage;
- if(!Object.hasOwn(operations,command))throw new Error(help);
- const {spec,full}=require('../core/cli-spec').readSpec(args,{usage:help,allowFull:true,flags:{'--output':'output','--step':'step','--attempt-id':'attemptId','--result-name':'resultName'}});
+ const [command,...args]=process.argv.slice(2),usage='node tools/kit.js run <'+commands.join('|')+'> <spec.json>|--stdin|--output <имя> [--step <шаг>] [--attempt-id <id>] [--result-name <файл>] [--full]';
+ if(!commands.includes(command))throw new Error(usage);
+ const {spec,full}=require('../core/cli-spec').readSpec(args,{usage,allowFull:true,flags:{'--output':'output','--step':'step','--attempt-id':'attemptId','--result-name':'resultName'}});
  const response=run(root(),command,spec);console.log(JSON.stringify(full?response:controller.brief(command,response),null,full?2:undefined));
-}catch(error){console.error(error.message);if(error.recovery)console.error(JSON.stringify({recovery:error.recovery}));if(error.summaryFile)console.error('Итог: '+error.summaryFile);process.exitCode=1;}}
+}catch(error){console.error(error.message);if(error.summaryFile)console.error('Итог: '+error.summaryFile);process.exitCode=1;}}

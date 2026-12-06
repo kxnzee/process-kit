@@ -121,6 +121,12 @@ function verify(cwd,name,model,plan) {
   }
 }
 
+function verified(cwd,name,model) {
+  const requirements=read(cwd,name,model.data.authoringPlan);
+  if(requirements)verify(cwd,name,model,requirements);
+  return requirements;
+}
+
 function checkParams(plan,step,actual,scope,artifacts) {
   const expected=plan.steps.find(s=>s.name===step.name);
   if(!expected)throw new Error('Шаг отсутствует в плане: '+step.name);
@@ -132,4 +138,4 @@ function checkParams(plan,step,actual,scope,artifacts) {
   if(step.ref==='edit-text'&&expected.params?.text&&typeof actual.inputText==='string')throw new Error('inputText подменяет согласованный вход text шага '+step.name);
 }
 
-module.exports={file,pin,encode,read,build,verify,checkParams};
+module.exports={file,pin,encode,read,build,verified,checkParams};

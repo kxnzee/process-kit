@@ -37,6 +37,7 @@ function admitPublished(cwd,name,params={},overrides=params,stack=[]){
  const file=inside(cwd,`processes/${name}/publication.json`);
  const receipt=fs.existsSync(file)?JSON.parse(fs.readFileSync(file,'utf8')):null;
  if(receipt?.status!=='published'||!current(cwd,receipt,name))throw new Error('Определение не опубликовано или изменилось после проверки: выполните definition validate/test/publish');
+ plan.verified(cwd,name,model);
  function covered(file){if(receipt.files[file]!==hash(fs.readFileSync(inside(cwd,file))))throw new Error('Выбранная зависимость не проверена при публикации: '+file);}
  for(const file of require('./process-dependencies').definitionFiles(cwd,name,params,overrides))covered(file);
  const {childParams}=require('./process-dependencies'),values={...model.data.params,...params},declared=new Set(model.data.requires?.processes||[]);
@@ -63,10 +64,16 @@ function lifecycle(cwd,operation,spec){
  if(operation==='scaffold')return require('./process-scaffold').scaffold(cwd,spec);
  const model=validateDefinition(cwd,spec.process),file=inside(cwd,`processes/${spec.process}/publication.json`);
  const previous=operation!=='validate'&&fs.existsSync(file)?JSON.parse(fs.readFileSync(file,'utf8')):null;
- if(operation==='status')return {process:spec.process,status:current(cwd,previous,spec.process)?previous.status:'draft',policy:model.data.publication||'required',scope:previous?.scope||null};
+ if(operation==='status'){
+  const status={process:spec.process,status:'draft',policy:model.data.publication||'required',scope:previous?.scope||null};
+  if(current(cwd,previous,spec.process)){
+   try{plan.verified(cwd,spec.process,model);status.status=previous.status;}
+   catch(error){status.reason=error.message;}
+  }
+  return status;
+ }
  if(!['validate','test','publish'].includes(operation))throw new Error('Нужна операция scaffold/inspect/validate/test/publish/status');
- const frozen=plan.read(cwd,spec.process,model.data.authoringPlan);
- if(frozen)plan.verify(cwd,spec.process,model,frozen);
+ const frozen=plan.verified(cwd,spec.process,model);
  if(spec.expect!==undefined)verifyAuthoringExpectations(path.dirname(file),model,spec.expect);
  let receipt;
  if(operation==='validate'){

@@ -92,8 +92,7 @@ function startNew(cwd,spec,environment={},request={}){
  const overrides=Object.fromEntries(Object.keys({...spec.params,...spec.explicitParams}).map(key=>[key,params[key]]));
  if(!spec.definitionTest)require('../entities/process-release').admitPublished(cwd,spec.process,params,overrides);
  const model=validateDefinition(cwd,spec.process);if(model.data.status!=='действует')throw new Error('Процесс устарел');
- const authoringPlan=authoring.read(cwd,spec.process,model.data.authoringPlan);
- if(authoringPlan&&spec.definitionTest)authoring.verify(cwd,spec.process,model,authoringPlan);
+ if(spec.definitionTest)authoring.verified(cwd,spec.process,model);
  const slug=(spec.mode==='demo'?'проба-':'')+(spec.slug||spec.process);
  validateRunInput(cwd,spec.process,model,params,{mode:spec.mode});
  const proposed=request.output?inside(cwd,'outputs/'+request.output):runFolderUnique(cwd,`${spec.date}_${slug}`);if(!proposed)throw new Error('Неверное/занятое имя output');const output=path.basename(proposed),dir=inside(cwd,`outputs/${output}/.run`);
@@ -211,7 +210,7 @@ function operationLocked(cwd,command,spec,environment={}){
   function approvalFor(branch,target){return trust.request(state,spec.output,'user-decision',{step:branch.name,target,params:state.params});}
   function needsApproval(target){return target!=='end'||state.stack.length>0;}
   function verifyPlannedInputs(step,actual,defaults={}){
-   if(!state.identity.definitionTest)return;
+   if(model.data.authoringPlan===undefined)return;
    const requirements=authoring.read(cwd,state.cursorProcess,model.data.authoringPlan);
    if(!requirements)return;
    const artifacts=Object.fromEntries(Object.entries(state.artifacts).map(([name,file])=>[name,path.relative(cwd,inside(dir,file))]));

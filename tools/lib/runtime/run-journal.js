@@ -246,7 +246,7 @@ function operationLocked(cwd,command,spec,environment={}){
    const step=selected('process');if(state.stack.length+1>=require('../config/config').loadMaster(cwd).execution.maxProcessDepth)throw new Error('Глубина подпроцессов превышена');
    const params=childParams(cwd,model,step,state.params,Object.fromEntries(Object.entries(state.artifacts).map(([k,f])=>[k,path.relative(cwd,inside(dir,f))])),state.identity.overrides);
    const childFile=`processes/${step.ref}/PROCESS.md`;if(!Object.hasOwn(state.identity.files,childFile))throw new Error('Подпроцесс отсутствует в снимке');
-   const child=processModel(fs.readFileSync(inside(cwd,childFile),'utf8'));validateRunInput(cwd,step.ref,child,params);
+   const child=processModel(fs.readFileSync(inside(cwd,childFile),'utf8'));validateRunInput(cwd,step.ref,child,params,{mode:state.identity.mode});
    state.stack.push({process:state.cursorProcess,call:step.name,next:step.next,alias:step.artifact||null,params:state.params,artifacts:structuredClone(state.artifacts),artifactHashes:structuredClone(state.artifactHashes),last_artifact:state.last_artifact||null});
    state.cursorProcess=step.ref;state.params=params;state.scopeParams=structuredClone(params);state.next_step=child.entry;state.last_artifact=null;
    event(dir,'process_entered',{process:step.ref,step:step.name,depth:state.stack.length});

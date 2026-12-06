@@ -2,38 +2,33 @@
 
 // Выгружает файл текущей сессии и, если человек добавил текст, отдельный файл с этим текстом
 // в каталог feedback ветки feedback. Оба файла получают одно имя и одно время.
-// Рабочее дерево и текущая ветка не меняются: коммит собирается через временный индекс.
+// Рабочее дерево, текущая ветка и основной индекс не меняются.
 
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
+const { createHash, randomUUID } = require('node:crypto');
+const { parseArgs } = require('node:util');
+const { problems } = require('../../../../tools/lib/git/commit-guard');
 
 const MAX_BYTES = 32 * 1024 * 1024;
 const MAX_NOTE_BYTES = 1024 * 1024;
-const EMPTY_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
 const SECRET_HINTS = [
   { name: 'закрытый ключ', pattern: /-----BEGIN [A-Z ]*PRIVATE KEY/g },
   { name: 'Bearer-маркер', pattern: /\bBearer\s+[A-Za-z0-9._~+/-]{16,}/g },
   { name: 'присвоенный секрет', pattern: /(?<!\$)\b(?:token|password|passwd|api[_-]?key|secret)["']?\s*[:=]\s*["']?[A-Za-z0-9+/._-]{12,}/gi },
 ];
 
-function argument(name) {
-  const index = process.argv.indexOf(`--${name}`);
-  if (index < 0) return undefined;
-  return process.argv[index + 1];
-}
-
 const repo = execFileSync('git', ['rev-parse', '--show-toplevel'], { encoding: 'utf8' }).trim();
 // Назначение одно: каталог feedback ветки feedback общего репозитория. Другие цели не выбираются.
 const remote = 'origin';
 const branch = 'feedback';
 const folder = 'feedback';
-const dryRun = process.argv.includes('--dry-run');
+const branchRef = `refs/heads/${branch}`;
 
 function fail(reason, extra) {
-  process.stdout.write(`${JSON.stringify({ ok: false, reason, ...(extra ?? {}) })}\n`);
-  process.exit(1);
+  throw Object.assign(new Error(reason), { reason, details: extra });
 }
 
 function git(args, options = {}) {
@@ -46,25 +41,31 @@ function git(args, options = {}) {
     return {
       ok: false,
       out: String(error.stdout ?? '').trim(),
-      error: String(error.stderr ?? error.message).trim().split('\n')[0],
     };
   }
 }
 
-function home() {
-  return process.env.QWEN_CODE_HOME ?? os.homedir();
+function projectsDirectory() {
+  const legacyHome = process.env.QWEN_CODE_HOME || os.homedir();
+  const runtime = process.env.GIGACODE_RUNTIME_DIR || process.env.GIGACODE_HOME || path.join(legacyHome, '.gigacode');
+  const resolved = /^~(?:[/\\]|$)/.test(runtime)
+    ? path.join(os.homedir(), runtime.slice(2))
+    : path.resolve(runtime);
+  return path.join(resolved, 'projects');
 }
 
 function locateSession(id) {
-  const projects = path.join(home(), '.gigacode', 'projects');
+  const projects = projectsDirectory();
   let entries;
   try { entries = fs.readdirSync(projects, { withFileTypes: true }); }
   catch { return { found: [], store: false }; }
   const found = [];
   for (const entry of entries) {
     if (!entry.isDirectory()) continue;
-    const file = path.join(projects, entry.name, 'chats', `${id}.jsonl`);
-    if (fs.existsSync(file)) found.push(file);
+    const chats = path.join(projects, entry.name, 'chats');
+    if (!fs.lstatSync(chats, { throwIfNoEntry: false })?.isDirectory()) continue;
+    const file = path.join(chats, `${id}.jsonl`);
+    if (fs.lstatSync(file, { throwIfNoEntry: false })?.isFile()) found.push(file);
   }
   return { found, store: true };
 }
@@ -111,108 +112,171 @@ function secretHints(buffers) {
   return hints;
 }
 
-const explicit = argument('file');
-const sessionId = process.env.QWEN_CODE_SESSION_ID;
-let source = explicit;
-if (!source) {
-  if (!sessionId) fail('session-unknown', {
-    hint: 'Нет QWEN_CODE_SESSION_ID; передайте файл сессии явным --file <путь>.',
-  });
-  const { found, store } = locateSession(sessionId);
-  if (found.length === 0) fail('session-file-not-found', { session: sessionId, store });
-  if (found.length > 1) fail('session-file-ambiguous', { session: sessionId, found });
-  source = found[0];
-}
-
-let transcript;
-try { transcript = fs.readFileSync(source); }
-catch { fail('source-unreadable', { source }); }
-if (!transcript.length) fail('source-empty', { source });
-if (transcript.length > MAX_BYTES) fail('source-too-large', { source, bytes: transcript.length, maxBytes: MAX_BYTES });
-
-const noteFile = argument('note-file');
-const noteText = argument('note');
-if (noteFile && noteText !== undefined) fail('note-conflict', { noteFile, note: noteText });
-let note = '';
-if (noteFile) {
-  try { note = fs.readFileSync(noteFile, 'utf8'); }
-  catch { fail('note-unreadable', { noteFile }); }
-} else if (noteText !== undefined) note = noteText;
-if (Buffer.byteLength(note, 'utf8') > MAX_NOTE_BYTES) fail('note-too-large', { bytes: Buffer.byteLength(note, 'utf8') });
-note = note.trim();
-
-const user = slug(personalName());
-const when = stamp(new Date());
-const stem = `${folder}/${user}_${when}`;
-
-const fetched = git(['fetch', '--quiet', remote, branch]);
-const remoteTip = git(['rev-parse', '--verify', '--quiet', `refs/remotes/${remote}/${branch}`]).out;
-const localTip = git(['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`]).out;
-let tip = remoteTip || localTip;
-if (remoteTip && localTip && remoteTip !== localTip) {
-  const localAhead = git(['merge-base', '--is-ancestor', remoteTip, localTip]).ok;
-  if (!localAhead) fail('branch-diverged', { branch, remoteTip, localTip });
-  if (localAhead) tip = localTip;
-}
-if (!tip && !fetched.ok && !/couldn't find remote ref|could not read Remote HEAD|not found/i.test(fetched.error ?? '')) {
-  fail('fetch-failed', { branch, error: fetched.error });
-}
-
-const listed = tip ? git(['ls-tree', '-r', '--name-only', tip]).out.split('\n') : [];
-const extensions = note ? ['.jsonl', '.md'] : ['.jsonl'];
-let entries = extensions.map((extension) => `${stem}${extension}`);
-for (let n = 2; entries.some((entry) => listed.includes(entry)); n += 1) {
-  entries = extensions.map((extension) => `${stem}-${n}${extension}`);
-}
-
-const buffers = [transcript, ...(note ? [Buffer.from(note, 'utf8')] : [])];
-
-if (dryRun) {
-  process.stdout.write(`${JSON.stringify({
-    ok: true, dryRun: true, source, bytes: transcript.length, noteBytes: note ? buffers[1].length : 0,
-    remote, branch, entries, tip: tip ?? null, secretHints: secretHints(buffers),
-  })}\n`);
-  process.exit(0);
-}
-
-const indexFile = path.join(os.tmpdir(), `rk-feedback-${process.pid}.idx`);
-const inIndex = (args) => git(args, { env: { ...process.env, GIT_INDEX_FILE: indexFile } });
-try {
-  const read = inIndex(['read-tree', tip ? git(['rev-parse', `${tip}^{tree}`]).out : EMPTY_TREE]);
-  if (!read.ok) fail('index-failed', { step: 'read-tree', error: read.error });
-
-  for (const [index, entry] of entries.entries()) {
-    const blob = git(['hash-object', '-w', '--stdin'], { input: buffers[index] });
-    if (!blob.ok) fail('blob-failed', { error: blob.error });
-    const added = inIndex(['update-index', '--add', '--cacheinfo', `100644,${blob.out},${entry}`]);
-    if (!added.ok) fail('index-failed', { step: 'update-index', error: added.error });
+function readPayload(options) {
+  const sessionId = process.env.QWEN_CODE_SESSION_ID;
+  let source = options.file;
+  if (!source) {
+    if (!sessionId || !/^[a-zA-Z0-9_-]+$/.test(sessionId)) fail('session-unknown');
+    const { found, store } = locateSession(sessionId);
+    if (found.length === 0) fail('session-file-not-found', { store });
+    if (found.length > 1) fail('session-file-ambiguous');
+    [source] = found;
   }
+  source = path.resolve(source);
+  let sourceInfo;
+  let transcript;
+  try {
+    sourceInfo = fs.statSync(source);
+  } catch {
+    fail('source-unreadable', { source });
+  }
+  if (!sourceInfo.isFile()) fail('source-unreadable', { source });
+  if (sourceInfo.size > MAX_BYTES) fail('source-too-large', { source, bytes: sourceInfo.size, maxBytes: MAX_BYTES });
+  try { transcript = fs.readFileSync(source); }
+  catch { fail('source-unreadable', { source }); }
+  if (!transcript.length) fail('source-empty', { source });
+  if (transcript.length > MAX_BYTES) fail('source-too-large', { source, bytes: transcript.length, maxBytes: MAX_BYTES });
 
-  const tree = inIndex(['write-tree']);
-  if (!tree.ok) fail('index-failed', { step: 'write-tree', error: tree.error });
-
-  const message = note
-    ? `обратная связь: сессия ${path.basename(entries[0], '.jsonl')} с комментарием`
-    : `обратная связь: выгрузка сессии ${path.basename(entries[0])}`;
-  const commit = git(['commit-tree', tree.out, ...(tip ? ['-p', tip] : []), '-m', message]);
-  if (!commit.ok) fail('commit-failed', { error: commit.error });
-
-  const ref = git(['update-ref', `refs/heads/${branch}`, commit.out]);
-  if (!ref.ok) fail('ref-failed', { error: ref.error });
-
-  const pushed = git(['push', remote, `refs/heads/${branch}:refs/heads/${branch}`]);
-  if (!pushed.ok) fail('push-failed', {
-    error: pushed.error, commit: commit.out, entries,
-    hint: 'Коммит сохранён локально в refs/heads/' + branch + '; проверьте конец удалённой ветки до повтора.',
-  });
-} finally {
-  fs.rmSync(indexFile, { force: true });
+  if (options['note-file'] && options.note !== undefined) fail('note-conflict');
+  let note = options.note || '';
+  if (options['note-file']) {
+    try { note = fs.readFileSync(options['note-file'], 'utf8'); }
+    catch { fail('note-unreadable'); }
+  }
+  if (Buffer.byteLength(note, 'utf8') > MAX_NOTE_BYTES) fail('note-too-large');
+  note = note.trim();
+  return { source, buffers: [transcript, ...(note ? [Buffer.from(note, 'utf8')] : [])] };
 }
 
-process.stdout.write(`${JSON.stringify({
-  ok: true, source, bytes: transcript.length, noteBytes: note ? buffers[1].length : 0, user,
-  remote, branch, entries,
-  commit: git(['rev-parse', `refs/heads/${branch}`]).out,
-  remoteTip: git(['rev-parse', `refs/remotes/${remote}/${branch}`]).out || null,
-  secretHints: secretHints(buffers),
-})}\n`);
+function pushDestination() {
+  const result = git(['remote', 'get-url', '--push', '--all', remote]);
+  if (!result.ok || !result.out || result.out.includes('\n')) fail('push-destination-unavailable');
+  return result.out;
+}
+
+function readRemoteTip(destination, fetchedRef) {
+  const result = git(['ls-remote', '--heads', '--', destination, branchRef]);
+  if (!result.ok) fail('fetch-failed', { branch });
+  if (!result.out) return null;
+  const [tip, ref] = result.out.split(/\s+/);
+  if (ref !== branchRef || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(tip)) fail('fetch-failed', { branch });
+  if (git(['cat-file', '-e', tip + '^{commit}']).ok) return tip;
+  const fetch = git(['fetch', '--quiet', '--no-tags', '--no-write-fetch-head', '--', destination, branchRef + ':' + fetchedRef]);
+  const fetched = git(['rev-parse', '--verify', fetchedRef + '^{commit}']);
+  if (!fetch.ok || !fetched.ok) fail('fetch-failed', { branch });
+  return fetched.out;
+}
+
+function ancestor(before, after) {
+  return git(['merge-base', '--is-ancestor', before, after]).ok;
+}
+
+function send(destination, buffers) {
+  const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'rk-feedback-git-'));
+  const fetchedRef = 'refs/rockit-feedback/' + randomUUID();
+  const inIndex = args => git(args, { env: { ...process.env, GIT_INDEX_FILE: path.join(temporary, 'index') } });
+  const must = (result, step) => {
+    if (!result.ok) fail('git-operation-failed', { step });
+    return result.out;
+  };
+  const makeTree = (base, entries, blobs) => {
+    must(inIndex(base ? ['read-tree', base] : ['read-tree', '--empty']), 'read-tree');
+    entries.forEach((entry, index) => {
+      must(inIndex(['update-index', '--add', '--cacheinfo', '100644,' + blobs[index] + ',' + entry]), 'update-index');
+    });
+    return must(inIndex(['write-tree']), 'write-tree');
+  };
+  try {
+    let tip = readRemoteTip(destination, fetchedRef);
+    const blobs = buffers.map(buffer => must(git(['hash-object', '-w', '--stdin'], { input: buffer }), 'hash-object'));
+    const stem = folder + '/' + slug(personalName()) + '_' + stamp(new Date());
+    const extensions = buffers.length === 2 ? ['.jsonl', '.md'] : ['.jsonl'];
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const listed = new Set(tip ? must(git(['ls-tree', '-r', '-z', '--name-only', tip]), 'ls-tree').split('\0') : []);
+      let entries = extensions.map(extension => stem + extension);
+      for (let n = 2; entries.some(entry => listed.has(entry)); n++) {
+        entries = extensions.map(extension => stem + '-' + n + extension);
+      }
+
+      // Check exactly the outgoing files in a private index against the caller's HEAD.
+      // Installed hooks run from the RocKit checkout and can load their usual policy.
+      const currentHead = must(git(['rev-parse', 'HEAD']), 'rev-parse');
+      const staged = makeTree(currentHead, entries, blobs);
+      if (!inIndex(['hook', 'run', '--ignore-missing', 'pre-commit']).ok) fail('pre-commit-failed');
+      if (must(inIndex(['write-tree']), 'write-tree') !== staged) fail('pre-commit-changed-index');
+
+      const tree = makeTree(tip, entries, blobs);
+      const message = 'обратная связь: ' + path.basename(entries[0], '.jsonl');
+      const commit = must(git(['commit-tree', tree, ...(tip ? ['-p', tip] : []), '-m', message]), 'commit-tree');
+      if (pushDestination() !== destination) fail('push-destination-changed');
+      const pushed = git(['push', remote, commit + ':' + branchRef]);
+      if (pushed.ok) return { entries, commit };
+
+      // Query again before retrying so a lost response cannot cause a second upload.
+      let latest;
+      try { latest = readRemoteTip(destination, fetchedRef); }
+      catch { fail('push-unverified', { branch, commit }); }
+      if (latest && ancestor(commit, latest)) return { entries, commit };
+      if (attempt === 0 && latest && latest !== tip && (!tip || ancestor(tip, latest))) {
+        tip = latest;
+        continue;
+      }
+      fail('push-failed', { branch, commit });
+    }
+  } finally {
+    git(['update-ref', '-d', fetchedRef]);
+    fs.rmSync(temporary, { recursive: true, force: true });
+  }
+}
+
+function main() {
+  let options;
+  try {
+    ({ values: options } = parseArgs({ options: {
+      file: { type: 'string' },
+      note: { type: 'string' },
+      'note-file': { type: 'string' },
+      'dry-run': { type: 'boolean' },
+      snapshot: { type: 'boolean' },
+      send: { type: 'string' },
+    } }));
+  } catch {
+    fail('invalid-arguments');
+  }
+  if (options.send && (options['dry-run'] || options.snapshot || !options.file)) fail('invalid-arguments');
+
+  const destination = pushDestination();
+  const payload = readPayload(options);
+  const { buffers } = payload;
+  if (options.snapshot) {
+    const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'rk-feedback-review-'));
+    const snapshot = path.join(temporary, path.basename(payload.source));
+    try { fs.writeFileSync(snapshot, buffers[0], { flag: 'wx', mode: 0o600 }); }
+    catch {
+      fs.rmSync(temporary, { recursive: true, force: true });
+      fail('snapshot-failed');
+    }
+    payload.source = snapshot;
+  }
+  const hints = secretHints(buffers);
+  const guard = [...new Set(buffers.flatMap((buffer, index) =>
+    problems(index === 0 ? 'feedback/session.jsonl' : 'feedback/note.md', buffer.toString('utf8'))))];
+  const hash = value => createHash('sha256').update(value).digest('hex');
+  const review = hash(JSON.stringify([destination, branchRef, payload.source, ...buffers.map(hash)]));
+  const result = {
+    ok: true, source: payload.source, bytes: buffers[0].length, noteBytes: buffers[1]?.length ?? 0,
+    remote, branch, secretHints: hints, blockedBy: guard,
+  };
+  if (!options.send) return { ...result, dryRun: true, review };
+  if (options.send !== review) fail('review-mismatch');
+  if (hints.length || guard.length) fail('possible-secrets', { secretHints: hints, blockedBy: guard });
+  return { ...result, ...send(destination, buffers) };
+}
+
+try {
+  console.log(JSON.stringify(main()));
+} catch (error) {
+  console.log(JSON.stringify({ ok: false, reason: error.reason || 'unavailable', ...error.details }));
+  process.exitCode = 1;
+}

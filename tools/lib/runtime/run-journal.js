@@ -2,7 +2,7 @@
 'use strict';
 // Process controller: validates operations and persists transitions. Model/MCP execution stays in the harness.
 const fs=require('node:fs'),path=require('node:path'),crypto=require('node:crypto');
-const {runFolderUnique,validRunFolderName}=require('../core/paths');
+const {runFolderUnique,validRunFolderName,validResultName,reservedRunResultName}=require('../core/paths');
 const {processModel,NAME}=require('../entities/process-model');
 const {inside}=require('../core/safe-path');
 const {dependencies,action,stepParams,childParams,declaredParams}=require('../entities/process-dependencies');
@@ -231,7 +231,7 @@ function operationLocked(cwd,command,spec,environment={}){
   if(command==='next'||command==='recover'){
    if(command==='recover')project(cwd,spec.output,state,{},true);
    if(state.status!=='running')return {...responsePaths,status:state.status,operation:'done',output:spec.output,result:state.result||null,failure:state.failure||null};
-   if(state.next_step==='end')return {...responsePaths,status:state.status,operation:state.stack.length?'leave':'finish',spec:{output:spec.output},lastArtifact:state.last_artifact};
+   if(state.next_step==='end')return {...responsePaths,status:state.status,operation:state.stack.length?'leave':'finish',spec:{output:spec.output,...(!state.stack.length&&model.data.resultName?{resultName:model.data.resultName}:{})},lastArtifact:state.last_artifact};
    const step=model.steps.find(item=>item.name===state.next_step);
    if(!step)throw new Error('Текущий шаг отсутствует в процессе');
    if(step.kind==='branch'){
@@ -336,6 +336,10 @@ function operationLocked(cwd,command,spec,environment={}){
    state.recordedArtifacts ||= {};state.recordedArtifacts[file]=hash(content);state.artifacts[spec.artifact]=file;state.artifactHashes[spec.artifact]=hash(content);state.last_step=state.pending.index;state.last_step_name=spec.step;state.last_artifact=spec.artifact;state.next_step=spec.next;state.pending=null;
   }else if(command==='finish'||command==='fail'){
    if(command==='finish'){
+    if(model.data.resultName&&state.stack.length===0){
+     if(spec.resultName!==undefined&&spec.resultName!==model.data.resultName)throw new Error('Имя результата по определению: '+model.data.resultName);
+     spec={...spec,resultName:model.data.resultName};
+    }
     if(state.status==='completed'&&spec.resultName!==state.result)throw new Error('Завершённый результат нельзя переименовать');
     if(!['running','completed'].includes(state.status)||state.pending||!state.last_step)throw new Error('Шаг не завершён или прогон остановлен');
     if(state.stack.length||state.cursorProcess!==state.identity.process)throw new Error('Сначала leave: родительский процесс ещё не завершён');
@@ -348,8 +352,8 @@ function operationLocked(cwd,command,spec,environment={}){
      const unused=expectedEffects.find(route=>!routes.has(route));
      if(unused)throw demo.error('demo-effect-unexercised','Маршрут demo не прошёл ожидаемое действие',{route:unused});
     }
-    if(/^итог\.md$/i.test(spec.resultName)||/^\d{2}-/.test(spec.resultName||''))throw new Error('Зарезервированное имя результата');
-    if(!require('../core/paths').validResultName(spec.resultName))throw new Error('Нужно имя файла для человека');
+    if(reservedRunResultName(spec.resultName))throw new Error('Зарезервированное имя результата');
+    if(!validResultName(spec.resultName))throw new Error('Нужно имя файла для человека');
     const last=state.artifacts[state.last_artifact],bytes=fs.readFileSync(inside(dir,last)),human=inside(cwd,`outputs/${spec.output}/${spec.resultName}`);
     if(fs.existsSync(human)&&!fs.readFileSync(human).equals(bytes))throw new Error('Другой результат уже существует');if(!fs.existsSync(human))fs.writeFileSync(human,bytes,{flag:'wx',mode:0o600});state.result=spec.resultName;state.stepResult='result:'+state.last_artifact;state.next_step='end';state.status='completed';
    }else{if(state.pending&&action(cwd,model.steps.find(s=>s.name===state.pending.step).ref).kind==='act'){const effect=verifyEffect('not-applied');event(dir,'step_not_applied',{id:state.pending.id,step:state.pending.step,effect});state.pending=null;}if(state.status==='completed')throw new Error('Завершённый прогон нельзя объявить неудачным');state.status='failed';state.failure={reason:spec.reason||state.failure?.reason||'шаг остановлен'};}
@@ -357,7 +361,7 @@ function operationLocked(cwd,command,spec,environment={}){
   }else if(command==='publish'){
    if(state.status!=='completed')throw new Error('Публиковать файлы можно только в завершённом прогоне');
    if(!Object.hasOwn(state.artifacts,spec.artifact))throw new Error('Нет сохранённого артефакта '+spec.artifact);
-   if(!require('../core/paths').validResultName(spec.name)||/^итог\.md$/i.test(spec.name)||/^\d{2}-/.test(spec.name))throw new Error('Нужно незанятое имя файла для человека');
+   if(!validResultName(spec.name)||reservedRunResultName(spec.name))throw new Error('Нужно незанятое имя файла для человека');
    const bytes=fs.readFileSync(inside(dir,state.artifacts[spec.artifact])),human=inside(cwd,`outputs/${spec.output}/${spec.name}`);
    if(fs.existsSync(human)&&!fs.readFileSync(human).equals(bytes))throw new Error('Другой файл уже существует');
    if(!fs.existsSync(human))fs.writeFileSync(human,bytes,{flag:'wx',mode:0o600});

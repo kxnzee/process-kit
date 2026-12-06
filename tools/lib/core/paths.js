@@ -48,6 +48,10 @@ function validResultName(name) {
     !/^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:[ .]|$)/i.test(name);
 }
 
+function reservedRunResultName(name) {
+  return /^итог\.md$/i.test(name)||/^\d{2}-/.test(name||'');
+}
+
 function runFolderUnique(base, name) {
   if (!validRunFolderName(name)) return null;
   const taken = (candidate) => fs.existsSync(path.join(base, OUTPUTS_DIR, candidate));
@@ -65,5 +69,6 @@ module.exports = {
   runFolderParts,
   validRunFolderName,
   validResultName,
+  reservedRunResultName,
   runFolderUnique,
 };

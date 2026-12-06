@@ -2,6 +2,7 @@
 // Shared definition checks for check, start and publication. No agent or network API.
 const fs=require('node:fs');
 const {inside}=require('../core/safe-path');
+const {validResultName,reservedRunResultName}=require('../core/paths');
 const {processModel,NAME,VERSION,STATUSES,allowedReference,parameter}=require('./process-model');
 function validateDefinition(cwd,name,stack=[],ruleChecks=[]){
  if(!NAME.test(name||''))throw new Error('Неверное имя процесса');
@@ -17,6 +18,7 @@ function validateDefinition(cwd,name,stack=[],ruleChecks=[]){
   add(msg,model.steps.find(step=>step.name===stepName)?.ln||fieldLine('entry'));
  }
  for(const key of ['name','version','area','status','description'])if(typeof d[key]!=='string'||!d[key].trim())add('нет '+key,fieldLine(key));
+ if(d.resultName!==undefined&&(!validResultName(d.resultName)||reservedRunResultName(d.resultName)))add('resultName: нужно допустимое имя итогового файла',fieldLine('resultName'));
  if(d.name!==name)add('name не совпадает с именем папки',fieldLine('name'));
  if(!VERSION.test(d.version||''))add('version не в формате X.Y.Z',fieldLine('version'));
  if(!STATUSES.includes(d.status))add('status: действует или устарел',fieldLine('status'));

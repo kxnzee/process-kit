@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 'use strict';
 // Definition authoring and lifecycle. Does not execute a process or publish to Git.
-const fs=require('node:fs');
-const {inside}=require('../core/safe-path'),{root}=require('../core/paths');
+const fs=require('node:fs'),path=require('node:path');
+const {validateValue}=require('../contracts/value-contract');
+const {inside}=require('../core/safe-path'),{root,validResultName,reservedRunResultName}=require('../core/paths');
 const {validateDefinition}=require('./process-definition'),{dependencies}=require('./process-dependencies');
 const {atomic,hash}=require('../runtime/run-storage');
 const relevant=file=>/^(processes|actions|context)\//.test(file)&&!file.endsWith('/publication.json')&&!require('../config/process-settings').levelOf(file);
@@ -56,6 +57,43 @@ function assertPublishedTree(cwd,name,params,mode,overrides,files,options={}){
  const {childParams}=require('./process-dependencies');
  for(const step of model.steps.filter(s=>s.kind==='process'))assertPublishedTree(cwd,step.ref,childParams(cwd,model,step,params,{},overrides),mode,overrides,undefined,options);
 }
+const authoringExpectations={
+ type:'object',
+ properties:{
+  __proto__:null,
+  resultName:{type:'string',minLength:1},
+  actions:{type:'array',items:{type:'string',minLength:1}},
+  dataFiles:{type:'array',items:{type:'string',minLength:1}}
+ },
+ additionalProperties:false,
+ anyOf:[{required:['resultName']},{required:['actions']},{required:['dataFiles']}]
+};
+function verifyAuthoringExpectations(dir,model,expect){
+ try{validateValue(authoringExpectations,expect);}
+ catch(error){throw new Error('Некорректный expect. '+error.message);}
+ if(Object.hasOwn(expect,'actions')){
+  const expected=[...expect.actions].sort();
+  const actual=model.steps.filter(step=>step.kind==='action').map(step=>step.ref).sort();
+  if(expected.length!==actual.length||expected.some((name,index)=>name!==actual[index])){
+   throw new Error(`expect.actions: ожидались ${JSON.stringify(expected)}, в определении ${JSON.stringify(actual)}`);
+  }
+ }
+ if(Object.hasOwn(expect,'resultName')){
+  if(!validResultName(expect.resultName)||reservedRunResultName(expect.resultName))throw new Error('expect.resultName: нужно допустимое имя итогового файла');
+  if(model.data.resultName!==expect.resultName)throw new Error('Имя в PROCESS.md не совпало с поручением: ожидалось '+expect.resultName+', указано '+(model.data.resultName??'нет поля resultName'));
+ }
+ if(Object.hasOwn(expect,'dataFiles')){
+  const expected=expect.dataFiles;
+  if(new Set(expected).size!==expected.length||expected.some(file=>!file.startsWith('data/')||/[\\:\0]/.test(file)||file.split('/').some(part=>!part||part==='.'||part==='..')))throw new Error('expect.dataFiles: нужен список уникальных путей data/ процесса');
+  const data=inside(dir,'data');
+  const entries=fs.existsSync(data)?fs.readdirSync(data,{withFileTypes:true,recursive:true}):[];
+  const actual=new Set(entries.filter(entry=>!entry.isDirectory()).map(entry=>path.relative(dir,path.join(entry.parentPath,entry.name)).split(path.sep).join('/')));
+  const missing=expected.filter(file=>!actual.has(file));
+  const allowed=new Set(expected),extra=[...actual].filter(file=>!allowed.has(file)).sort();
+  if(missing.length||extra.length)throw new Error('Файлы data/ не совпали с поручением. '+[missing.length&&'Отсутствуют: '+missing.join(', '),extra.length&&'Лишние: '+extra.join(', ')].filter(Boolean).join('. '));
+  for(const file of expected)if(!fs.statSync(inside(dir,file)).isFile())throw new Error('Ожидался файл '+file);
+ }
+}
 function lifecycle(cwd,operation,spec){
  if(operation==='inspect')return require('./process-inspect').inspect(cwd,spec);
  if(operation==='scaffold')return require('./process-scaffold').scaffold(cwd,spec);
@@ -63,6 +101,7 @@ function lifecycle(cwd,operation,spec){
  const previous=operation!=='validate'&&fs.existsSync(file)?JSON.parse(fs.readFileSync(file,'utf8')):null;
  if(operation==='status')return {process:spec.process,status:current(cwd,previous,spec.process)?previous.status:'draft',policy:model.data.publication||'required',scope:previous?.scope||null};
  if(!['validate','test','publish'].includes(operation))throw new Error('Нужна операция scaffold/inspect/validate/test/publish/status');
+ if(spec.expect!==undefined)verifyAuthoringExpectations(path.dirname(file),model,spec.expect);
  let receipt;
  if(operation==='validate'){
   const params={...require('./process-dependencies').declaredParams(cwd,spec.process,model),...spec.params};

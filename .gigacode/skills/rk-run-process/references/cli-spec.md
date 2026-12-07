@@ -6,7 +6,7 @@
 node tools/kit.js run next --output <output>
 node tools/kit.js run begin --output <output> --step <step>
 node tools/kit.js run execute --output <output> --step <step>
-node tools/kit.js run finish --output <output> --result-name письмо.md
+node tools/kit.js run finish --output <output> --result-name <имя-файла>
 ```
 
 Поля бери из карточки, не угадывай. `output` — имя папки, например
@@ -56,11 +56,7 @@ delegation:"agent" и требование передать шаг отдель�
 Явный период, противоречащий demo-фикстуре, блокирует запуск. Start разрешает today и
 значения по умолчанию один раз; при продолжении используй сохранённые state.params.
 
-Пример local start для учебного процесса; дату и текст замени фактическими:
-
-```json
-{"process":"example","mode":"local","slug":"подготовить-письмо","inputText":"Фактический текст пользователя","params":{"to":"Подтверждённый получатель","subject":"Подтверждённая тема"}}
-```
+Локальный прогон показан в [руководстве учебного процесса](../../../../processes/example/README.md).
 
 Для demo выбери согласованный process. Для сетевого источника передай params.dataFile
 с точным путём его fixture.json; у локального файлового процесса используй явно выбранные
@@ -73,27 +69,9 @@ approvalRequest.id, в effect — effectRequest.id из текущей карт�
 содержит короткий идентификатор ответа или записи у провайдера, без полного ответа,
 URL и секретов. При неизвестном исходе оставь pending и продолжи сверку через recover.
 
-Пример пары begin/save для первого шага учебного процесса:
-
-```json
-{"output":"<возвращённый output>","step":"edit"}
-```
-
-```json
-{"output":"<тот же output>","step":"edit","attemptId":"<pending.id из begin>","artifact":"report-text","extension":"md","content":"Фактический отредактированный текст","next":"draft"}
-```
-
-Далее begin для draft, save с artifact=mail-draft и next=end, затем finish:
-
-```json
-{"output":"<тот же output>","resultName":"письмо.md","summary":"Подготовлен черновик, отправки не было"}
-```
-
-Примеры показывают форму, не подтверждают выполнение. Не копируй их даты и значения.
 На branch используйте decisionMode карточки. При code выбор проверяется branchRule
 процесса; при model агент проверяет условия и передаёт непустой decision. Контроллер
 проверяет разрешённость цели, но не доказывает правильность семантического суждения.
-Для SDD передайте wantsMail=true при запросе письма; счётчик plainCount проверяет код.
 Для подпроцесса выполняй enter → его begin/save → leave. End ребёнка не завершает
 родителя. Псевдоним результата берётся из узла вызова; физические номера общие.
 

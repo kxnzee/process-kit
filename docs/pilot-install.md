@@ -2,8 +2,7 @@
 
 Эта процедура предназначена только для явно согласованного пилота без команды,
 с локальным хранением. После установки выполните [проверку](#проверка-установки).
-Обычная установка по стабильному `vX.Y.Z` сохраняется. Отсутствие тега само по себе
-не разрешает установку с `master`: владелец поставки отдельно согласует репозиторий
+Для пилотной установки владелец поставки отдельно согласует репозиторий
 и полный 40-символьный SHA кандидата. Согласование пилота не разрешает его merge.
 
 Перед установкой дождитесь успешного CI Ubuntu/Windows для **того же SHA**, проверьте
@@ -36,6 +35,7 @@ fs.mkdirSync(destination);
 execFileSync('git',['clone','--no-checkout','--no-tags','--',origin,destination],{encoding:'utf8',stdio:['ignore','pipe','pipe']});
 const actual=git('rev-parse','--verify',revision+'^{commit}');
 if(actual!==revision)throw new Error('Согласованный commit не найден; нельзя подменять его HEAD или master');
+git('config','--local','branch.my.rockitBase',actual);
 git('switch','-c','my','--no-track',revision);
 git('config','--local','user.name',name);git('config','--local','user.email',email);
 git('config','--local','branch.my.pushRemote','no_push');

@@ -28,6 +28,30 @@ try{
   const cli=spawnSync(process.execPath,['tools/kit.js','setup-status'],{cwd:tmp,encoding:'utf8'});
   assert.equal(cli.status,1,cli.stderr);assert.deepEqual(JSON.parse(cli.stdout),result);
  });
+ check('an open release tag can be the base of a new personal copy',()=>{
+  git('tag','release-fixture');
+  git('switch','--detach','release-fixture');
+  try{
+   const result=inspect(tmp);
+   assert.equal(result.personal.state,'missing');
+   assert.equal(result.personal.branch,'other');
+   assert.ok(result.issues.includes('personal-copy-missing'));
+  }finally{git('switch','master');}
+ });
+ check('team configuration gaps are still reported when opening the same commit detached',()=>{
+  git('switch','-c','team-tagcheck');
+  const file='config/team/config.json';
+  write(file,JSON.stringify({team:{id:'tagcheck',name:'TODO: fixture'}}));
+  git('add','--',file);
+  git('-c','commit.gpgsign=false','commit','-m','Team fixture','--only','--',file);
+  try{
+   const attached=inspect(tmp).configuration;
+   assert.equal(attached.state,'incomplete');
+   git('switch','--detach','HEAD');
+   assert.deepEqual(inspect(tmp).configuration,attached);
+  }finally{git('switch','master');}
+ });
+ git('config','--local','branch.my.rockitBase',git('rev-parse','HEAD'));
  git('switch','-c','my','--no-track');ready();
  check('existing no-team local setup exports only safe facts',()=>{
   const before=files(),refsBefore=sharedRefs(),result=inspect(tmp);
@@ -52,6 +76,18 @@ try{
   write('config/my/config.json',JSON.stringify({...personal(),taskStores:[{...store,id:'active',enabled:true},{...store,id:'disabled',enabled:false}]}));
   const result=inspect(tmp);assert.equal(result.personalReady,true);assert.equal(result.connections.tasks,1);assert.equal(result.connections.access,'not-checked');assert.ok(!JSON.stringify(result).includes('PRIVATE_ENDPOINT'));
   write('config/my/config.json',JSON.stringify(personal()));
+ });
+ check('an offline personal copy without a known base needs repair',()=>{
+  const key='branch.my.rockitBase',base=git('config','--local','--get',key);
+  git('config','--local','--unset',key);
+  try{
+   const result=inspect(tmp);
+   assert.equal(result.personalReady,false);
+   assert.ok(result.issues.includes('personal-base-unavailable'));
+   git('update-ref','refs/remotes/origin/master',base);
+   try{assert.equal(inspect(tmp).personalReady,true);}
+   finally{git('update-ref','-d','refs/remotes/origin/master');}
+  }finally{git('config','--local',key,base);}
  });
  check('state inspection is independent of skill instructions',()=>{
   const dir=path.join(tmp,'.gigacode/skills'),hidden=path.join(tmp,'.gigacode/skills-hidden'),before=inspect(tmp);
@@ -135,6 +171,8 @@ try{
  check('existing personal branch or config on another branch requires opening it, never recreation',()=>{
   git('switch','master');let result=inspect(tmp);assert.equal(result.personal.state,'outside-personal');
   fs.unlinkSync(myFile);result=inspect(tmp);assert.ok(result.issues.includes('open-existing-personal-copy'));
+  git('switch','--detach','HEAD');result=inspect(tmp);
+  assert.ok(result.issues.includes('open-existing-personal-copy'));
  });
  ready();
  check('personal chat preferences do not change setup readiness or leak through safe status',()=>{

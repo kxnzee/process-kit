@@ -33,7 +33,7 @@ function inspect(cwd){
  }
  if(git('rev-parse','--is-inside-work-tree')!=='true'){result.issues.push('git-unavailable');return finish('unknown');}
  const branch=git('symbolic-ref','--quiet','--short','HEAD');
- if(branch===null){result.issues.push('branch-unavailable');return finish('unknown');}
+ if(branch===null&&git('rev-parse','--verify','HEAD^{commit}')===null){result.issues.push('branch-unavailable');return finish('unknown');}
  result.personal.branch=branch==='my'?'personal':'other';
  if(unstagedClientSettings(cwd,git))result.summary.push('В .gigacode/settings.json изменились только локальные блоки клиента: разрешения и список серверов доступа. Файл не подготовлен к коммиту.');
  const hasMy=branch==='my'||git('show-ref','--verify','--quiet','refs/heads/my')!==null;
@@ -42,12 +42,29 @@ function inspect(cwd){
   result.summary.push('Не удалось проверить общие настройки этой копии. Личную настройку менять пока нельзя.');
   return finish('unknown');
  }
+ if(branch==='my'){
+  const head=git('rev-parse','--verify','HEAD^{commit}');
+  const base=git('config','--local','--get','branch.my.rockitBase');
+  if(head===null)result.issues.push('personal-history-missing');
+  else{
+   const baseKnown=base===null
+    ?git('merge-base',head,'refs/remotes/origin/master')!==null
+    :/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(base)&&git('merge-base','--is-ancestor',base,head)!==null;
+   if(!baseKnown){
+    result.issues.push('personal-base-unavailable');
+    result.summary.push('Не удалось подтвердить коммит, от которого создана личная копия.');
+   }
+  }
+ }
  let my;
  const gaps=require('./setup-gaps');
  function configuration(){
   const files=my?['config/my/config.json']:[];
   const teamBranch=/^(?:team-[a-z0-9]+|promote\/team-[a-z0-9]+\/.+)$/.test(branch);
-  if(teamBranch||(my&&my.teamId!==null&&typeof my.teamId==='string'&&!gaps.todo(my.teamId)))files.push('config/team/config.json');
+  const teamSelected=my&&typeof my.teamId==='string'&&!gaps.todo(my.teamId);
+  const teamInHead=!my&&branch!=='my'&&!teamBranch&&
+   /^100(?:644|755) blob /.test(git('ls-tree','HEAD','--','config/team/config.json')||'');
+  if(teamBranch||teamSelected||teamInHead)files.push('config/team/config.json');
   result.configuration=gaps.inspect(cwd,files);
  }
  try{
@@ -74,7 +91,6 @@ function inspect(cwd){
  result.connections.code=config.codeStores.filter(x=>x.enabled!==false).length;
  if(branch!=='my'){result.issues.push('open-existing-personal-copy');return finish('outside-personal');}
  if(git('config','--local','--get','user.name')!==my.profile.name||git('config','--local','--get','user.email')!==my.profile.email)result.issues.push('local-profile-mismatch');
- if(git('rev-parse','--verify','HEAD')===null)result.issues.push('personal-history-missing');
  const customHooks=git('config','--get','core.hooksPath');
  result.protection.hooks=!customHooks&&['pre-commit','pre-push'].every(name=>{
   try{

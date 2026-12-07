@@ -14,8 +14,9 @@ publication: required. Для готового определения
 templates/, renderers/ и contracts/ только когда они реально нужны этому процессу.
 
 Учебный маршрут готовит черновик письма из исходного текста: редактирование → черновик.
-Для локальной проверки передай start(inputText, params.to, params.subject, definitionTest=true),
-затем выполни begin/save для обоих шагов и finish. Save использует attemptId из begin/next.
+Для локальной проверки передай start(inputText, params.to, params.subject, definitionTest=true).
+Затем следуй карточкам run next: begin/save для редактирования, execute для черновика и finish для результата.
+Save использует attemptId из begin/next.
 При копировании экшены edit-text и prepare-mail-draft остаются общими зависимостями.
 Самостоятельный процесс создавай под пользовательский сценарий; обёртка ради выбора
 входа и сохранения результата не требует отдельной сущности. Контекст подключён явно; не подмешивай другие уровни.

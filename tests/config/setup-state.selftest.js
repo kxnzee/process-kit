@@ -89,6 +89,37 @@ try{
    finally{git('update-ref','-d','refs/remotes/origin/master');}
   }finally{git('config','--local',key,base);}
  });
+ check('an empty named branch never offers a personal copy to build on',()=>{
+  const other=fixture({copy:false}),cwd=other.tmp;
+  try{
+   require('../fixture').copyProject(ctx.source,cwd);
+   const run=(...args)=>execFileSync('git',args,{cwd,encoding:'utf8',stdio:['ignore','pipe','pipe']});
+   const tag='release-fixture';
+   run('init','-b','master');
+   const unknown=inspect(cwd);assert.equal(unknown.personal.state,'unknown');assert.ok(unknown.issues.includes('branch-unavailable'));
+   assert.ok(unknown.summary.includes('В открытой папке нет доступного коммита RocKit.'));
+   run('-c','user.name=Fixture','-c','user.email=fixture@example.invalid','-c','commit.gpgsign=false','commit','--allow-empty','-m','Release');
+   run('tag',tag);run('switch','--detach',tag);
+   const open=inspect(cwd);assert.equal(open.personal.state,'missing');assert.ok(open.issues.includes('personal-copy-missing'));
+   run('branch','my');
+   const existing=inspect(cwd);assert.equal(existing.personal.state,'incomplete');assert.ok(existing.issues.includes('open-existing-personal-copy'));
+   run('symbolic-ref','HEAD','refs/heads/master');
+   fs.writeFileSync(path.join(cwd,'.git/HEAD'),'garbage\n');
+   const broken=inspect(cwd);assert.equal(broken.personal.state,'unknown');assert.ok(broken.issues.includes('git-unavailable'));
+   assert.ok(!broken.summary.includes('В открытой папке нет доступного коммита RocKit.'));
+   assert.equal(inspect(path.join(cwd,'missing-folder')).issues[0],'git-unavailable');
+  }finally{other.close();}
+ });
+ check('a personal branch without a commit keeps its own diagnostic',()=>{
+  const other=fixture({copy:false}),cwd=other.tmp;
+  try{
+   require('../fixture').copyProject(ctx.source,cwd);
+   const run=(...args)=>execFileSync('git',args,{cwd,encoding:'utf8',stdio:['ignore','pipe','pipe']});
+   run('init','-b','my');
+   const result=inspect(cwd);assert.equal(result.personal.state,'incomplete');assert.ok(result.issues.includes('personal-history-missing'));
+   assert.ok(!result.summary.includes('В открытой папке нет доступного коммита RocKit.'));
+  }finally{other.close();}
+ });
  check('state inspection is independent of skill instructions',()=>{
   const dir=path.join(tmp,'.gigacode/skills'),hidden=path.join(tmp,'.gigacode/skills-hidden'),before=inspect(tmp);
   fs.renameSync(dir,hidden);try{assert.deepEqual(inspect(tmp),before);}finally{fs.renameSync(hidden,dir);}

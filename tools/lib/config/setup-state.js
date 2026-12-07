@@ -37,9 +37,10 @@ function inspect(cwd){
   return finish('unknown');
  }
  const branch=git('symbolic-ref','--quiet','--short','HEAD');
- if(branch===null&&git('rev-parse','--verify','HEAD^{commit}')===null){
+ const head=git('rev-parse','--verify','HEAD^{commit}');
+ if(head===null&&branch!=='my'){
   result.issues.push('branch-unavailable');
-  result.summary.push('Откройте нужную ветку RocKit и повторите проверку.');
+  result.summary.push(branch===null?'Откройте нужную ветку RocKit и повторите проверку.':'В открытой папке нет доступного коммита RocKit.');
   return finish('unknown');
  }
  result.personal.branch=branch==='my'?'personal':'other';
@@ -51,7 +52,6 @@ function inspect(cwd){
   return finish('unknown');
  }
  if(branch==='my'){
-  const head=git('rev-parse','--verify','HEAD^{commit}');
   const base=git('config','--local','--get','branch.my.rockitBase');
   if(head===null)result.issues.push('personal-history-missing');
   else{

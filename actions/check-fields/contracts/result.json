@@ -95,7 +95,7 @@
                 "requirement": {
                   "type": "string",
                   "minLength": 1,
-                  "description": "Текст требования: «заполнено», «равно <value>», «не null» или «содержит <value>»"
+                  "description": "Текст требования: «заполнено», «список заполнен», «равно <value>», «не null» или «содержит <value>»"
                 },
                 "status": {
                   "type": "string",

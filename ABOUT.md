@@ -388,15 +388,22 @@ force push и удаления. Как это выглядит в Bitbucket — 
 
 Личная ветка создаётся от коммита, открытого в локальной копии RocKit.
 Для работы с существующей командой сначала откройте копию с её настройками.
-Если вы только что создали команду, используйте её коммит с настройками. Выполняйте
-команды ниже только для новой личной ветки, когда `my` ещё нет.
+Если вы только что создали команду, используйте её коммит с настройками.
 См. [правило настройки](.gigacode/skills/rk-init/references/create-personal.md#3-основание-и-команда).
 
+Команды ниже — только для новой личной ветки. Сначала убедитесь, что `my` ещё нет;
+существующую `my` не пересоздавайте и не переносите на другую основу без отдельной миграции:
+
 ```bash
-git config --local branch.my.rockitBase "$(git rev-parse HEAD)"
-git switch -c my --no-track HEAD
-git config --local branch.my.pushRemote no_push
-node tools/kit.js hooks-install
+if git show-ref --verify --quiet refs/heads/my; then
+  echo "my уже есть: откройте существующую личную копию"
+else
+  base=$(git rev-parse --verify "HEAD^{commit}") &&
+  git config --local branch.my.rockitBase "$base" &&
+  git switch -c my --no-track "$base" &&
+  git config --local branch.my.pushRemote no_push &&
+  node tools/kit.js hooks-install
+fi
 ```
 
 ## Демо-прогон без систем

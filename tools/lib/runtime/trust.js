@@ -26,10 +26,15 @@ function conversationApproval(challenge,approval){
   throw new Error('Для записи нужно явное согласие из диалога на текущий approvalRequest');
  return {verification:'conversation-recorded',requestId:challenge.id,outcome:'approved'};
 }
-function observedEffect(challenge,effect,outcome){
- if(effect?.source!=='mcp'||effect.requestId!==challenge.id||effect.outcome!==outcome||
-    typeof effect.reference!=='string'||!effect.reference.trim()||/[\x00-\x1f\x7f]/.test(effect.reference))
-  throw new Error('Нужно однозначное подтверждение MCP '+outcome+' для текущей попытки');
- return {verification:'agent-observed',requestId:challenge.id,outcome,reference:effect.reference.trim()};
+// A retry changes the journal revision, but keeps the same logical write and inputs.
+function operationId(challenge,index){
+ const {id,revision,...scope}=challenge;
+ return hash(JSON.stringify(canonical({scope,index})));
 }
-module.exports={request,verify,conversationApproval,observedEffect};
+function observedEffect(challenge,effect,outcome){
+ if(!['mcp','user'].includes(effect?.source)||effect.requestId!==challenge.id||effect.outcome!==outcome||
+    typeof effect.reference!=='string'||!effect.reference.trim()||/[\x00-\x1f\x7f]/.test(effect.reference))
+  throw new Error('Нужен фактический исход '+outcome+' для текущей попытки и идентификатор подтверждающей записи или ответа');
+ return {verification:effect.source==='user'?'user-reported':'agent-observed',requestId:challenge.id,outcome,reference:effect.reference.trim()};
+}
+module.exports={request,verify,conversationApproval,observedEffect,operationId};

@@ -40,14 +40,19 @@ function survey(cwd,{listFile=null,plan:processName=null,params={},clientFile=nu
   const unique=[];
   for(const item of candidates){
    const known=unique.find(other=>accessOf(other)===accessOf(item));
-   if(known){if(!known.inSession&&item.inSession)unique.splice(unique.indexOf(known),1,item);continue;}
+   if(known){
+    if(item.inSession&&!known.inSession || item.inSession===known.inSession&&item.server===bound?.server)unique.splice(unique.indexOf(known),1,item);
+    continue;
+   }
    unique.push(item);
   }
   // Секция поставки вытеснена только тогда, когда её закрыл поднятый сервер с той же точкой
   // доступа: привязка уже ведёт на подтверждённого кандидата либо кандидат один и привязка
   // пишется этим же шагом. Привязка на стороннюю инсталляцию доступ поставки не отменяет.
-  const keeper=bound&&unique.some(item=>item.server===bound.server)?bound.server
-    :(!bound&&unique.length===1&&reference?unique[0].server:null);
+  const available=item=>!listFile||item.inSession;
+  const single=unique.length===1&&available(unique[0]);
+  const keeper=bound&&unique.some(item=>item.server===bound.server&&available(item))?bound.server
+    :(!bound&&single?unique[0].server:null);
   // Привязка уже ведёт на кандидата сверки — менять в карте нечего. Расхождение (привязка на
   // другое имя, а кандидат один) — не автопривязка: запись человека старше этого сверки.
   const alreadyBound=!!bound&&unique.some(item=>item.server===bound.server);
@@ -66,13 +71,13 @@ function survey(cwd,{listFile=null,plan:processName=null,params={},clientFile=nu
    // привязка ведёт на не поднятое имя: один кандидат с совпавшей точкой доступа привязывается
    // сразу, согласия не требуется. Один кандидат не отменяет привязку, которую человек сделал
    // на другое имя: такая замена — отдельное решение, а не автопривязка.
-   decision:!bindingKnown?'вопрос человеку':unique.length===0?'нет дубля':unique.length===1&&reference?(bound&&!alreadyBound?'перепривязка: подтвердить замену':'автопривязка'):'вопрос человеку',
+   decision:!bindingKnown?'вопрос человеку':unique.length===0?'нет дубля':single?(bound&&!alreadyBound?'перепривязка: подтвердить замену':'автопривязка'):'вопрос человеку',
    // С чем сверялось: имя секции поставки, её адрес (у локального сервера — переменная env вида
    // BITBUCKET_URL, она называется явно) или файл запуска. Без этого «нет дубля» не отличить от
    // «сверять было не с чем».
    match:!reference?'секции поставки в настройках нет':reference.url?'адрес секции поставки'+(reference.urlKey&&reference.urlKey!=='httpUrl'?' ('+reference.urlKey+')':''):'файл запуска секции поставки',
    verified:!!reference,
-   inSession:server?lifted.has(server):false,
+   inSession:lifted.get(server)?.state==='ready',
    replacedDelivery:keeper?{section:fallback,server:keeper}:null
   });
  }
@@ -159,7 +164,7 @@ function machinesOf(sections,clientServers,lifted){
  for(const [name,entry]of clientServers)put(name,'файл клиента',entry);
  for(const [name,entry]of lifted){
   const known=put(name,'поднят в сессии',entry);
-  known.inSession=true;
+  known.inSession=entry.state==='ready';
   if(entry.state)known.state=entry.state;
   if(isUrl(entry.url)&&!known.urls.includes(entry.url.trim())){
    known.urls.push(entry.url.trim());

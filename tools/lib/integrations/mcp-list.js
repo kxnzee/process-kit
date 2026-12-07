@@ -26,7 +26,7 @@ function parse(text){
   const name=head[2],rest=head[3]||'';
   const url=rest.match(/https?:\/\/[^\s,;)]+/i);
   const transport=rest.match(/\(([a-z-]+)\)/i);
-  servers.push({name,url:url?safeUrl(url[0]):null,script:scriptOf(rest),transport:transport?transport[1]:null,state:stateOf(rest.split(/\s-\s/).pop()),line:scrub(line).trim()});
+  servers.push({name,url:url?safeUrl(url[0]):null,script:scriptOf(rest),transport:transport?transport[1]:null,state:/^[✗✘×]$/.test(head[1])?'failed':stateOf(rest.split(/\s-\s/).pop()),line:scrub(line).trim()});
  }
  return {servers,unknown};
 }
@@ -41,8 +41,8 @@ function scriptOf(rest){
 }
 function stateOf(text){
  const value=String(text||'').toLowerCase();
- if(/\b(failed|error|ошибк|не удалось|disconnected|timed out)\b/.test(value))return 'failed';
- if(/\b(connected|ready|ok|подключ)/.test(value))return 'ready';
+ if(/\b(failed|error|disconnected|not connected|not ready|timed out)\b|ошибк|не удалось|не подключ|отключ/.test(value))return 'failed';
+ if(/\b(connected|ready|ok)\b|^подключ[её]н/.test(value))return 'ready';
  return null;
 }
 function byName(result){

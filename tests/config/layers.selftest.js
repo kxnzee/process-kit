@@ -71,8 +71,12 @@ try{
    const resolution=require('../../tools/lib/config/config').resolveProcess(tmp,name,{taskStore:'my-tasks'});
    assert.equal(resolution.ready,true);assert.equal(resolution.connections[0].id,'my-tasks');
    assert.equal(resolution.connections[0].configFile,'config/my/config.json');
-   const run=journal.start(tmp,spec);
+   const request={...spec,idempotencyKey:'selected-store-'+name};
+   const run=journal.start(tmp,request);
    assert.deepEqual(run.connections,resolution);
+   assert.ok(run.access.read.length);
+   assert.deepEqual(journal.brief('start',run).access,run.access);
+   assert.deepEqual(journal.start(tmp,request).access,run.access);
    assert.ok(run.readFiles.includes(`processes/${name}/PROCESS.md`));
    assert.ok(!run.readFiles.includes('tools/lib/core/safe-path.js'));
    if(name==='my-parent')journal.operation(tmp,'enter',{output:run.output,step:'call'});

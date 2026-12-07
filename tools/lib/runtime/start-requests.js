@@ -1,12 +1,64 @@
 'use strict';
 // Optional retry identity for one start operation, scoped to this working copy.
 const fs=require('node:fs'),crypto=require('node:crypto'),path=require('node:path');
-const {inside}=require('../core/safe-path'),{validRunFolderName}=require('../core/paths'),storage=require('./run-storage');
+const {inside}=require('../core/safe-path'),{validRunFolderName,runFolderUnique}=require('../core/paths'),storage=require('./run-storage');
 const hash=value=>crypto.createHash('sha256').update(value).digest('hex');
 function canonical(value){
  if(Array.isArray(value))return value.map(canonical);
  if(value&&typeof value==='object')return Object.fromEntries(Object.keys(value).sort().map(key=>[key,canonical(value[key])]));
  return value;
+}
+function claimFile(cwd,name){return inside(cwd,'.history/start-requests/output-claims/'+name+'.key');}
+// The slot lock covers name selection through mkdir. Only keyed starts need a durable
+// claim during the gap between persisting their recovery record and creating the folder.
+function withOutput(cwd,base,request,create){
+ const dir=inside(cwd,'.history/start-requests/output-claims');
+ fs.mkdirSync(dir,{recursive:true});
+ let release;
+ function taken(name){
+  try{release=storage.lock(dir,true,'.slot-'+name);}
+  catch(error){if(error.code==='EBUSY')return true;throw error;}
+  const claim=claimFile(cwd,name);
+  if(!fs.existsSync(inside(cwd,'outputs/'+name))){
+   if(!fs.existsSync(claim))return false;
+   const owner=fs.readFileSync(claim,'utf8');
+   if(owner===request.identity?.keyHash)return false;
+   // A previous creator can exit after publishing its claim but before its recovery
+   // record. Holding the slot lock proves it is no longer writing that record.
+   if(/^[a-f0-9]{64}$/.test(owner)){
+    const record=inside(cwd,'.history/start-requests/'+owner+'.json');
+    if(!fs.existsSync(record)||JSON.parse(fs.readFileSync(record,'utf8')).output!==name){
+     fs.unlinkSync(claim);
+     return false;
+    }
+   }
+  }
+  release();release=null;
+  return true;
+ }
+ try{
+  let folder;
+  if(request.output){
+   if(taken(request.output))throw new Error('Папка зарезервированного запуска уже занята');
+   folder=inside(cwd,'outputs/'+request.output);
+  }else folder=runFolderUnique(cwd,base,taken);
+  if(!folder)throw new Error('Неверное/занятое имя output');
+  const claim=claimFile(cwd,path.basename(folder));
+  const reserve=(output,date,initial)=>{
+   if(!request.reserve)return;
+   storage.atomic(claim,request.identity.keyHash);
+   request.reserve(output,date,initial);
+  };
+  try{return create(folder,reserve);}
+  finally{if(request.reserve&&fs.existsSync(folder))fs.rmSync(claim,{force:true});}
+ }finally{if(release)release();}
+}
+function releaseRecoveredClaim(cwd,record){
+ const claim=claimFile(cwd,record.output),dir=path.dirname(claim);
+ if(!fs.existsSync(dir))return;
+ const release=storage.lock(dir,true,'.slot-'+record.output);
+ try{if(fs.existsSync(claim)&&fs.readFileSync(claim,'utf8')===record.keyHash)fs.unlinkSync(claim);}
+ finally{release();}
 }
 // Only an initial reservation can fill a pre-transaction directory. It never
 // deletes user files, replaces differing bytes, or restarts an already-created run.
@@ -77,7 +129,9 @@ function start(cwd,spec,environment,create,resume){
     else if(fs.existsSync(inside(run,'state.json')))state=JSON.parse(fs.readFileSync(inside(run,'state.json'),'utf8'));
     else state=prepare(cwd,record,spec,body,environment);
     if(state?.identity?.startRequest?.keyHash!==keyHash||state.identity.startRequest.requestHash!==requestHash)throw new Error('Создание start прервано или принадлежность запуска не подтверждена; новый запуск не создан');
-    const result=resume(record.output);const {initial,initialHash,...ready}=record;storage.atomic(file,{...ready,status:'ready'});return {...result,reused:true};
+    const result=resume(record.output);
+    if(record.status==='reserved')releaseRecoveredClaim(cwd,record);
+    const {initial,initialHash,...ready}=record;storage.atomic(file,{...ready,status:'ready'});return {...result,reused:true};
    }
    if(record.status==='ready')throw new Error('Ранее созданный запуск отсутствует; повторный start с этим ключом запрещён');
   }
@@ -86,4 +140,4 @@ function start(cwd,spec,environment,create,resume){
   const {initial,initialHash,...ready}=record;storage.atomic(file,{...ready,status:'ready'});return {...result,reused:false};
  }finally{release();}
 }
-module.exports={start};
+module.exports={start,withOutput};

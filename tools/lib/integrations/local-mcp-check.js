@@ -29,14 +29,38 @@ function probe(cwd,file,timeout=5000){return new Promise(resolve=>{
 });}
 async function check(cwd,{probe:withProbe=false,listFile=null,secretFile=null}={}){
  const data=JSON.parse(fs.readFileSync(inside(cwd,'.gigacode/settings.json'),'utf8')),servers=[],refs=new Map();
- // Имена секций берутся из справочника поставки, если он есть на уровне: литералов имён серверов в коде не держим.
- let supplied=[];
- try{supplied=Object.values(require('../config/config').loadMaster(cwd).mcpServersAlias||{}).map(entry=>entry.defaultServer);}catch{}
- const names=[...new Set([...supplied,...Object.keys(data.mcpServers||{})].filter(Boolean))].sort();
- for(const name of names){
-  const config=data.mcpServers?.[name],args=config?.args;
+ const catalog=require('../config/config');
+ const project=data.mcpServers||{},names=new Set(Object.keys(project)),external=new Set();
+ const hints=[];
+ let settings;
+ if(fs.existsSync(inside(cwd,catalog.FILES.master))){
+  try{settings=catalog.loadConfig(cwd);}
+  catch{hints.push('Не удалось прочитать конфигурацию уровней RocKit. Проверьте её через setup-status, выбранные привязки неизвестны.');}
+ }
+ if(settings){
+  const defaults=new Set();
+  for(const [alias,entry]of Object.entries(settings.mcpServersAlias)){
+   if(entry.defaultServer)defaults.add(entry.defaultServer);
+   if(!entry.defaultServer&&!settings.mcpNames[alias])continue;
+   const {server,source}=catalog.resolveService(settings,alias);
+   names.add(server);
+   if(source!=='defaultServer'&&!project[server]&&server!==entry.defaultServer)external.add(server);
+  }
+  for(const store of [...settings.taskStores,...settings.codeStores]){
+   if(store.enabled!==false&&defaults.has(store.mcpServer))names.add(store.mcpServer);
+  }
+ }
+ const configReady=!hints.length,file=listFile?path.resolve(cwd,listFile):null;
+ const text=file?read(file,hints):null;
+ const listing=text!==null?mcpList.parse(text):null,lifted=listing?mcpList.byName(listing):new Map();
+ for(const name of [...names].sort()){
+  const config=project[name],args=config?.args;
   const arg=Array.isArray(args)&&typeof args[0]==='string'?args[0].replace(/\\/g,'/'):null;
-  if(!config){servers.push({name,status:'missing',reason:'configuration'});continue;}
+  if(!config){
+   if(external.has(name))servers.push({name,status:lifted.get(name)?.state==='ready'?'external':'unconfirmed'});
+   else servers.push({name,status:'missing',reason:'configuration'});
+   continue;
+  }
   const needed=clientSecrets.refsOf(config);
   if(needed.length)refs.set(name,needed);
   // Секция с адресом транспорта — удалённый сервер: файлов у него нет, запускать нечего, и он не
@@ -48,9 +72,8 @@ async function check(cwd,{probe:withProbe=false,listFile=null,secretFile=null}={
   if(!fs.existsSync(file)){servers.push({name,status:'missing',reason:'server-files',file:rel});continue;}
   servers.push({name,file:rel,...(withProbe?await probe(cwd,file):{status:'installed'})});
  }
- const result={status:servers.every(server=>['installed','ready','remote'].includes(server.status))?'completed':'blocked',probe:withProbe,servers};
+ const result={status:configReady&&servers.every(server=>['installed','ready','remote','external'].includes(server.status))?'completed':'blocked',probe:withProbe,servers};
  result.counts={total:servers.length,remote:servers.filter(server=>server.status==='remote').length,lifted:null};
- const hints=[];
  // «blocked» без ближайшего шага в пилоте читалось как тупик: назвать операцию, а не только статус.
  const files=servers.filter(server=>server.reason==='server-files').map(server=>server.name);
  const absent=servers.filter(server=>server.reason==='configuration').map(server=>server.name);
@@ -58,21 +81,20 @@ async function check(cwd,{probe:withProbe=false,listFile=null,secretFile=null}={
  if(files.length)hints.push('Ближайший шаг: распаковать архив поставки (rk-install-local-mcp) — нет файлов серверов: '+files.join(', ')+'.');
  if(absent.length)hints.push('Ближайший шаг: вернуть секции '+absent.join(', ')+' в .gigacode/settings.json — имена берёт справочник поставки этого уровня.');
  if(broken.length)hints.push('Ближайший шаг: сверить форму секций '+broken.join(', ')+' — проверка понимает локальный запуск node <путь>/dist/index.js и удалённый адрес httpUrl/url.');
- if(hints.length){result.hints=hints;return result;}
+ const unconfirmed=servers.filter(server=>server.status==='unconfirmed');
+ if(unconfirmed.length)hints.push('Сверьте выбранные внешние серверы по свежему выводу mcp list (--list): '+unconfirmed.map(server=>server.name).join(', ')+'.');
+ if(files.length||absent.length||broken.length){result.hints=hints;return result;}
  // Целые файлы — не доступ. Здесь остаётся то, что проверка сама не видит: поднятые серверы,
  // заведённые ключи, согласие человека; поэтому же признаки берутся из сохранённого вывода клиента.
- if(listFile){
-  const file=path.resolve(cwd,listFile),text=read(file,hints);
-  if(text!==null){
-   const listing=mcpList.parse(text),lifted=mcpList.byName(listing),ready=[],notListed=[];
-   for(const server of servers){const entry=lifted.get(server.name);if(entry&&entry.state==='ready')ready.push(server.name);else notListed.push(server.name);}
-   result.counts.lifted=ready.length;
-   result.lifted={file,ready:ready.length,total:servers.length,notReady:notListed,unknownLines:listing.unknown.length};
-   hints.push('Поднято '+ready.length+' из '+servers.length+(notListed.length?', не подняты: '+notListed.join(', '):'')+' — признак взят из сохранённого вывода "mcp list" и живую сессию не описывает.');
-   if(listing.unknown.length)hints.push('Строк вывода клиента, не разобранных как серверы: '+listing.unknown.length+' — их содержимое здесь не печатается.');
-  }
+ if(listing){
+  const ready=[],notListed=[];
+  for(const server of servers){const entry=lifted.get(server.name);if(entry&&entry.state==='ready')ready.push(server.name);else notListed.push(server.name);}
+  result.counts.lifted=ready.length;
+  result.lifted={file,ready:ready.length,total:servers.length,notReady:notListed,unknownLines:listing.unknown.length};
+  hints.push('Поднято '+ready.length+' из '+servers.length+(notListed.length?', не подняты: '+notListed.join(', '):'')+' — признак взят из сохранённого вывода "mcp list" и живую сессию не описывает.');
+  if(listing.unknown.length)hints.push('Строк вывода клиента, не разобранных как серверы: '+listing.unknown.length+' — их содержимое здесь не печатается.');
  }
- else hints.push('Сколько серверов поднято — здесь не проверяется: сохранить вывод "gigacode mcp list" во временный файл вне копии и выполнить node tools/kit.js mcp-check --list <файл>.');
+ else if(!listFile)hints.push('Сколько серверов поднято — здесь не проверяется: сохранить вывод "gigacode mcp list" во временный файл вне копии и выполнить node tools/kit.js mcp-check --list <файл>.');
  if(secretFile){
   const file=path.resolve(cwd,secretFile),text=read(file,hints);
   if(text!==null){

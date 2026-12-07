@@ -113,9 +113,20 @@ async function main(){
  const worker=path.join(tmp,'start-worker.cjs'),specFile=path.join(tmp,'start-worker.json');
  fs.writeFileSync(worker,`const j=require(${JSON.stringify(path.join(source,'tools/lib/runtime/run-journal'))});try{console.log(JSON.stringify(j.start(process.argv[2],JSON.parse(require('node:fs').readFileSync(process.argv[3],'utf8')))));}catch(e){console.error(e.message);process.exitCode=17;}`);
  fs.writeFileSync(specFile,JSON.stringify({...base,idempotencyKey:'concurrent'}));const count=starts();
- const run=()=>new Promise((resolve,reject)=>{const child=spawn(process.execPath,[worker,tmp,specFile]);let out='',err='';child.stdout.on('data',s=>out+=s);child.stderr.on('data',s=>err+=s);child.on('error',reject);child.on('close',status=>resolve({status,out,err}));});
+ const run=(input=specFile)=>new Promise((resolve,reject)=>{const child=spawn(process.execPath,[worker,tmp,input]);let out='',err='';child.stdout.on('data',s=>out+=s);child.stderr.on('data',s=>err+=s);child.on('error',reject);child.on('close',status=>resolve({status,out,err}));});
  const results=await Promise.all([run(),run()]);assert.ok(results.some(r=>r.status===0),JSON.stringify(results));
  for(const result of results)if(result.status!==0)assert.match(result.err,/Журнал занят|работающим процессом/);
  assert.equal(starts(),count+1);console.log('✓ concurrent copies of one start request create at most one run');
+ const requests=['distinct-a','distinct-b'].map(key=>{
+  const file=path.join(tmp,key+'.json');
+  fs.writeFileSync(file,JSON.stringify({...base,idempotencyKey:key}));
+  return file;
+ });
+ const separate=await Promise.all(requests.map(file=>run(file)));
+ assert.ok(separate.every(result=>result.status===0),JSON.stringify(separate));
+ const outputs=separate.map(result=>JSON.parse(result.out).output);
+ assert.notEqual(outputs[0],outputs[1]);
+ for(const [index,file]of requests.entries())assert.equal(journal.start(tmp,JSON.parse(fs.readFileSync(file))).output,outputs[index]);
+ console.log('✓ concurrent distinct keys keep distinct recoverable outputs');
 }
 main().catch(error=>{console.error(error);process.exitCode=1;}).finally(()=>c.close());

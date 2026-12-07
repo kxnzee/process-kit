@@ -45,6 +45,17 @@ try{
   assert.equal(service(result,'bitbucket-ci-alias').decision,'нет дубля');
  });
 
+ check('disconnected duplicate remains visible without replacing the selected server',()=>{
+  sections({'rk-jira':{httpUrl:'https://demo.invalid/jira'}});
+  write('mcp-list.txt','✗ alternate: https://demo.invalid/jira (http) - Disconnected');
+  const result=survey(tmp,{listFile:'mcp-list.txt',clientFile:CLIENT});
+  const jira=service(result,'jira-sigma-alias');
+  assert.equal(jira.candidates[0].state,'failed');
+  assert.equal(jira.candidates[0].inSession,false);
+  assert.equal(jira.decision,'вопрос человеку');
+  assert.equal(jira.replacedDelivery,null);
+ });
+
  check('MCP-004: a name from the owner overrides the supply default and is visible as the source',()=>{
   write('config/my/config.json',JSON.stringify({schemaVersion:2,teamId:null,profile:{name:'Test',email:'test@example.invalid'},storage:{mode:'local'},taskStores:[],codeStores:[],defaults:{},preferences:{},mcpNames:{'jira-sigma-alias':'my-jira'}}));
   try{
@@ -215,7 +226,7 @@ try{
   // чистым адресом задаёт ожидание: точка доступа (хост и путь) от очистки не меняется.
   sections({'rk-jira':{httpUrl:`https://ou:${MARKER}@api.example.invalid/jira/mcp?token=${MARKER}`},'rk-jira-2':{httpUrl:'https://api.example.invalid/jira/mcp'},'rk-bitbucket':{args:['.gigacode/mcp/bitbucket-mcp/dist/index.js'],env:{BITBUCKET_URL:`https://u:${MARKER}@bitbucket.example.invalid?token=${MARKER}`}},'rk-email':{args:['.gigacode/mcp/mcp-email/dist/index.js']}});
   clientSettings({'my-bitbucket':{command:'node',args:['C:/Work/personal/bitbucket-mcp/dist/index.js'],env:{BITBUCKET_URL:'https://bitbucket.example.invalid'}}});
-  write('mcp-list.txt',['✓ my-bitbucket: node C:/Work/personal/bitbucket-mcp/dist/index.js (stdio) - Connected'].join('\n'));
+  write('mcp-list.txt',['✓ rk-jira-2: https://api.example.invalid/jira/mcp (http) - Connected','✓ my-bitbucket: node C:/Work/personal/bitbucket-mcp/dist/index.js (stdio) - Connected'].join('\n'));
   const result=survey(tmp,{listFile:'mcp-list.txt',clientFile:CLIENT});
   assert.ok(!JSON.stringify(result).includes(MARKER),'значение из адреса секции попало в вывод сверки');
   const jira=service(result,'jira-sigma-alias');

@@ -55,9 +55,14 @@ function validateDefinition(cwd,name,stack=[],ruleChecks=[]){
  if(d.branchRule)ruleChecks.push({file,rule:`processes/${name}/${d.branchRule}`,line:fieldLine('branchRule')});
  checkArtifactFlow(model,metadata,step=>capture(()=>resultPorts(cwd,step.ref),step.ln),add);
  // Every terminating path must contain an action result; end itself is only a sentinel.
+ const routeSteps=new Map(model.steps.map(step=>[step.name,step]));
+ const visited=[new Set(),new Set()];
  function terminal(at,hasResult){
+  const states=visited[Number(hasResult)];
+  if(states.has(at))return;
+  states.add(at);
   if(at==='end'){if(!hasResult)add('Маршрут завершается без результата',fieldLine('entry'));return;}
-  const step=model.steps.find(s=>s.name===at);
+  const step=routeSteps.get(at);
   for(const target of step.kind==='branch'?step.targets:[step.next])terminal(target,hasResult||['action','process'].includes(step.kind));
  }
  terminal(model.entry,false);

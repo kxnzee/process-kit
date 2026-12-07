@@ -188,13 +188,22 @@ function dependencies(cwd,name,params={},mode='local',extras=[],overrides=params
 function resultPorts(cwd,name,stack=[]){
  if(stack.includes(name)||stack.length>=require('../config/config').loadMaster(cwd).execution.maxProcessDepth)throw new Error('Цикл подпроцессов');
  const model=processModel(fs.readFileSync(inside(cwd,`processes/${name}/PROCESS.md`),'utf8'));if(model.errors.length)throw new Error(model.errors.join('; '));
- const found=new Set();
- function visit(at,last,active=new Set()){
+ const found=new Set(),visited=new Map(),children=new Map();
+ const steps=new Map(model.steps.map(step=>[step.name,step]));
+ function visit(at,last){
   if(at==='end'){if(last)found.add(last);return;}
-  if(active.has(at))throw new Error('Цикл маршрута');const next=new Set([...active,at]),step=model.steps.find(s=>s.name===at);if(!step)throw new Error('Нет шага');
-  if(step.kind==='branch'){for(const target of step.targets)visit(target,last,next);return;}
-  if(step.kind==='process'){for(const port of resultPorts(cwd,step.ref,[...stack,name]))visit(step.next,step.artifact||port,next);return;}
-  if(step.kind==='action'){const meta=action(cwd,step.ref);visit(step.next,step.artifact||Object.keys(meta.produces)[0],next);}
+  if(!visited.has(at))visited.set(at,new Set());
+  const inputs=visited.get(at);
+  if(inputs.has(last))return;
+  inputs.add(last);
+  const step=steps.get(at);
+  if(step.kind==='branch'){for(const target of step.targets)visit(target,last);return;}
+  if(step.kind==='process'){
+   if(!children.has(step.ref))children.set(step.ref,resultPorts(cwd,step.ref,[...stack,name]));
+   for(const port of children.get(step.ref))visit(step.next,step.artifact||port);
+   return;
+  }
+  if(step.kind==='action'){const meta=action(cwd,step.ref);visit(step.next,step.artifact||Object.keys(meta.produces)[0]);}
  }
  visit(model.entry,null);return [...found];
 }

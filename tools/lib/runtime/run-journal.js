@@ -2,7 +2,7 @@
 'use strict';
 // Process controller: validates operations and persists transitions. Model/MCP execution stays in the harness.
 const fs=require('node:fs'),path=require('node:path'),crypto=require('node:crypto');
-const {runFolderUnique,validRunFolderName,validResultName,reservedRunResultName}=require('../core/paths');
+const {validRunFolderName,validResultName,reservedRunResultName}=require('../core/paths');
 const {processModel,NAME}=require('../entities/process-model');
 const {inside}=require('../core/safe-path');
 const {dependencies,action,stepParams,childParams,declaredParams}=require('../entities/process-dependencies');
@@ -56,11 +56,11 @@ function isolatedStep(state,name){
 // целостность журнал сверяет по .run/state.json, а не по stdout. Полный ответ — run с --full.
 function brief(command,response){
  if(!response||typeof response!=='object')return response;
- if(command==='start'){const {output,outputDir,summaryFile,startRequestFile,reused,state,connections,entities,readFiles,note}=response;
-  return {output,outputDir,summaryFile,startRequestFile,reused,state:{status:state?.status,next_step:state?.next_step,params:state?.params},connections,entities,readFiles,note};}
+ if(command==='start'){const {output,outputDir,summaryFile,startRequestFile,reused,state,connections,access,entities,readFiles,note}=response;
+  return {output,outputDir,summaryFile,startRequestFile,reused,state:{status:state?.status,next_step:state?.next_step,params:state?.params},connections,access,entities,readFiles,note};}
  if(!Object.hasOwn(response,'identity'))return response;
  const {identity,artifactHashes,recordedArtifacts,scopeParams,sourceDescription,title,updated,pending,stack,...rest}=response;
- return {...rest,pending:pending?{id:pending.id,step:pending.step,index:pending.index,params:pending.params}:pending,
+ return {...rest,pending:pending?{id:pending.id,step:pending.step,index:pending.index,params:pending.params,...(pending.operationId?{operationId:pending.operationId}:{})}:pending,
   stack:(stack||[]).map(frame=>({process:frame.process,call:frame.call,next:frame.next,alias:frame.alias||null})),
   note:'Полное состояние: .run/state.json этого прогона; ответ целиком — run с --full.'};
 }
@@ -75,7 +75,7 @@ function start(cwd,spec,environment={}){
    const dir=inside(cwd,`outputs/${output}/.run`),state=json(inside(dir,'state.json')),identity=state.identity;
    const input=path.relative(cwd,inside(dir,'inputs/input.md')),generatedInput=identity.params.input===input?input:null;
    const resolved=require('../entities/entities').manifest(cwd,identity.process,identity.params,identity.mode,identity.overrides,{generatedInput});
-   return {output,outputDir:path.dirname(dir),summaryFile:path.join(path.dirname(dir),'итог.md'),...(identity.startRequest?.requestFileHash?{startRequestFile:inside(dir,'start-request.json')}:{}),state,connections:resolved.connections,entities:resolved.entities,readFiles:resolved.readFiles,files:Object.keys(identity.files),note:'Повторный start вернул существующий запуск. Продолжайте через run next; новый запуск не создан.'};
+   return {output,outputDir:path.dirname(dir),summaryFile:path.join(path.dirname(dir),'итог.md'),...(identity.startRequest?.requestFileHash?{startRequestFile:inside(dir,'start-request.json')}:{}),state,connections:resolved.connections,access:accessBinding(cwd,identity.mode,resolved.connections?.connections),entities:resolved.entities,readFiles:resolved.readFiles,files:Object.keys(identity.files),note:'Повторный start вернул существующий запуск. Продолжайте через run next; новый запуск не создан.'};
   });
  return startNew(cwd,spec,environment);
 }
@@ -95,35 +95,38 @@ function startNew(cwd,spec,environment={},request={}){
  if(spec.definitionTest)authoring.verified(cwd,spec.process,model);
  const slug=(spec.mode==='demo'?'проба-':'')+(spec.slug||spec.process);
  validateRunInput(cwd,spec.process,model,params,{mode:spec.mode});
- const proposed=request.output?inside(cwd,'outputs/'+request.output):runFolderUnique(cwd,`${spec.date}_${slug}`);if(!proposed)throw new Error('Неверное/занятое имя output');const output=path.basename(proposed),dir=inside(cwd,`outputs/${output}/.run`);
- const generatedInput=spec.inputText!==undefined?path.relative(cwd,inside(dir,'inputs/input.md')):null;
- if(generatedInput){params.input=generatedInput;if(Object.hasOwn(overrides,'input'))overrides.input=generatedInput;}
- const dependencyOptions={generatedInput};
- const files=new Set([...dependencies(cwd,spec.process,params,spec.mode,spec.files||[],overrides,dependencyOptions),...(environment.files||[])]);
- if(spec.definitionTest&&spec.mode==='live')throw new Error('definitionTest допускает только local/demo без внешних изменений');
- if(!spec.definitionTest)require('../entities/process-release').assertPublishedTree(cwd,spec.process,params,spec.mode,overrides,[...files],dependencyOptions);
- const resolved=require('../entities/entities').manifest(cwd,spec.process,params,spec.mode,overrides,dependencyOptions),connections=resolved.connections;
- if(connections&&!connections.ready)throw new Error(connections.missing.map(item=>item.reason).join('; '));
- // Список подключений лежит в поле connections результата разрешения: без .connections здесь
- // оказывался объект, у него нет length, и привязка молча возвращала null на любом live-прогоне.
- const access=accessBinding(cwd,spec.mode,connections?.connections);
- if(spec.demoCase!==undefined){
-  demo.checkRoutes(cwd,model,demo.read(cwd,spec.process,spec.demoCase));
-  if(files.has(spec.demoCase))throw demo.error('demo-case-invalid','Передайте отдельный сценарий только в demoCase');
-  files.add(spec.demoCase);
- }
- const snapshots={};for(const file of files){if(!/^(processes|actions|context|adapters|config|docs|tools)\//.test(file)&&!(environment.files||[]).includes(file))throw new Error('Недопустимый файл снимка');snapshots[file]=fingerprint(file,fs.readFileSync(inside(cwd,file)));}
- if(generatedInput)snapshots[generatedInput]=hash(spec.inputText);
- const state={schemaVersion:2,revision:0,sourceDescription:spec.inputText!==undefined?'переданный текст пользователя':'локальные файлы и артефакты процесса',last_step:0,last_step_name:'',next_step:model.entry,status:'running',params,updated:now(),artifacts:{},artifactHashes:{},recordedArtifacts:{},published:{},pending:null,cursorProcess:spec.process,stack:[],scopeParams:structuredClone(params),title:String(spec.title||model.data.title||model.data.description||spec.process).replace(/[\r\n]/g,' '),identity:{runId:crypto.randomUUID(),environmentFiles:environment.files||[],definitionTest:spec.definitionTest===true,process:spec.process,mode:spec.mode,date:spec.date,extraFiles:spec.files||[],overrides,params:structuredClone(params),hashAlgorithm:'sha256',files:snapshots}};
- if(spec.demoCase!==undefined)state.identity.demoCase=spec.demoCase;
- state.identity.sourceRevision=require('../core/paths').gitRevision(cwd);
- if(request.identity)state.identity.startRequest=request.identity;
- const events=[{ts:now(),type:'started',process:spec.process,mode:spec.mode}];
- request.reserve?.(output,spec.date,{state,events});
- fs.mkdirSync(inside(cwd,'outputs'),{recursive:true});fs.mkdirSync(path.dirname(dir));fs.mkdirSync(dir);
- if(generatedInput){fs.mkdirSync(inside(dir,'inputs'));fs.writeFileSync(inside(dir,'inputs/input.md'),spec.inputText,{flag:'wx',mode:0o600});}
- if(request.identity)fs.writeFileSync(inside(dir,'start-request.json'),request.body,{flag:'wx',mode:0o600});
- storage.stage(dir,state,events);storage.restore(dir);project(cwd,output,state);storage.finish(dir);return {output,outputDir:path.dirname(dir),summaryFile:path.join(path.dirname(dir),'итог.md'),...(request.identity?{startRequestFile:inside(dir,'start-request.json')}:{}),state,connections,access,entities:resolved.entities,readFiles:resolved.readFiles,files:Object.keys(snapshots),note:'Используйте state.params как единственные эффективные параметры. Вы — исполнитель. Продолжайте через run next/execute до finish либо зафиксированного fail; preflight не завершает задачу.'};
+ return require('./start-requests').withOutput(cwd,`${spec.date}_${slug}`,request,(folder,reserve)=>{
+  const output=path.basename(folder),dir=inside(cwd,`outputs/${output}/.run`);
+  const generatedInput=spec.inputText!==undefined?path.relative(cwd,inside(dir,'inputs/input.md')):null;
+  if(generatedInput){params.input=generatedInput;if(Object.hasOwn(overrides,'input'))overrides.input=generatedInput;}
+  const dependencyOptions={generatedInput};
+  const files=new Set([...dependencies(cwd,spec.process,params,spec.mode,spec.files||[],overrides,dependencyOptions),...(environment.files||[])]);
+  if(spec.definitionTest&&spec.mode==='live')throw new Error('definitionTest допускает только local/demo без внешних изменений');
+  if(!spec.definitionTest)require('../entities/process-release').assertPublishedTree(cwd,spec.process,params,spec.mode,overrides,[...files],dependencyOptions);
+  const resolved=require('../entities/entities').manifest(cwd,spec.process,params,spec.mode,overrides,dependencyOptions),connections=resolved.connections;
+  if(connections&&!connections.ready)throw new Error(connections.missing.map(item=>item.reason).join('; '));
+  // Список подключений лежит в поле connections результата разрешения: без .connections здесь
+  // оказывался объект, у него нет length, и привязка молча возвращала null на любом live-прогоне.
+  const access=accessBinding(cwd,spec.mode,connections?.connections);
+  if(spec.demoCase!==undefined){
+   demo.checkRoutes(cwd,model,demo.read(cwd,spec.process,spec.demoCase));
+   if(files.has(spec.demoCase))throw demo.error('demo-case-invalid','Передайте отдельный сценарий только в demoCase');
+   files.add(spec.demoCase);
+  }
+  const snapshots={};for(const file of files){if(!/^(processes|actions|context|adapters|config|docs|tools)\//.test(file)&&!(environment.files||[]).includes(file))throw new Error('Недопустимый файл снимка');snapshots[file]=fingerprint(file,fs.readFileSync(inside(cwd,file)));}
+  if(generatedInput)snapshots[generatedInput]=hash(spec.inputText);
+  const state={schemaVersion:2,revision:0,sourceDescription:spec.inputText!==undefined?'переданный текст пользователя':'локальные файлы и артефакты процесса',last_step:0,last_step_name:'',next_step:model.entry,status:'running',params,updated:now(),artifacts:{},artifactHashes:{},recordedArtifacts:{},published:{},pending:null,cursorProcess:spec.process,stack:[],scopeParams:structuredClone(params),title:String(spec.title||model.data.title||model.data.description||spec.process).replace(/[\r\n]/g,' '),identity:{runId:crypto.randomUUID(),environmentFiles:environment.files||[],definitionTest:spec.definitionTest===true,process:spec.process,mode:spec.mode,date:spec.date,extraFiles:spec.files||[],overrides,params:structuredClone(params),hashAlgorithm:'sha256',files:snapshots}};
+  if(spec.demoCase!==undefined)state.identity.demoCase=spec.demoCase;
+  state.identity.sourceRevision=require('../core/paths').gitRevision(cwd);
+  if(request.identity)state.identity.startRequest=request.identity;
+  const events=[{ts:now(),type:'started',process:spec.process,mode:spec.mode}];
+  reserve(output,spec.date,{state,events});
+  fs.mkdirSync(inside(cwd,'outputs'),{recursive:true});fs.mkdirSync(folder);
+  fs.mkdirSync(dir);
+  if(generatedInput){fs.mkdirSync(inside(dir,'inputs'));fs.writeFileSync(inside(dir,'inputs/input.md'),spec.inputText,{flag:'wx',mode:0o600});}
+  if(request.identity)fs.writeFileSync(inside(dir,'start-request.json'),request.body,{flag:'wx',mode:0o600});
+  storage.stage(dir,state,events);storage.restore(dir);project(cwd,output,state);storage.finish(dir);return {output,outputDir:path.dirname(dir),summaryFile:path.join(path.dirname(dir),'итог.md'),...(request.identity?{startRequestFile:inside(dir,'start-request.json')}:{}),state,connections,access,entities:resolved.entities,readFiles:resolved.readFiles,files:Object.keys(snapshots),note:'Используйте state.params как единственные эффективные параметры. Вы — исполнитель. Продолжайте через run next/execute до finish либо зафиксированного fail; preflight не завершает задачу.'};
+ });
 }
 // Привязка имени к поднятому серверу — это ещё не доступ: доступ подтверждает чтение
 // идентичности, записанное в .run/access.json. Сетевой шаг до такой записи не начинается.
@@ -252,6 +255,18 @@ function operationLocked(cwd,command,spec,environment={}){
    return trust.request(state,spec.output,'external-action',{step:step.name,action:step.ref,adapter:{declaration:meta.adapter,connections},params});
   }
   function effectRequest(){return trust.request(state,spec.output,'external-effect',{step:state.pending.step,action:model.steps.find(s=>s.name===state.pending.step).ref,attemptId:state.pending.id,approvalRequestId:state.pending.approval?.requestId||null,...(state.pending.adapter?{adapter:state.pending.adapter}:{}),params:state.pending.params});}
+  function recordedApproval(request){
+   if(!conversationActs||!state.retryConsent||state.retryConsent.operationId!==trust.operationId(request,state.last_step+1))return null;
+   return {source:'recorded',requestId:request.id,originalRequestId:state.retryConsent.originalRequestId};
+  }
+  function approveAction(request){
+   if(!conversationActs)return trust.verify(environment,'approval',request,spec.approval,'approved');
+   if(spec.approval?.source!=='recorded')return trust.conversationApproval(request,spec.approval);
+   const recorded=recordedApproval(request);
+   if(!recorded||spec.approval.requestId!==recorded.requestId||spec.approval.originalRequestId!==recorded.originalRequestId)
+    throw new Error('Сохранённое согласие не относится к текущей операции');
+   return {verification:'conversation-recorded',outcome:'approved',requestId:request.id,originalRequestId:recorded.originalRequestId};
+  }
   const stepStatus=state.status==='failed'?'failed':state.status==='completed'?'completed':state.pending?(action(cwd,model.steps.find(s=>s.name===state.pending.step).ref).kind==='act'?'blocked':'running'):'pending';
   const responsePaths={stepStatus,outputDir:path.dirname(dir),summaryFile:path.join(path.dirname(dir),'итог.md'),resultFile:state.result?path.join(path.dirname(dir),state.result):null,...(state.identity.startRequest?.requestFileHash?{startRequestFile:inside(dir,'start-request.json')}:{} )};
   if(command==='next'||command==='recover'){
@@ -281,17 +296,18 @@ function operationLocked(cwd,command,spec,environment={}){
     const observed=conversationActs&&state.pending.approval?.verification==='conversation-recorded';
     return {...responsePaths,status:state.status,operation:'reconcile',action:step.ref,params:state.pending.params,
      readFiles:[`actions/${step.ref}/ACTION.md`],save:saveRequest(cwd,state,spec.output),effectRequest:effectRequest(),
-     verificationAvailable:typeof environment.verifyEffect==='function',attemptId:state.pending.id,
+     verificationAvailable:typeof environment.verifyEffect==='function',attemptId:state.pending.id,...(state.pending.operationId?{operationId:state.pending.operationId}:{}),
      spec:{output:spec.output,step:step.name,attemptId:state.pending.id},instruction:observed
-      ?'Используйте фактический ответ MCP или сверьте конкретную попытку через чтение. Вызовите save при applied или retry при достоверном not-applied с effect для текущего requestId. Пока исход неизвестен, сохраните попытку без повтора.'
+      ?'Продолжайте ту же попытку. Используйте ответ MCP или сверьте результат чтением. Если человек сам проверил исход, примите идентификатор записи или окончательного отказа для этой попытки с source=user. Сохраните applied через save, при достоверном not-applied допустим retry. Просьба продолжить разрешает сверку. При неизвестном исходе оставьте попытку открытой.'
       :'Проверьте исход конкретной попытки. Save требует проверенный adapter receipt applied, retry — проверенный not-applied. Пока исход неизвестен, повтор действия запрещён.'};
    }
    if(meta.kind==='act'){
-    const prepared=prepareAction(step,meta),approvalRequest=actionRequest(step,prepared);
-    return {...responsePaths,stepStatus:'blocked',status:state.status,operation:'approval-required',action:step.ref,
+    const prepared=prepareAction(step,meta),approvalRequest=actionRequest(step,prepared),recorded=recordedApproval(approvalRequest);
+    return {...responsePaths,stepStatus:recorded?'pending':'blocked',status:state.status,operation:'approval-required',action:step.ref,
      params:prepared,approvalRequest,verificationAvailable:typeof environment.verifyApproval==='function',
-     readFiles:[`actions/${step.ref}/ACTION.md`],spec:{output:spec.output,step:step.name},instruction:conversationActs
-      ?'Покажите пользователю подключение, цель и точное изменение. После явного согласия передайте в begin approval с source=conversation, текущим requestId и outcome=approved.'
+     readFiles:[`actions/${step.ref}/ACTION.md`],spec:{output:spec.output,step:step.name,...(recorded?{approval:recorded}:{})},instruction:recorded
+      ?'Для повтора той же операции используйте готовый spec в begin, пока поручение в силе. При отмене остановитесь.'
+      :conversationActs?'Если человек уже поручил это изменение с теми же целью, подключением и содержимым, сразу передайте в begin approval с source=conversation, текущим requestId и outcome=approved. Уточните только недостающее согласие. При отказе остановитесь.'
       :typeof environment.verifyApproval==='function'
        ?'До begin передайте проверенный adapter receipt для текущего approvalRequest.'
        :'Внешняя запись через CLI доступна в live. Для проверочного прогона используйте demoCase.'};
@@ -350,13 +366,19 @@ function operationLocked(cwd,command,spec,environment={}){
     if(reply.params&&!demo.matches(reply.params,params))throw demo.error('demo-params-mismatch','Параметры действия не совпадают со сценарием demo',{route:simulation.route});
    }
    const request=meta.kind==='act'&&!simulation?actionRequest(step,params):null;
-   const approval=request&&(conversationActs?trust.conversationApproval(request,spec.approval):trust.verify(environment,'approval',request,spec.approval,'approved'));
-   state.next_step=step.name;state.pending={id:crypto.randomUUID(),step:spec.step,process:state.cursorProcess,index:state.last_step+1,params,...(approval?{approval}:{}),...(conversationActs&&request?{adapter:request.adapter}:{}),...(simulation?{simulation}:{})};
-   event(dir,'step_started',{id:state.pending.id,step:spec.step,process:state.cursorProcess,index:state.pending.index,...(conversationActs&&approval?{approval}:{}),...(simulation?{simulation}:{})});
+   const approval=request&&approveAction(request);
+   const index=state.last_step+1;
+   state.next_step=step.name;state.pending={id:crypto.randomUUID(),step:spec.step,process:state.cursorProcess,index,params,...(approval?{approval}:{}),...(request?{adapter:request.adapter}:{}),...(request&&conversationActs?{operationId:trust.operationId(request,index)}:{}),...(simulation?{simulation}:{})};
+   delete state.retryConsent;
+   event(dir,'step_started',{id:state.pending.id,step:spec.step,process:state.cursorProcess,index:state.pending.index,...(approval?{approval}:{}),...(simulation?{simulation}:{})});
   }else if(command==='retry'){
    if(state.status!=='running'||!state.pending||spec.attemptId!==state.pending.id)throw new Error('Retry требует текущий attemptId');
    if(action(cwd,model.steps.find(s=>s.name===state.pending.step).ref).kind!=='act')throw new Error('Retry предназначен только для внешнего действия');
    const effect=confirmNotApplied();
+   if(conversationActs&&state.pending.operationId&&state.pending.approval?.verification==='conversation-recorded'){
+    const {operationId,approval}=state.pending;
+    state.retryConsent={operationId,originalRequestId:approval.originalRequestId||approval.requestId};
+   }
    event(dir,'step_retry_authorized',{id:state.pending.id,step:state.pending.step,effect});state.pending=null;
   }else if(command==='save'){
    if(state.status!=='running'||!state.pending||state.pending.step!==spec.step)throw new Error('Сначала begin этого шага');

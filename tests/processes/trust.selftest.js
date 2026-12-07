@@ -98,6 +98,29 @@ try{
   assert.deepEqual(state(output),before);assert.equal(trace(output),log);
  });
  const create=setupAct();
+ check('dialogue consent survives a confirmed retry of the same write',()=>{
+  const output=create(),environment={conversationActs:true};
+  const run=(command,spec={})=>journal.operation(tmp,command,{output,...spec},environment);
+  const first=run('next'),approval={source:'conversation',requestId:first.approvalRequest.id,outcome:'approved'};
+  const begun=run('begin',{...first.spec,approval}),pending=run('recover');
+  assert.equal(pending.operation,'reconcile');
+  assert.ok(begun.pending.operationId);
+  assert.equal(pending.operationId,begun.pending.operationId);
+  assert.throws(()=>run('retry',pending.spec),/фактический исход/);
+  assert.equal(run('recover').attemptId,begun.pending.id);
+  run('retry',{...pending.spec,effect:{source:'mcp',requestId:pending.effectRequest.id,outcome:'not-applied',reference:'fixture-final-rejection'}});
+  const retry=run('recover');
+  assert.equal(retry.spec.approval.originalRequestId,approval.requestId);
+  assert.throws(()=>run('begin',{...retry.spec,output:create()}),/Сохранённое согласие/);
+  assert.throws(()=>run('begin',{...retry.spec,approval}),/текущий approvalRequest/);
+  const again=run('begin',retry.spec),result=run('next');
+  assert.equal(again.pending.operationId,begun.pending.operationId);
+  assert.notEqual(again.pending.id,begun.pending.id);
+  run('save',{...again.save,content:{text:'receipt'},effect:{source:'user',requestId:result.effectRequest.id,outcome:'applied',reference:'DEMO-12'}});
+  assert.equal(run('finish',{resultName:'receipt.json'}).status,'completed');
+  const evidence=trace(output).trim().split('\n').map(JSON.parse).filter(event=>event.effect);
+  assert.deepEqual(evidence.map(event=>event.effect.verification),['agent-observed','user-reported']);
+ });
  check('external begin needs trusted approval bound to this run and exact payload',()=>{
   const output=create(),host=trusted(),card=journal.operation(tmp,'next',{output}),before=state(output);
   assert.equal(card.operation,'approval-required');assert.equal(card.verificationAvailable,false);
@@ -131,6 +154,9 @@ try{
   const reconcile=journal.operation(tmp,'next',{output},host.environment),notApplied=host.receipt(reconcile.effectRequest,'not-applied');
   journal.operation(tmp,'retry',{output,attemptId:first.pending.id,effect:notApplied},host.environment);
   const next=journal.operation(tmp,'next',{output},host.environment);
+  assert.deepEqual(reconcile.effectRequest.adapter,card.approvalRequest.adapter);
+  const started=trace(output).trim().split('\n').map(JSON.parse).find(event=>event.type==='step_started'&&event.id===first.pending.id);
+  assert.deepEqual(started.approval,first.pending.approval);
   assert.throws(()=>journal.operation(tmp,'begin',{...next.spec,approval:oldApproval},host.environment),/requestId/);
   const second=journal.operation(tmp,'begin',{...next.spec,approval:host.receipt(next.approvalRequest)},host.environment);assert.notEqual(second.pending.id,first.pending.id);
   assert.throws(()=>journal.operation(tmp,'retry',{output,attemptId:second.pending.id,effect:notApplied},host.environment),/requestId/);

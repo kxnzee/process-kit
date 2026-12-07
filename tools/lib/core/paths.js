@@ -52,9 +52,9 @@ function reservedRunResultName(name) {
   return /^итог\.md$/i.test(name)||/^\d{2}-/.test(name||'');
 }
 
-function runFolderUnique(base, name) {
+function runFolderUnique(base, name, reserved = () => false) {
   if (!validRunFolderName(name)) return null;
-  const taken = (candidate) => fs.existsSync(path.join(base, OUTPUTS_DIR, candidate));
+  const taken = (candidate) => fs.existsSync(path.join(base, OUTPUTS_DIR, candidate)) || reserved(candidate);
   if (!taken(name)) return path.join(base, OUTPUTS_DIR, name);
   for (let i = 2; i < 1000; i += 1) {
     const candidate = `${name}-${i}`;

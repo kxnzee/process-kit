@@ -11,6 +11,7 @@ function atomic(file,value){
  finally{fs.rmSync(tmp,{force:true});}
 }
 function lock(dir,recover=false,name='.journal.lock'){
+ const busy=()=>Object.assign(new Error('Журнал занят работающим процессом'),{code:'EBUSY'});
  const file=inside(dir,name),owner={pid:process.pid,host:os.hostname(),id:crypto.randomUUID()};
  const candidateFor=owner=>inside(dir,`${name}.${owner.pid}.${owner.id}.candidate`);
  // NTFS file IDs can exceed Number precision; distinct files must stay distinct.
@@ -54,7 +55,7 @@ function lock(dir,recover=false,name='.journal.lock'){
      // Only an observed path change proves this race; stable permission errors remain unknown.
      const changedLink=error.code==='EPERM'&&error.syscall==='link'&&error.path===file&&!same(current,entry);
      if(changedLink||['ENOENT','ENOTDIR','EISDIR'].includes(error.code)&&(!entry.isDirectory()||!same(current,entry))){
-      if(!claim())throw new Error('Журнал занят работающим процессом');
+      if(!claim())throw busy();
       acquired=true;
      }else{
       const fact=stat=>stat?{dev:String(stat.dev),ino:String(stat.ino),nlink:Number(stat.nlink),mode:Number(stat.mode),birthtimeMs:Number(stat.birthtimeMs),mtimeMs:Number(stat.mtimeMs)}:null;
@@ -63,11 +64,11 @@ function lock(dir,recover=false,name='.journal.lock'){
     }
     if(!acquired){
      if(!previous||previous.host!==os.hostname()||!Number.isInteger(previous.pid)||previous.pid<=0)throw new Error('Нельзя проверить владельца lock на этом компьютере');
-     try{process.kill(previous.pid,0);throw new Error('Журнал занят работающим процессом');}catch(error){if(error.code!=='ESRCH')throw error;}
+     try{process.kill(previous.pid,0);throw busy();}catch(error){if(error.code!=='ESRCH')throw error;}
      if(entry.isDirectory()){
       // Legacy locks remain recoverable only after their local owner is proven dead.
       const latest=statFile(file,{throwIfNoEntry:false});
-      if(!same(latest,entry)||!sameOwner(readOwner(latest),previous))throw new Error('Журнал занят работающим процессом');
+      if(!same(latest,entry)||!sameOwner(readOwner(latest),previous))throw busy();
       const stale=file+'.'+crypto.randomUUID()+'.stale';fs.renameSync(file,stale);fs.rmSync(stale,{recursive:true,force:true});
      }else{
       // A crash immediately after link may leave its candidate hard link. Remove only
@@ -75,12 +76,12 @@ function lock(dir,recover=false,name='.journal.lock'){
       const anchor=candidateFor(owner);
       try{fs.linkSync(file,anchor);}catch(error){
        if(error.code!=='ENOENT')throw error;
-       if(!claim())throw new Error('Журнал занят работающим процессом');
+       if(!claim())throw busy();
        acquired=true;
       }
       if(!acquired)try{
        const anchored=statFile(anchor),captured=JSON.parse(fs.readFileSync(anchor,'utf8'));
-       if(!same(anchored,entry)||!sameOwner(captured,previous))throw new Error('Журнал занят работающим процессом');
+       if(!same(anchored,entry)||!sameOwner(captured,previous))throw busy();
        // Same rename-before-delete rule as release: an unlink here would freeze the
        // reusable path while the reader handle is still open.
        const trash=file+'.'+crypto.randomUUID()+'.released';
@@ -94,7 +95,7 @@ function lock(dir,recover=false,name='.journal.lock'){
     }
    }
    // A normal writer can acquire during recovery; never remove its newly published lock.
-   if(!acquired&&!claim())throw new Error('Журнал занят работающим процессом');
+   if(!acquired&&!claim())throw busy();
   }finally{releaseGuard();}
  }
  return ()=>{

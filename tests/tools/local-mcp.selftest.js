@@ -57,4 +57,18 @@ const {check:inspect}=require('../../tools/lib/integrations/local-mcp-check');
   assert.match(result.hints.join(' '),/--secrets <файл>/);
   assert.match(result.hints.join(' '),/mcp-approval\.md/);
  });
+ const catalog=JSON.parse(ctx.fs.readFileSync(ctx.path.join(ctx.source,'config/master/config.json'),'utf8'));
+ const settings=Object.fromEntries(Object.values(catalog.mcpServersAlias).map(({defaultServer})=>[defaultServer,{httpUrl:'https://demo.invalid/'+defaultServer}]));
+ delete settings['rk-jira'];
+ write('config/master/config.json',JSON.stringify(catalog));
+ write('.gigacode/settings.json',JSON.stringify({mcpServers:settings}));
+ write('config/my/config.json',JSON.stringify({schemaVersion:2,teamId:null,profile:{name:'Demo',email:'demo@example.invalid'},storage:{mode:'local'},mcpNames:{'jira-sigma-alias':'alternate'}}));
+ for(const [clientState,status] of [['Connected','completed'],['Disconnected','blocked']]){
+  write('listing.txt','✓ alternate: https://demo.invalid/rk-jira (http) - '+clientState);
+  const selected=await inspect(tmp,{listFile:'listing.txt'});
+  assert.equal(selected.status,status);
+  assert.ok(selected.servers.some(server=>server.name==='alternate'));
+  assert.ok(!selected.servers.some(server=>server.name==='rk-jira'));
+  assert.equal(selected.lifted.ready,status==='completed'?1:0);
+ }
  }finally{ctx.close();}})().catch(error=>{console.error(error);process.exitCode=1;});

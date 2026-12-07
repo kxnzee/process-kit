@@ -6,6 +6,7 @@ const controller=require('../runtime/run-journal'),{root}=require('../core/paths
 const commands=['start','next','choose','recover','retry','execute','enter','leave','begin','save','finish','fail','publish','diagnose'];
 function environment(mode){
  return {
+  conversationActs:true,
   files:['tools/lib/integrations/gigacode-run.js',...(mode==='live'?['.gigacode/settings.json']:[])],
   fingerprint(file,body){
    // Permissions may grow after user consent; connection/server settings must stay unchanged.
@@ -15,7 +16,6 @@ function environment(mode){
  };
 }
 function run(cwd,command,spec){
- let live=false;
  if(!commands.includes(command))throw new Error('Неизвестная операция run');
  if(!spec||typeof spec!=='object'||Array.isArray(spec))throw new Error('Нужен объект spec');
  if(command!=='start'){
@@ -28,10 +28,7 @@ function run(cwd,command,spec){
   require('../entities/process-facts').assertDiagnosticAccess(cwd,spec.output);
   return require('../runtime/diagnostics').report(cwd,spec.output);
  }
- const access=state=>{
-  require('../entities/process-facts').assertAccess(cwd,state.identity.process,state.identity.params,state.identity.extraFiles);
-  live=state.identity.mode==='live'&&!state.identity.definitionTest;
- };
+ const access=state=>require('../entities/process-facts').assertAccess(cwd,state.identity.process,state.identity.params,state.identity.extraFiles);
  if(command==='start')require('../entities/process-facts').assertAccess(cwd,spec.process,{...spec.params,...spec.explicitParams},spec.files);
  else {
   const {inside}=require('../core/safe-path'),dir=inside(cwd,`outputs/${spec.output}/.run`);
@@ -44,15 +41,7 @@ function run(cwd,command,spec){
  const options=environment(spec.mode);
  if(command==='start')return controller.start(cwd,spec,options);
  if(command==='execute')return controller.execute(cwd,spec,options);
- const host=require('./act-host');
- const lookup=live?host.installed():null;
- const channel=lookup?host.channel(lookup,spec):null;
- if(channel)Object.assign(options,channel.environment);
- const result=controller.operation(cwd,command,spec,options);
- if(command!=='next'&&command!=='recover')return result;
- if(channel)return channel.card(result);
- if(live&&['approval-required','reconcile'].includes(result.operation))return {...result,recovery:{code:'act-channel-unavailable'},instruction:'Канал подтверждения недоступен. Сообщите, какой шаг ожидает подтверждения, и покажите готовый отчёт. Сохраните Run для продолжения через recover.'};
- return result;
+ return controller.operation(cwd,command,spec,options);
 }
 module.exports={run};
 if(require.main===module){try{

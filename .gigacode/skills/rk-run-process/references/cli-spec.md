@@ -16,7 +16,7 @@ node tools/kit.js run finish --output <output> --result-name письмо.md
 `slug` либо явный `output`. Для уже начатой попытки передай `--attempt-id` из
 карточки. По умолчанию ответ компактный; `--full` возвращает полный снимок.
 
-Сложный spec для start/save/choose передавай через stdin: `node tools/kit.js run <операция> --stdin`.
+Сложный spec для start, choose и внешних шагов передавай через stdin: `node tools/kit.js run <операция> --stdin`.
 Запускай процесс с аргументами и `input: JSON.stringify(spec)` через Node.js
 `execFileSync`, без shell-склейки пользовательского текста; JSON-файл при этом не нужен.
 Если инструмент не поддерживает stdin, совместим прежний вызов `run <операция> <spec.json>`.
@@ -32,15 +32,15 @@ JSON-строка на месте пути не принимается. Посл
 | next | output | Получить проверенную карточку следующего шага без выполнения. |
 | choose | output, step текущей развилки, target; decision для model/user; для user — смысл явного ответа человека, approval: {source: adapter, requestId, proof} необязателен | Зафиксировать разрешённую ветку; поддерживает цепочки развилок. Затем next. |
 | recover | output | Завершить прерванную запись и получить следующую карточку без повтора внешнего действия. |
-| retry | output, attemptId, effect: {source: adapter, requestId, proof} | VerifyEffect должен подтвердить not-applied; новый begin требует нового approval. |
+| retry | output, attemptId, effect: {source: mcp, requestId, outcome: not-applied, reference} | Только после окончательного подтверждения от провайдера. Новый begin требует approval текущей карточки. |
 | execute | output, step; attemptId для уже начатой попытки | Выполнить объявленную локальную функцию и сохранить результат. Не вызывает MCP и не выполняет act. |
-| begin | output, step; для act approval: {source: adapter, requestId, proof} | Только текущий узел после choose. Результат содержит pending.params и attemptId. |
-| save | output, step, attemptId, artifact, extension: json/md/txt, content, next; для act effect: {source: adapter, requestId, proof}, проверенный verifyEffect с applied | После действия: artifact и next ровно из шага, JSON content — объект, текст — строка. |
+| begin | output, step; для live act approval: {source: conversation, requestId, outcome: approved} | Только текущий узел после choose. Результат содержит pending.params и attemptId. |
+| save | output, step, attemptId, artifact, extension: json/md/txt, content, next; для live act effect: {source: mcp, requestId, outcome: applied, reference} | После действия: artifact и next ровно из шага, JSON content — объект, текст — строка. |
 | enter | output, step | Для узла процесс:, step — узел родителя, не имя ребёнка. |
 | leave | output | После end ребёнка; возвращает параметры и продолжение родителя. |
 | finish | output, resultName; необязательный summary | После конца корневого маршрута без pending и без stack. |
 | publish | output, artifact, name | После finish, только если рядом с главным результатом нужен ещё один артефакт прогона: отчёт при черновике письма. |
-| fail | output, reason; для pending act effect: {source: adapter, requestId, proof} с verified not-applied | При остановке: безопасная причина без секретов. |
+| fail | output, reason; для pending live act effect: {source: mcp, requestId, outcome: not-applied, reference} | При остановке: безопасная причина без секретов. |
 | diagnose | output | По процедуре rk-diagnose после передачи точного output и безопасных фактов; не повторяет процесс. |
 
 Start возвращает state.params, entities, connections, readFiles (точки входа);
@@ -68,7 +68,10 @@ delegation:"agent" и требование передать шаг отдель�
 определения. Период фикстуры берётся из fixture.result.meta.window; данные другого
 процесса или готовые ответы тестов не использовать. Для live нужны доступные средства
 чтения; для шагов с подключением также нужны connections и доступный MCP. Для act
-требуется разрешение на конкретное внешнее изменение.
+требуется разрешение на конкретное внешнее изменение. В approval используй
+approvalRequest.id, в effect — effectRequest.id из текущей карточки. Reference
+содержит короткий идентификатор ответа или записи у провайдера, без полного ответа,
+URL и секретов. При неизвестном исходе оставь pending и продолжи сверку через recover.
 
 Пример пары begin/save для первого шага учебного процесса:
 

@@ -1,5 +1,5 @@
 'use strict';
-// Trust boundary only: the embedding integration verifies receipts. No approval UI, store or agent loop.
+// Request binding for dialogue and MCP observations, and receipt verification for embedded callers.
 const {hash}=require('./run-storage');
 function canonical(value){
  if(Array.isArray(value))return value.map(canonical);
@@ -21,4 +21,15 @@ function verify(environment,kind,challenge,receipt,outcome){
  if(!result||typeof result.then==='function'||result.requestId!==challenge.id||result.outcome!==outcome||typeof result.authority!=='string'||!result.authority.trim()||typeof result.reference!=='string'||!result.reference.trim())throw new Error('Доверенная интеграция не подтвердила требуемый исход для текущего запроса');
  return {verification:'adapter-verified',requestId:challenge.id,outcome,authority:result.authority,reference:result.reference,receiptHash:hash(JSON.stringify(canonical(receipt.proof)))};
 }
-module.exports={request,verify};
+function conversationApproval(challenge,approval){
+ if(approval?.source!=='conversation'||approval.requestId!==challenge.id||approval.outcome!=='approved')
+  throw new Error('Для записи нужно явное согласие из диалога на текущий approvalRequest');
+ return {verification:'conversation-recorded',requestId:challenge.id,outcome:'approved'};
+}
+function observedEffect(challenge,effect,outcome){
+ if(effect?.source!=='mcp'||effect.requestId!==challenge.id||effect.outcome!==outcome||
+    typeof effect.reference!=='string'||!effect.reference.trim()||/[\x00-\x1f\x7f]/.test(effect.reference))
+  throw new Error('Нужно однозначное подтверждение MCP '+outcome+' для текущей попытки');
+ return {verification:'agent-observed',requestId:challenge.id,outcome,reference:effect.reference.trim()};
+}
+module.exports={request,verify,conversationApproval,observedEffect};

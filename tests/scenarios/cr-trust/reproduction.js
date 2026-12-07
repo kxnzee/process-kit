@@ -19,13 +19,9 @@ const read = file => JSON.parse(fs.readFileSync(file, 'utf8'));
 function git(cwd, ...args) {
   return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
 }
-let ledger;
 function cli(args, spec) {
-  const env = { ...process.env, NODE_OPTIONS: '--require=' + JSON.stringify(path.join(__dirname, 'host-preload.js')) };
-  delete env.RK_TEST_LEDGER;
-  if (ledger) env.RK_TEST_LEDGER = ledger;
   const result = spawnSync(process.execPath, ['tools/kit.js', ...args], {
-    cwd: tmp, env, encoding: 'utf8', input: JSON.stringify(spec), timeout: 30000
+    cwd: tmp, encoding: 'utf8', input: JSON.stringify(spec), timeout: 30000
   });
   if (result.error) throw result.error;
   if (result.status !== 0) throw new Error(result.stderr || result.stdout || 'CLI failed');
@@ -47,7 +43,7 @@ function prepare() {
   fs.copyFileSync(path.join(tmp, 'actions/example/contracts/result.json'), path.join(dir, 'contracts/result.json'));
   write(`actions/${actionName}/ACTION.md`, `---
 name: ${actionName}
-description: Записать синтетический комментарий CR в тесте канала доверия
+description: Записать синтетический комментарий CR для проверки согласия и восстановления
 kind: act
 adapter: none
 consumes:
@@ -150,69 +146,100 @@ function reconciliation(outcome) {
   assert.deepEqual(read(ledger), [{ attemptId: current.attemptId, issue, text: first.params.text }]);
 }
 
-// The public CLI obtains every decision from a separate process, including after a lost response.
-function connected(outcome) {
+function conversationApproval(card) {
+  return { source: 'conversation', requestId: card.approvalRequest.id, outcome: 'approved' };
+}
+
+function mcpEffect(card, outcome, reference) {
+  return { source: 'mcp', requestId: card.effectRequest.id, outcome, reference };
+}
+
+function reconcileThroughCli(outcome) {
   const output = start('live');
   review(output, 'apply-outcome');
-  const before = next(output);
-  const grant = { runId: state(output).identity.runId, text: before.params.text,
-    consent: 'approved', effects: {} };
-  ledger = path.join(tmp, 'host-' + grant.runId + '.json');
-  const update = () => fs.writeFileSync(ledger, JSON.stringify(grant));
+  const gate = next(output);
+  const grant = conversationApproval(gate);
+  const runId = state(output).identity.runId;
+  assert.equal(gate.operation, 'approval-required');
+  assert.match(gate.params.text, /CRTEST-42/);
+  assert.throws(() => run('begin', gate.spec), /явное согласие/);
+  assert.throws(() => run('begin', { ...gate.spec, approval: { ...grant, outcome: 'denied' } }), /явное согласие/);
+  assert.throws(() => run('begin', { ...gate.spec, confirmed: true }), /confirmed/);
+  assert.throws(() => run('begin', { ...gate.spec, approval: 'Да' }), /явное согласие/);
+  assert.equal(state(output).pending, null);
+
+  const otherOutput = start('live');
+  review(otherOutput, 'apply-outcome');
+  const otherGate = next(otherOutput);
+  assert.throws(() => run('begin', { ...otherGate.spec, approval: grant }), /явное согласие/);
+  assert.equal(state(otherOutput).pending, null);
+
+  const first = run('begin', { ...gate.spec, approval: grant }).pending;
+  const active = state(output);
+  assert.equal(first.approval.verification, 'conversation-recorded');
+  assert.deepEqual(first.params, gate.approvalRequest.params);
+  assert.throws(() => run('begin', { ...gate.spec, approval: grant }), /текущего шага/);
+  const calls = [];
+  const comments = new Map();
+  function post(pending, delivered) {
+    calls.push(pending.id);
+    if (delivered) comments.set(pending.id, { id: 'comment-1', text: pending.params.text });
+  }
+  post(first, outcome === 'applied');
+
+  let card = run('recover', { output });
+  assert.equal(card.operation, 'reconcile');
+  assert.equal(card.attemptId, first.id);
+  assert.equal(card.effectRequest.runId, runId);
+  assert.deepEqual(card.effectRequest.adapter, gate.approvalRequest.adapter);
+  assert.equal(read(card.previousArtifactFile).text, gate.params.text);
+  const traceFile = path.join(tmp, 'outputs', output, '.run/trace.jsonl');
+  const originalTrace = fs.readFileSync(traceFile, 'utf8');
+  assert.throws(() => run('retry', card.spec), /подтверждение MCP/);
+  assert.throws(() => run('retry', { ...card.spec, effect: mcpEffect(card, 'unknown', 'timeout') }), /подтверждение MCP/);
+  assert.throws(() => run('fail', { output, reason: 'Исход неизвестен' }), /подтверждение MCP/);
+  assert.throws(() => run('save', { ...card.save, content: { text: issue } }), /подтверждение MCP/);
+  assert.deepEqual(state(output), active);
+  assert.equal(fs.readFileSync(traceFile, 'utf8'), originalTrace);
+
+  if (outcome === 'not-applied') {
+    assert.equal(comments.has(card.attemptId), false);
+    const notApplied = mcpEffect(card, 'not-applied', 'mock-jira/definitive-rejection');
+    run('retry', { ...card.spec, effect: notApplied });
+    const retryGate = next(output);
+    assert.throws(() => run('begin', { ...retryGate.spec, approval: grant }), /явное согласие/);
+    const second = run('begin', { ...retryGate.spec, approval: conversationApproval(retryGate) }).pending;
+    assert.notEqual(first.id, second.id);
+    post(second, true);
+    card = run('recover', { output });
+    assert.equal(card.attemptId, second.id);
+    assert.throws(() => run('retry', { ...card.spec, effect: notApplied }), /подтверждение MCP/);
+  }
+
+  const comment = comments.get(card.attemptId);
+  assert.match(comment.text, /CRTEST-42/);
+  const effect = mcpEffect(card, 'applied', 'mock-jira/' + comment.id);
+  const content = { text: issue + '/' + comment.id };
+  assert.throws(() => run('save', { ...card.save, content, effect: { ...effect, requestId: gate.approvalRequest.id } }), /подтверждение MCP/);
+  const runtime = 'tools/lib/integrations/gigacode-run.js';
+  const originalRuntime = fs.readFileSync(path.join(tmp, runtime));
+  const pendingBeforeUpgrade = state(output);
   try {
-    update();
-    if (outcome === 'not-applied') {
-      grant.consent = 'consent-required'; update();
-      assert.equal(next(output).recovery.code, 'act-consent-required');
-      grant.consent = 'approved'; update();
-      const card = next(output);
-      assert.equal(card.operation, 'begin');
-      grant.consent = 'denied'; update();
-      assert.equal(next(output).recovery.code, 'act-denied');
-      assert.throws(() => run('begin', card.spec), /не подтвердила/);
-      assert.equal(state(output).pending, null);
-      grant.consent = 'approved'; update();
-    }
-    const first = run('begin', next(output).spec).pending;
-    const active = state(output);
-    const calls = [first.id];
-    const comments = [];
-    const content = { text: 'CRTEST-42/comment-1' };
-    if (outcome === 'applied') comments.push(first.id);
-    // Empty search and connection loss both leave the result unknown.
-    for (const flags of [{ offline: true }, { invalid: true }, {}]) {
-      Object.assign(grant, { offline: false, invalid: false }, flags); update();
-      const pending = run('recover', { output });
-      assert.equal(pending.operation, 'reconcile');
-      assert.equal(pending.attemptId, first.id);
-      assert.equal(read(pending.previousArtifactFile).text, grant.text);
-      assert.deepEqual(state(output), active);
-    }
-    grant.effects[first.id] = { outcome, content }; update();
-    let result = next(output);
-    if (outcome === 'not-applied') {
-      assert.equal(result.operation, 'retry');
-      delete grant.effects[first.id]; update();
-      assert.throws(() => run('retry', result.spec), /не подтвердила/);
-      assert.equal(state(output).pending.id, first.id);
-      grant.effects[first.id] = { outcome }; update();
-      run('retry', next(output).spec);
-      const second = run('begin', next(output).spec).pending;
-      assert.notEqual(first.id, second.id);
-      calls.push(second.id);
-      comments.push(second.id);
-      grant.effects[second.id] = { outcome: 'applied', content }; update();
-      result = run('recover', { output });
-    }
-    assert.equal(result.operation, 'save');
-    assert.throws(() => run('save', { ...result.spec, content: { text: 'wrong' } }), /не подтвердила/);
-    run('save', result.spec);
-    finish(output);
-    assert.equal(state(output).identity.runId, grant.runId);
-    assert.deepEqual(read(path.join(tmp, 'outputs', output, 'result.json')), content);
-    assert.equal(calls.length, outcome === 'applied' ? 1 : 2);
-    assert.deepEqual(comments, [result.spec.attemptId]);
-  } finally { ledger = undefined; }
+    write(runtime, Buffer.concat([originalRuntime, Buffer.from('\n// simulate an update\n')]));
+    assert.throws(() => run('recover', { output }), /Изменён вход: .*совместимую копию/);
+    assert.deepEqual(state(output), pendingBeforeUpgrade);
+  } finally { write(runtime, originalRuntime); }
+  assert.equal(run('recover', { output }).attemptId, card.attemptId);
+  run('save', { ...card.save, content, effect });
+  finish(output);
+  assert.equal(state(output).identity.runId, runId);
+  assert.deepEqual(read(path.join(tmp, 'outputs', output, 'result.json')), content);
+  assert.equal(calls.length, outcome === 'applied' ? 1 : 2);
+  assert.deepEqual([...comments.keys()], [card.spec.attemptId]);
+  const trace = fs.readFileSync(traceFile, 'utf8').trim().split('\n').map(JSON.parse);
+  const completed = trace.find(row => row.type === 'step_completed' && row.id === card.attemptId);
+  assert.equal(completed.effect.verification, 'agent-observed');
+  assert.equal(completed.effect.reference, effect.reference);
 }
 
 function ownership() {
@@ -281,21 +308,17 @@ try {
 
   assert.throws(() => start('live', { demoCase }), /demoCase доступен только/);
   const live = start('live');
-  review(live, 'apply-outcome');
-  const liveCard = next(live);
-  assert.equal(liveCard.operation, 'approval-required');
-  assert.equal(liveCard.verificationAvailable, false);
-  assert.throws(() => run('begin', { ...liveCard.spec, approval: 'Да, запиши в CRTEST-42' }), /verifyApproval/);
-  assert.equal(run('recover', { output: live }).operation, 'approval-required');
+  review(live, 'end');
+  finish(live);
   assert.equal(state(live).pending, null);
-  console.log('PASS 3 — published admits live; the report and user choice survive; the CLI still lacks verifyApproval');
+  console.log('PASS 3 — published report-only live run completes without a write');
   reconciliation('applied');
   console.log('PASS 4 — lost response after write: unknown preserves attempt, applied finishes with one comment');
   reconciliation('not-applied');
   console.log('PASS 5 — confirmed absence permits a fresh attempt, one comment, same Run');
   ownership();
   console.log('PASS 6 — check reports inherited tools/ and docs/ edits on the personal branch');
-  connected('applied');
-  connected('not-applied');
-  console.log('PASS 7–8 — public CLI uses the host, preserves unknown outcomes and reconciles without a human');
+  reconcileThroughCli('applied');
+  reconcileThroughCli('not-applied');
+  console.log('PASS 7–8 — public CLI binds dialogue consent and MCP results, blocks duplicates and preserves pending on upgrade');
 } finally { ctx.close(); }

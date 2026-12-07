@@ -247,14 +247,14 @@ function ruleLevels() {
   if (localBase !== null) {
     if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(localBase) ||
         git(['merge-base', '--is-ancestor', localBase, 'HEAD'], ROOT) === null) {
-      E('уровни', null, 0, 'локальное основание ветки недоступно или не входит в её историю'); return;
+      E('уровни', null, 0, 'сохранённое основание ветки недоступно или не входит в её историю'); return;
     }
     const files = treeSet(localBase);
-    if (!files) { E('уровни', null, 0, 'не удалось прочитать локальное основание ветки'); return; }
+    if (!files) { E('уровни', null, 0, 'не удалось прочитать сохранённое основание ветки'); return; }
     for (const file of files) inherited.set(file, localBase);
   }
   const master = treeSet('origin/master');
-  if (!master && localBase === null) { W('уровни', null, 0, 'нет origin/master: какие файлы общие, неизвестно — проверка префиксов пропущена'); return; }
+  if (!master && localBase === null) { W('уровни', null, 0, 'нет origin/master и сохранённого основания ветки: владение файлами не проверено'); return; }
   const teamSet = team ? treeSet(`origin/team-${team}`) : null;
 
   // Incorporate upstream changes only after they have reached this checkout.
@@ -295,7 +295,17 @@ function ruleLevels() {
     if(!sameMode||actual!==expected&&!localClientSettings)E('уровни',file,0,'унаследованный файл изменён или удалён; создайте свой вариант с префиксом');
   }
 
-  const inheritedPaths = localBase === null ? [...master, ...(teamSet || [])] : [...inherited.keys()];
+  const upstreamPaths = new Set([...(master || []), ...(isMine && teamSet ? teamSet : [])]);
+  const copiedPaths = [];
+  for (const rel of upstreamPaths) {
+    if (inherited.has(rel)) continue;
+    const file = path.join(ROOT, rel);
+    if (!fs.lstatSync(file, { throwIfNoEntry: false })) continue;
+    E('уровни', file, 0, 'общий или командный файл перенесён без исходного коммита; включите его через обновление ветки');
+    copiedPaths.push(rel);
+  }
+
+  const inheritedPaths = localBase === null ? [...master, ...(teamSet || [])] : [...inherited.keys(), ...copiedPaths];
   for (const it of levelItems()) {
     if (inheritedPaths.some(p => p === it.rel || p.startsWith(it.rel + '/'))) continue;
     const file = path.join(ROOT, it.rel);

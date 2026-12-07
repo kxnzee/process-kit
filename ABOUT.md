@@ -383,6 +383,7 @@ git push origin v0.2.0
 ```bash
 git checkout master && git pull
 git checkout -b team-<команда> --no-track origin/master
+git config --local branch.team-<команда>.rockitBase "$(git rev-parse HEAD)"
 mkdir -p context
 # файлы с префиксом team-<команда>-…; config/team/config.json из config/team/EXAMPLE.json
 git push -u origin team-<команда>
@@ -394,12 +395,14 @@ force push и удаления. Как это выглядит в Bitbucket — 
 ## Личная ветка
 
 При выборе текущей версии используйте исходный HEAD без переключения на другую ветку.
-Если только что создали команду, возьмите её коммит с настройками. Для новой my от локальной
-основы запишите `git config --local branch.my.rockitBase <SHA>`.
+Если только что создали команду, возьмите её коммит с настройками. Для любой новой my запишите
+точный SHA основания через `git config --local branch.my.rockitBase <SHA>`.
+Выбор опубликованного тега описан в [настройке личной копии](.gigacode/skills/rk-init/references/create-personal.md#4-личная-копия-и-защита).
 
 ```bash
 git checkout team-<команда>          # или master, если команды нет
 git checkout -b my --no-track
+git config --local branch.my.rockitBase "$(git rev-parse HEAD)"
 git branch --unset-upstream
 git config branch.my.pushRemote no_push
 ```

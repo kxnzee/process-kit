@@ -56,6 +56,51 @@ try{
   git('switch','my');
  });
 
+ check('level checks reject copied upstream files and protect a recorded base offline',()=>{
+  const repo=fixture({copy:false}),{spawnSync}=require('node:child_process');
+  try{
+   const fixtureGit=(...args)=>execFileSync('git',args,{cwd:repo.tmp,encoding:'utf8',stdio:['ignore','pipe','pipe']}).trim();
+   const commit=message=>fixtureGit('-c','user.name=Fixture','-c','user.email=fixture@example.invalid','-c','commit.gpgSign=false','commit','-m',message);
+   const levels=()=>{
+    const result=spawnSync(process.execPath,[path.join(__dirname,'../../tools/kit.js'),
+     'check','--root',repo.tmp,'--only','levels','--json'],{encoding:'utf8'});
+    assert.ok([0,1].includes(result.status),result.stderr);
+    return JSON.parse(result.stdout).issues.filter(issue=>issue.level==='E');
+   };
+   fixtureGit('init','-b','master');
+   repo.write('docs/shared.md','Base document\n');
+   fixtureGit('add','--','docs/shared.md');commit('Base');
+   const base=fixtureGit('rev-parse','HEAD');
+   const upstream=['docs/upstream.md','tools/upstream.js'];
+   upstream.forEach(file=>repo.write(file,'Upstream file\n'));
+   fixtureGit('add','--',...upstream);commit('Shared files');
+   fixtureGit('update-ref','refs/remotes/origin/master','HEAD');
+   fixtureGit('switch','-c','my',base);
+   fixtureGit('config','branch.my.rockitBase',base);
+   assert.deepEqual(levels(),[]);
+
+   upstream.forEach(file=>repo.write(file,'Copied and edited locally\n'));
+   const copied=levels();
+   assert.deepEqual(copied.map(issue=>issue.file).sort(),upstream);
+   assert.ok(copied.every(issue=>issue.msg.includes('без исходного коммита')));
+
+   upstream.forEach(file=>fs.unlinkSync(path.join(repo.tmp,file)));
+   fixtureGit('merge','--ff-only','origin/master');
+   assert.deepEqual(levels(),[]);
+   repo.write('tools/upstream.js','Edited after merge\n');
+   const merged=levels();
+   assert.deepEqual(merged.map(issue=>issue.file),['tools/upstream.js']);
+   assert.match(merged[0].msg,/унаследованный файл изменён/);
+
+   fixtureGit('restore','--','tools/upstream.js');
+   fixtureGit('update-ref','-d','refs/remotes/origin/master');
+   repo.write('docs/shared.md','Edited offline\n');
+   const offline=levels();
+   assert.deepEqual(offline.map(issue=>issue.file),['docs/shared.md']);
+   assert.match(offline[0].msg,/унаследованный файл изменён/);
+  }finally{repo.close();}
+ });
+
  check('Git permits another local clone with its own my without creating a global user registry',()=>{
   const other=fixture({copy:false});
   try{

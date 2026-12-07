@@ -5,10 +5,11 @@ const path = require('node:path');
 const { digest, within, projectDirectory } = require('./storage.cjs');
 
 const PERIOD_DAYS = 30;
-const MAX_FILES = 20;
+const MAX_FILES = 60;
 const MAX_FILE_BYTES = 8 * 1024 * 1024;
-const MAX_MESSAGES = 24;
+const MAX_CONVERSATIONS = 30;
 const MAX_PER_CONVERSATION = 6;
+const MAX_CHARS_PER_CONVERSATION = 1200;
 const BUILTIN_CONTEXT = /<qwen:(user-prompt-submit-context|session-start-context)\b[^>]*>[\s\S]*?<\/qwen:\1>/gi;
 
 function messageText(record) {
@@ -29,7 +30,8 @@ function messageText(record) {
     [original] = authoredParts;
   }
   const text = original.replace(BUILTIN_CONTEXT, '').trim();
-  if (text.length > 700 || /(?:\/|:)(?:rk-)?agent-improvement\b|\x60{3}|-----BEGIN |\bBearer\s+\S|\$secret:|<[\/]?(?:qwen:|state_snapshot\b)|\b(?:token|secret|password|api[_-]?key)\s*[:=]/i.test(text)) return '';
+  if (text.length > MAX_CHARS_PER_CONVERSATION * 2 || Array.from(text).length > MAX_CHARS_PER_CONVERSATION) return '';
+  if (/(?:\/|:)(?:rk-)?agent-improvement\b|\x60{3}|-----BEGIN |\bBearer\s+\S|\$secret:|<[\/]?(?:qwen:|state_snapshot\b)|\b(?:token|secret|password|api[_-]?key)\s*[:=]/i.test(text)) return '';
   return text.replace(/https?:\/\/[^\s<>]+/gi, '[ссылка]').replace(/[\w.+-]+@[\w.-]+\.[a-z]{2,}/gi, '[адрес]');
 }
 
@@ -39,7 +41,7 @@ function messageTime(timestamp) {
   return timestamp < 1e12 ? timestamp * 1000 : timestamp;
 }
 
-function readConversation(file, directories, since, now) {
+function readConversation(file, sourceKey, since, now) {
   const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
   let contents;
   try {
@@ -56,7 +58,6 @@ function readConversation(file, directories, since, now) {
     fs.closeSync(fd);
   }
 
-  let matches = false;
   let partial = false;
   let currentMessage = null;
   const messages = [];
@@ -66,11 +67,6 @@ function readConversation(file, directories, since, now) {
     try { record = JSON.parse(line); } catch { partial = true; continue; }
     if (!record || typeof record !== 'object') continue;
     if (record.forkedFrom || record.isSidechain || record.agentName) return { partial };
-    if (record.cwd !== undefined) {
-      if (typeof record.cwd !== 'string' || !path.isAbsolute(record.cwd) ||
-          !directories.some(dir => path.relative(dir, record.cwd) === '')) return { partial };
-      matches = true;
-    }
     const time = messageTime(record.timestamp);
     if (!(time >= since && time <= now)) continue;
     if (record.type === 'tool_result' && currentMessage && !record.backgroundTurn && !record.parentToolCallId &&
@@ -85,32 +81,45 @@ function readConversation(file, directories, since, now) {
     const text = messageText(record);
     currentMessage = null;
     if (!text) continue;
-    const id = digest([path.basename(file), record.uuid ?? null, time, text]).slice(0, 24);
+    const id = digest([sourceKey, record.uuid ?? null, time, text]).slice(0, 24);
     currentMessage = { id, time, text };
     messages.push(currentMessage);
   }
-  // The encoded project directory is lossy, so even a matching folder is not proof of ownership.
-  if (!matches) return { partial: true };
   messages.sort((a, b) => b.time - a.time);
-  return { messages: messages.slice(0, MAX_PER_CONVERSATION), partial };
+  return { messages: messages.slice(0, MAX_PER_CONVERSATION), partial: partial || messages.length > MAX_PER_CONVERSATION };
 }
 
-function recentConversations(workspace, runtime, reviewed) {
-  const directories = [...new Set([workspace, fs.realpathSync(workspace)])];
+function recentConversations(workspace, runtime, reviewed, serviceSessions) {
+  // Keep evidence IDs from older workspace-only reviews valid in their local journal.
+  const localProjects = new Set([workspace, fs.realpathSync(workspace)].map(projectDirectory));
   const now = Date.now();
   const since = now - PERIOD_DAYS * 86_400_000;
   const result = { status: 'empty', periodDays: PERIOD_DAYS, partial: false, conversations: [] };
   const files = [];
   let foundStore = false;
 
-  for (const project of new Set(directories.map(projectDirectory))) {
+  let projects;
+  try {
+    projects = fs.readdirSync(within(runtime, 'projects'), { withFileTypes: true });
+  } catch (error) {
+    return { ...result, status: error.code === 'ENOENT' ? 'missing' : 'unavailable' };
+  }
+  for (const project of projects) {
+    if (!project.isDirectory()) continue;
     try {
-      const chats = within(runtime, 'projects', project, 'chats');
+      const chats = within(runtime, 'projects', project.name, 'chats');
       for (const entry of fs.readdirSync(chats, { withFileTypes: true })) {
-        if (!entry.isFile() || !entry.name.endsWith('.jsonl')) continue;
+        if (!entry.isFile() || !entry.name.endsWith('.jsonl') || serviceSessions.has(entry.name.slice(0, -6))) continue;
         const file = path.join(chats, entry.name);
         const stat = fs.lstatSync(file, { throwIfNoEntry: false });
-        if (stat?.isFile() && stat.mtimeMs >= since) files.push({ file, modified: stat.mtimeMs });
+        if (stat?.isFile() && stat.mtimeMs >= since) {
+          if (stat.size > MAX_FILE_BYTES) {
+            result.partial = true;
+            continue;
+          }
+          const sourceKey = localProjects.has(project.name) ? entry.name : project.name + '/' + entry.name;
+          files.push({ file, sourceKey, modified: stat.mtimeMs });
+        }
       }
       foundStore = true;
     } catch (error) {
@@ -120,21 +129,43 @@ function recentConversations(workspace, runtime, reviewed) {
 
   files.sort((a, b) => b.modified - a.modified || a.file.localeCompare(b.file));
   result.partial ||= files.length > MAX_FILES;
-  const conversations = [];
-  for (const { file } of files.slice(0, MAX_FILES)) {
+  const withNewMessages = [];
+  const alreadyReviewed = [];
+  for (const { file, sourceKey } of files.slice(0, MAX_FILES)) {
     try {
-      const { messages, partial } = readConversation(file, directories, since, now);
+      const { messages, partial } = readConversation(file, sourceKey, since, now);
       result.partial ||= partial;
-      if (messages?.length) conversations.push(messages);
+      if (messages?.length) {
+        const group = messages.some(message => !reviewed.has(message.id)) ? withNewMessages : alreadyReviewed;
+        group.push(messages);
+      }
     } catch {
       result.partial = true;
     }
   }
 
-  const recent = conversations.flat().sort((a, b) => b.time - a.time || a.id.localeCompare(b.id));
-  const fresh = recent.filter(message => !reviewed.has(message.id)).slice(0, MAX_MESSAGES);
-  const context = fresh.length ? recent.filter(message => reviewed.has(message.id)).slice(0, MAX_MESSAGES - fresh.length) : [];
-  const selected = new Set([...fresh, ...context]);
+  const candidates = withNewMessages.concat(alreadyReviewed);
+  const conversations = candidates.slice(0, MAX_CONVERSATIONS);
+  result.partial ||= candidates.length > MAX_CONVERSATIONS;
+
+  const fresh = conversations.map(group => group.filter(message => !reviewed.has(message.id)));
+  const context = conversations.map(group => group.filter(message => reviewed.has(message.id)));
+  const remainingChars = conversations.map(() => MAX_CHARS_PER_CONVERSATION);
+  const selected = new Set();
+  for (const groups of [fresh, context]) {
+    if (groups === context && !selected.size) break;
+    for (let index = 0; index < MAX_PER_CONVERSATION; index++) {
+      for (const [conversation, group] of groups.entries()) {
+        const message = group[index];
+        if (!message) continue;
+        const chars = Array.from(message.text).length;
+        if (chars > remainingChars[conversation]) continue;
+        selected.add(message);
+        remainingChars[conversation] -= chars;
+      }
+    }
+  }
+  result.partial ||= selected.size > 0 && selected.size < conversations.reduce((sum, group) => sum + group.length, 0);
   for (const messages of conversations) {
     const included = messages.filter(message => selected.has(message)).reverse();
     if (included.length) result.conversations.push(included.map(({ id, time, text, toolResults }) => ({
@@ -143,7 +174,7 @@ function recentConversations(workspace, runtime, reviewed) {
     })));
   }
   if (result.conversations.length) result.status = 'ready';
-  else if (recent.length) result.status = 'up-to-date';
+  else if (conversations.length) result.status = 'up-to-date';
   else if (result.partial) result.status = 'unavailable';
   else if (!foundStore) result.status = 'missing';
   return result;

@@ -94,12 +94,22 @@ outputs/
 
 ## Обновление
 
-Общая часть приходит тегом, командная — веткой команды. Обычные команды git:
+Чтобы обновить общую часть, получите выбранный выпуск вместе с `origin/master`.
+Явная ссылка на `master` нужна и в копии, склонированной только с веткой команды.
+Сливайте тег после успешной проверки, что он входит в историю `origin/master`.
 
 ```bash
-git fetch --tags origin
-git merge v0.2.0                 # версия общей части
-git merge origin/team-<команда>  # изменения команды (если вы в её ветке)
+git fetch --tags --no-prune-tags origin "refs/heads/master:refs/remotes/origin/master" &&
+git merge-base --is-ancestor refs/tags/v0.2.0 origin/master &&
+git merge refs/tags/v0.2.0
+```
+
+Если тег уже слит, а проверка считает общие файлы изменёнными, получите `origin/master`
+той же командой и повторите проверку. Для отдельного обновления команды:
+
+```bash
+git fetch --no-tags --no-prune-tags origin "refs/heads/team-<команда>:refs/remotes/origin/team-<команда>" &&
+git merge origin/team-<команда>
 ```
 
 Свои файлы названы по-своему (`my-…`), что уменьшает конфликты имён. Но обновление
@@ -203,23 +213,9 @@ GigaCode сохраняет подтверждения в `~/.gigacode/mcpApprov
 
 ## Ручная настройка (что делает `rk-init`)
 
-Клонирование, открытие папки — минимум; дальше обычно всё делает помощник. Вручную те же
-шаги. Основание выбирается по [модели владения](docs/ownership.md#основание-и-хранение);
-ниже пример создания новой копии с выбранной командой из общего репозитория:
-
-```bash
-git fetch origin
-
-# обновить/собрать конфиг подключений в командной ветке
-git checkout team-<команда>
-cp config/team/EXAMPLE.json config/team/config.json    # только в рабочей ветке команды, если файла нет
-
-# личная ветка
-git checkout -b my --no-track origin/team-<команда>      # пример основания выбранной команды
-git branch --unset-upstream
-git config branch.my.pushRemote no_push
-node tools/kit.js hooks-install
-```
+Клонируйте репозиторий и откройте папку в GigaCode. Остальное обычно делает `rk-init`.
+Для ручной настройки используйте шаги [создания личной ветки](#личная-ветка) и
+[модель владения](docs/ownership.md#основание-и-хранение).
 
 Доступы к системам в репозитории не живут: токены хранятся в настройках GigaCode, в файлах
 лежит только ссылка на них вида `$secret:rk-jira/x-jira-token`; значение добавляется в
@@ -227,9 +223,6 @@ node tools/kit.js hooks-install
 сессии сервер работает. Проверка в настройке — «сервер объявлен в сессии и ответил на одно
 чтение», без чтения значений. Имя секрета и ключ для фразы человеку берутся из ссылки в
 `.gigacode/settings.json`, а не выдумываются.
-
-Все команды выше действуют только на эту папку: `git config` — без `--global` и
-`--system`, hook — в `.git/hooks` этого репозитория.
 
 `validate.js` берёт уровень из имени текущей ветки: `master` и `master-<имя>` —
 общий, `team-<команда>` — командный, `my` — личный, `promote/master/<тема>` — общий,
@@ -376,17 +369,16 @@ git push origin v0.2.0
 
 ## Создание командной ветки
 
-Пример ниже — для общего репозитория. При выборе текущей версии сохраните SHA через
-`git rev-parse HEAD` и создайте ветку от него без pull. Запишите основание новой ветки:
-`git config --local branch.team-<команда>.rockitBase <SHA>`. Отправку команды согласуйте отдельно.
+Откройте копию RocKit без настроенной команды и убедитесь, что ветки `team-<команда>`
+ещё нет. Новая командная ветка наследует открытый коммит. Отправку команды согласуйте
+отдельно.
 
 ```bash
-git checkout master && git pull
-git checkout -b team-<команда> --no-track origin/master
 git config --local branch.team-<команда>.rockitBase "$(git rev-parse HEAD)"
+git switch -c team-<команда> --no-track HEAD
 mkdir -p context
 # файлы с префиксом team-<команда>-…; config/team/config.json из config/team/EXAMPLE.json
-git push -u origin team-<команда>
+git push --porcelain -u --force-with-lease=refs/heads/team-<команда>: origin team-<команда>
 ```
 
 В настройках репозитория командной ветке нужна защита: слияние только через PR, запрет
@@ -394,17 +386,17 @@ force push и удаления. Как это выглядит в Bitbucket — 
 
 ## Личная ветка
 
-При выборе текущей версии используйте исходный HEAD без переключения на другую ветку.
-Если только что создали команду, возьмите её коммит с настройками. Для любой новой my запишите
-точный SHA основания через `git config --local branch.my.rockitBase <SHA>`.
-Выбор опубликованного тега описан в [настройке личной копии](.gigacode/skills/rk-init/references/create-personal.md#4-личная-копия-и-защита).
+Личная ветка создаётся от коммита, открытого в локальной копии RocKit.
+Для работы с существующей командой сначала откройте копию с её настройками.
+Если вы только что создали команду, используйте её коммит с настройками. Выполняйте
+команды ниже только для новой личной ветки, когда `my` ещё нет.
+См. [правило настройки](.gigacode/skills/rk-init/references/create-personal.md#3-основание-и-команда).
 
 ```bash
-git checkout team-<команда>          # или master, если команды нет
-git checkout -b my --no-track
 git config --local branch.my.rockitBase "$(git rev-parse HEAD)"
-git branch --unset-upstream
-git config branch.my.pushRemote no_push
+git switch -c my --no-track HEAD
+git config --local branch.my.pushRemote no_push
+node tools/kit.js hooks-install
 ```
 
 ## Демо-прогон без систем

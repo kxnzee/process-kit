@@ -69,11 +69,20 @@ try{
    };
    fixtureGit('init','-b','master');
    repo.write('docs/shared.md','Base document\n');
-   fixtureGit('add','--','docs/shared.md');commit('Base');
+   repo.write('docs/file-to-directory','Base file\n');
+   repo.write('docs/directory-to-file/old.md','Base directory\n');
+   repo.write('docs/Case-Rename.md','Base spelling\n');
+   fixtureGit('add','--','docs');commit('Base');
    const base=fixtureGit('rev-parse','HEAD');
    const upstream=['docs/upstream.md','tools/upstream.js'];
    upstream.forEach(file=>repo.write(file,'Upstream file\n'));
-   fixtureGit('add','--',...upstream);commit('Shared files');
+   fs.unlinkSync(path.join(repo.tmp,'docs/file-to-directory'));
+   fs.rmSync(path.join(repo.tmp,'docs/directory-to-file'),{recursive:true});
+   repo.write('docs/file-to-directory/new.md','Upstream directory\n');
+   repo.write('docs/directory-to-file','Upstream file\n');
+   fixtureGit('rm','--','docs/Case-Rename.md');
+   repo.write('docs/case-rename.md','Upstream spelling\n');
+   fixtureGit('add','-A');commit('Shared files');
    fixtureGit('update-ref','refs/remotes/origin/master','HEAD');
    fixtureGit('switch','-c','my',base);
    fixtureGit('config','branch.my.rockitBase',base);
@@ -85,6 +94,14 @@ try{
    assert.ok(copied.every(issue=>issue.msg.includes('без исходного коммита')));
 
    upstream.forEach(file=>fs.unlinkSync(path.join(repo.tmp,file)));
+   fixtureGit('update-ref','-d','refs/remotes/origin/master');
+   repo.write('docs/shared.md','Edited offline\n');
+   const offline=levels();
+   assert.deepEqual(offline.map(issue=>issue.file),['docs/shared.md']);
+   assert.match(offline[0].msg,/унаследованный файл изменён/);
+   fixtureGit('restore','--','docs/shared.md');
+
+   fixtureGit('update-ref','refs/remotes/origin/master','master');
    fixtureGit('merge','--ff-only','origin/master');
    assert.deepEqual(levels(),[]);
    repo.write('tools/upstream.js','Edited after merge\n');
@@ -92,12 +109,6 @@ try{
    assert.deepEqual(merged.map(issue=>issue.file),['tools/upstream.js']);
    assert.match(merged[0].msg,/унаследованный файл изменён/);
 
-   fixtureGit('restore','--','tools/upstream.js');
-   fixtureGit('update-ref','-d','refs/remotes/origin/master');
-   repo.write('docs/shared.md','Edited offline\n');
-   const offline=levels();
-   assert.deepEqual(offline.map(issue=>issue.file),['docs/shared.md']);
-   assert.match(offline[0].msg,/унаследованный файл изменён/);
   }finally{repo.close();}
  });
 

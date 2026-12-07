@@ -223,6 +223,21 @@ function levelItems() {
   return items;
 }
 
+function worktreeEntry(relative, directories, normalizeName) {
+  const segments = relative.split('/');
+  let file = ROOT;
+  for (const [index, segment] of segments.entries()) {
+    if (!directories.has(file)) {
+      directories.set(file, new Set(fs.readdirSync(file).map(normalizeName)));
+    }
+    if (!directories.get(file).has(normalizeName(segment))) return undefined;
+    file = path.join(file, segment);
+    const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+    if (index === segments.length - 1) return stat;
+    if (!stat?.isDirectory()) return undefined;
+  }
+}
+
 function ruleLevels() {
   const { branch, base, team } = branchInfo();
   if (!branch) { W('уровни', null, 0, 'не git-папка: проверка префиксов пропущена'); return; }
@@ -280,9 +295,14 @@ function ruleLevels() {
   if (master) incorporate('origin/master');
   if (isMine && teamSet) incorporate(`origin/team-${team}`, master);
 
+  // On case-insensitive file systems, lstat also resolves a differently spelled path.
+  const directories = new Map();
+  const precompose = process.platform === 'darwin' && git(['config', '--bool', 'core.precomposeUnicode'], ROOT) === 'true';
+  const normalizeName = precompose ? name => name.normalize('NFC') : name => name;
+
   // Personal client permissions may still vary across checkouts.
   for (const [rel, baseline] of inherited) {
-    const file=path.join(ROOT,rel),stat=fs.lstatSync(file,{throwIfNoEntry:false});
+    const file=path.join(ROOT,rel),stat=worktreeEntry(rel,directories,normalizeName);
     const expected=git(['rev-parse',`${baseline}:${rel}`],ROOT);
     const raw=stat?.isFile()&&!stat.isSymbolicLink()?git(['hash-object','--no-filters','--',rel],ROOT):null;
     const actual=raw===expected?raw:stat?.isFile()&&!stat.isSymbolicLink()?git(['hash-object','--path',rel,'--',rel],ROOT):null;
@@ -299,9 +319,9 @@ function ruleLevels() {
   const copiedPaths = [];
   for (const rel of upstreamPaths) {
     if (inherited.has(rel)) continue;
-    const file = path.join(ROOT, rel);
-    if (!fs.lstatSync(file, { throwIfNoEntry: false })) continue;
-    E('уровни', file, 0, 'общий или командный файл перенесён без исходного коммита; включите его через обновление ветки');
+    const stat = worktreeEntry(rel, directories, normalizeName);
+    if (!stat || stat.isDirectory()) continue;
+    E('уровни', path.join(ROOT, rel), 0, 'общий или командный файл перенесён без исходного коммита; включите его через обновление ветки');
     copiedPaths.push(rel);
   }
 

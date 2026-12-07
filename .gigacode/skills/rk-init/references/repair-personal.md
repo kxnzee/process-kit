@@ -15,6 +15,7 @@
 | custom-hooks-path | Обнаружен пользовательский путь hooks. Не меняй его; согласуй установку защиты с владельцем. |
 | personal-push-mismatch | Сверь локальную защиту отправки с выбранным storage. Не меняй хранение, remote или upstream молча. |
 | personal-history-missing | Основание копии не подтверждено. Останови изменения и объясни, какой проверки истории не хватает. |
+| personal-base-unavailable | Восстанови исходное основание my из записи первого создания ветки, если она сохранилась и единственна. Проверь `git reflog show --grep-reflog="^branch: Created from " --format=%H refs/heads/my` и что найденный коммит входит в историю my (`git merge-base --is-ancestor <SHA> refs/heads/my`). Запиши подтверждённый SHA через `git config --local branch.my.rockitBase <SHA>` и повтори setup-status. Если исходный SHA не подтверждён, объясни препятствие. |
 
 Если configuration.missing содержит TODO, сохрани подтверждённые значения, уточни
 только отсутствующие сведения. Поле в config/team принадлежит команде: исправляй

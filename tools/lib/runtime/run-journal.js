@@ -284,7 +284,7 @@ function operationLocked(cwd,command,spec,environment={}){
      verificationAvailable:typeof environment.verifyEffect==='function',attemptId:state.pending.id,
      spec:{output:spec.output,step:step.name,attemptId:state.pending.id},instruction:observed
       ?'Используйте фактический ответ MCP или сверьте конкретную попытку через чтение. Вызовите save при applied или retry при достоверном not-applied с effect для текущего requestId. Пока исход неизвестен, сохраните попытку без повтора.'
-      :'Проверьте исход конкретной попытки. Save требует проверенный adapter receipt applied, retry — проверенный not-applied. Пока исход неизвестен, повтор заблокирован.'};
+      :'Проверьте исход конкретной попытки. Save требует проверенный adapter receipt applied, retry — проверенный not-applied. Пока исход неизвестен, повтор действия запрещён.'};
    }
    if(meta.kind==='act'){
     const prepared=prepareAction(step,meta),approvalRequest=actionRequest(step,prepared);

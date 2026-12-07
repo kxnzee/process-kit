@@ -230,4 +230,34 @@ try{
   const file=path.join(tmp,'config/master/config.json'),bytes=fs.readFileSync(file);
   fs.writeFileSync(file,'PRIVATE_SHARED_ERROR');try{const result=inspect(tmp);assert.equal(result.personal.state,'unknown');assert.ok(result.issues.includes('shared-config-unavailable'));assert.ok(!result.issues.includes('personal-config-invalid'));assert.ok(!JSON.stringify(result).includes('PRIVATE_SHARED_ERROR'));}finally{fs.writeFileSync(file,bytes);}
  });
+ check('a reopened my recovers the original base even if its tip was previously stored as the base',()=>{
+  const repo=fixture({copy:false}),options={cwd:repo.tmp,encoding:'utf8'};
+  try{
+   const run=(...args)=>execFileSync('git',args,{...options,stdio:['ignore','pipe','pipe']}).trim();
+   const kit=path.join(ctx.source,'tools/kit.js');
+   const baseline=['config/master/config.json','.gigacode/hooks/pre-commit','.gigacode/hooks/pre-push'];
+   const file='config/my/config.json',key='branch.my.rockitBase';
+   run('init','-b','master');
+   run('config','--local','user.name',personal().profile.name);
+   run('config','--local','user.email',personal().profile.email);
+   for(const rel of baseline)repo.write(rel,fs.readFileSync(path.join(ctx.source,rel)));
+   run('add','--',...baseline);
+   run('-c','commit.gpgsign=false','commit','-m','Shared base');
+   run('switch','-c','my','--no-track');
+   repo.write(file,JSON.stringify(personal()));
+   run('add','--',file);
+   run('-c','commit.gpgsign=false','commit','--only','-m','Create my config','--',file);
+   run('config','--local','branch.my.pushRemote','no_push');
+   execFileSync(process.execPath,[kit,'hooks-install'],options);
+   assert.equal(inspect(repo.tmp).personalReady,true);
+
+   const tip=run('rev-parse','HEAD');
+   run('config','--local',key,tip);
+   assert.equal(inspect(repo.tmp).personalReady,true);
+   repo.write(file,JSON.stringify({...personal(),preferences:{responseDetail:'brief'}}));
+   const validation=spawnSync(process.execPath,[kit,'check','--only','levels','--json'],options);
+   assert.equal(validation.status,0,validation.stdout||validation.stderr);
+   assert.equal(run('config','--local','--get',key),tip);
+  }finally{repo.close();}
+ });
 }finally{ctx.close();}

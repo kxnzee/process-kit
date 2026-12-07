@@ -376,8 +376,10 @@ git push origin v0.2.0
 ```bash
 git config --local branch.team-<команда>.rockitBase "$(git rev-parse HEAD)"
 git switch -c team-<команда> --no-track HEAD
-mkdir -p context
-# файлы с префиксом team-<команда>-…; config/team/config.json из config/team/EXAMPLE.json
+# Заполните config/team/config.json на основе config/team/EXAMPLE.json.
+node tools/kit.js hooks-install
+git add -- config/team/config.json
+git commit --only -m "Настроить команду" -- config/team/config.json
 git push --porcelain -u --force-with-lease=refs/heads/team-<команда>: origin team-<команда>
 ```
 
@@ -405,6 +407,8 @@ else
   node tools/kit.js hooks-install
 fi
 ```
+
+Первое сохранение личных настроек оформите отдельным коммитом `config/my/config.json`.
 
 ## Демо-прогон без систем
 

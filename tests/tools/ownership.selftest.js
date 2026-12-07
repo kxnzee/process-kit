@@ -112,6 +112,37 @@ try{
   }finally{repo.close();}
  });
 
+ check('a clone of a published team preserves and protects its local shared base',()=>{
+  const source=fixture({copy:false}),peer=fixture({copy:false}),{spawnSync}=require('node:child_process');
+  try{
+   const run=(cwd,...args)=>execFileSync('git',args,{cwd,encoding:'utf8',stdio:['ignore','pipe','pipe']}).trim();
+   const sourceGit=(...args)=>run(source.tmp,...args);
+   const commit=(file,message)=>{
+    sourceGit('add','--',file);
+    sourceGit('-c','user.name=Fixture','-c','user.email=fixture@example.invalid','-c','commit.gpgSign=false','commit','-m',message);
+   };
+   const shared='docs/shared.md',config='config/team/config.json';
+   sourceGit('init','-b','master');
+   source.write(shared,'Shared version\n');commit(shared,'Shared base');
+   sourceGit('switch','--detach','HEAD');
+   source.write(shared,'Local shared version\n');commit(shared,'Local update');
+   sourceGit('switch','-c','team-a');
+   source.write(config,JSON.stringify({schemaVersion:2,team:{id:'a',name:'A',owners:[]},taskStores:[],codeStores:[],defaults:{}}));
+   commit(config,'Create team');
+   run(peer.tmp,'clone','--no-hardlinks','--branch','team-a','--',source.tmp,'.');
+
+   const errors=()=>{
+    const result=spawnSync(process.execPath,[path.join(__dirname,'../../tools/kit.js'),
+     'check','--root',peer.tmp,'--only','levels','--json'],{encoding:'utf8'});
+    assert.ok([0,1].includes(result.status),result.stderr);
+    return JSON.parse(result.stdout).issues.filter(issue=>issue.level==='E');
+   };
+   assert.deepEqual(errors(),[]);
+   peer.write(shared,'Unauthorized team edit\n');
+   assert.deepEqual(errors().map(issue=>issue.file),[shared]);
+  }finally{peer.close();source.close();}
+ });
+
  check('Git permits another local clone with its own my without creating a global user registry',()=>{
   const other=fixture({copy:false});
   try{

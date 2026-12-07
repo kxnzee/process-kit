@@ -3,6 +3,7 @@
 const fs=require('node:fs'),path=require('node:path'),{execFileSync}=require('node:child_process');
 const {inside}=require('../core/safe-path'),{loadConfig,loadMaster}=require('./config');
 const {SETTINGS_FILE,clientOwnedOnly}=require('./gigacode-settings');
+const {branchBase}=require('../git/branch-base');
 
 function unstagedClientSettings(cwd,git){
  if(git('diff','--cached','--quiet','--',SETTINGS_FILE)!==''||git('diff','--quiet','--',SETTINGS_FILE)==='')return false;
@@ -52,12 +53,10 @@ function inspect(cwd){
   return finish('unknown');
  }
  if(branch==='my'){
-  const base=git('config','--local','--get','branch.my.rockitBase');
   if(head===null)result.issues.push('personal-history-missing');
   else{
-   const baseKnown=base===null
-    ?git('merge-base',head,'refs/remotes/origin/master')!==null
-    :/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(base)&&git('merge-base','--is-ancestor',base,head)!==null;
+   const {base,invalid}=branchBase(git,'my');
+   const baseKnown=!invalid&&(base!==null||git('merge-base',head,'refs/remotes/origin/master')!==null);
    if(!baseKnown){
     result.issues.push('personal-base-unavailable');
     result.summary.push('Не удалось подтвердить коммит, от которого создана личная копия.');

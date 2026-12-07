@@ -26,6 +26,7 @@ const { processModel, parameter, NAME } = require('../entities/process-model');
 const { execFileSync } = require('child_process');
 const { SETTINGS_FILE, clientOwnedOnly } = require('../config/gigacode-settings');
 const { inside } = require('../core/safe-path');
+const { branchBase } = require('../git/branch-base');
 
 // ---------- аргументы и корень ----------
 
@@ -255,21 +256,19 @@ function ruleLevels() {
   const isMine = base === 'my';
   const own = isMine ? 'my-' : team ? `team-${team}-` : null;
   if (!own) return; // команда не названа: об этом уже сказано в раскладке
-  // Branch-local setup metadata is consulted only on the branch that chose this base.
-  const localBase = branch === base && /^(my|team-[a-z0-9]+)$/.test(branch)
-    ? git(['config', '--local', '--get', `branch.${branch}.rockitBase`], ROOT) : null;
+  const { base: localBase, invalid } = branch === base && /^(my|team-[a-z0-9]+)$/.test(branch)
+    ? branchBase((...args) => git(args, ROOT), branch) : { base: null, invalid: false };
+  if (invalid) {
+    E('уровни', null, 0, 'не удалось подтвердить исходное основание ветки'); return;
+  }
   const inherited = new Map();
   if (localBase !== null) {
-    if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(localBase) ||
-        git(['merge-base', '--is-ancestor', localBase, 'HEAD'], ROOT) === null) {
-      E('уровни', null, 0, 'сохранённое основание ветки недоступно или не входит в её историю'); return;
-    }
     const files = treeSet(localBase);
-    if (!files) { E('уровни', null, 0, 'не удалось прочитать сохранённое основание ветки'); return; }
+    if (!files) { E('уровни', null, 0, 'не удалось прочитать основание ветки'); return; }
     for (const file of files) inherited.set(file, localBase);
   }
   const master = treeSet('origin/master');
-  if (!master && localBase === null) { W('уровни', null, 0, 'нет origin/master и сохранённого основания ветки: владение файлами не проверено'); return; }
+  if (!master && localBase === null) { W('уровни', null, 0, 'нет origin/master и подтверждённого основания ветки: владение файлами не проверено'); return; }
   const teamSet = team ? treeSet(`origin/team-${team}`) : null;
 
   // Incorporate upstream changes only after they have reached this checkout.

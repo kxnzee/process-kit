@@ -162,7 +162,7 @@ function readEvents(directory) {
     throw error;
   }
   return entries.filter(entry => entry.isFile() &&
-    /^(?:review-update-[1-9]\d*|(?:review|decision|application|verification|delivery|schedule|cronclaim|croncreated|cronsettled|cronreleased)-[a-f0-9-]+)\.json$/.test(entry.name))
+    /^(?:(?:offer|onboarding|onboarding-choice)-1|review-update-[1-9]\d*|(?:review|decision|application|verification|delivery|schedule|cronclaim|croncreated|cronsettled|cronreleased)-[a-f0-9-]+)\.json$/.test(entry.name))
     .map(entry => {
       const event = JSON.parse(fs.readFileSync(within(directory, entry.name), 'utf8'));
       if (event.version !== 1 || typeof event.at !== 'string' || typeof event.id !== 'string') {
@@ -170,7 +170,7 @@ function readEvents(directory) {
       }
       if (entry.name.startsWith('review-update-') && (
         !Number.isSafeInteger(event.revision) || entry.name !== `review-update-${event.revision}.json` ||
-        !['review', 'schedule'].includes(event.type)
+        !['review', 'schedule', 'initial-attempt'].includes(event.type)
       )) throw new Error('invalid-state');
       return event;
     })
@@ -185,7 +185,7 @@ function publish(directory, type, data, identity = randomUUID(), fileName) {
 }
 
 function publishReviewUpdate(directory, events, type, data, identity) {
-  const previous = events.findLast(event => event.type === 'review' || event.type === 'schedule');
+  const previous = events.findLast(event => event.revision || event.type === 'review' || event.type === 'schedule');
   const revision = (events.findLast(event => Number.isSafeInteger(event.revision))?.revision ?? 0) + 1;
   const lastTime = Date.parse(previous?.at) || 0;
   const at = new Date(Math.max(Date.now(), lastTime + 1)).toISOString();

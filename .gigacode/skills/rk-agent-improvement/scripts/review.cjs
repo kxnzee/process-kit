@@ -1,14 +1,11 @@
 'use strict';
 
 const fs = require('node:fs');
-const path = require('node:path');
-const { spawnSync } = require('node:child_process');
 const { recentConversations } = require('./history.cjs');
 const { digest, workspaceState, readEvents, publish, publishReviewUpdate } = require('./storage.cjs');
-const { IDLE_INTERVAL, idleStatus, markScheduled } = require('./activity.cjs');
+const { binding, scheduledAccess } = require('./schedule.cjs');
+const handoff = require('./handoff.cjs');
 
-const REVIEW_INTERVAL = 12 * 60 * 60 * 1000;
-const CHECK_INTERVAL_MINUTES = 10;
 const MAX_INPUT_BYTES = 64 * 1024;
 const DECISIONS = ['accepted', 'rejected', 'deferred'];
 const OUTCOMES = ['helped', 'no-change', 'worse', 'inconclusive'];
@@ -41,6 +38,10 @@ function text(value, limit) {
   return value.trim();
 }
 
+function normalizeSuggestion(value) {
+  return value.trim().normalize('NFKC').toLowerCase().replace(/\s+/g, ' ').replace(/[.!?]+$/, '');
+}
+
 function proposals(events) {
   const items = new Map();
   for (const event of events) {
@@ -67,52 +68,27 @@ function proposals(events) {
   return [...items.values()].reverse();
 }
 
-function asDate(time) {
-  return Number.isFinite(time) ? new Date(time).toISOString() : null;
-}
-
 function lastReview(events) {
   return events.findLast(event => event.type === 'review');
 }
 
-function scheduledStatus(directory, home, events) {
-  const enabled = events.findLast(event => event.type === 'schedule')?.enabled === true;
-  const lastReviewAt = lastReview(events)?.at ?? null;
-  const now = Date.now();
-  const { status: activity, finishedAt, idleFrom, untrackedTurns = 0 } = idleStatus(directory, home, now);
-  const cooldownUntil = lastReviewAt ? Date.parse(lastReviewAt) + REVIEW_INTERVAL : 0;
-  const idleUntil = Number.isFinite(idleFrom) ? idleFrom + IDLE_INTERVAL : null;
-  let status = 'eligible';
-  if (!enabled) status = 'disabled';
-  else if (activity === 'user-active' || activity === 'idle-unknown') status = activity;
-  else if (now < cooldownUntil) status = 'too-soon';
-  else if (activity === 'idle-too-short') status = activity;
-  return {
-    status, enabled, activity, untrackedTurns, lastReview: lastReviewAt, lastUserFinishedAt: asDate(finishedAt),
-    cooldownUntil: lastReviewAt ? asDate(cooldownUntil) : null,
-    earliestCheckAt: activity === 'idle-too-short' || activity === 'idle' ?
-      asDate(Math.max(idleUntil, cooldownUntil)) : null,
-    checkMinutes: CHECK_INTERVAL_MINUTES, idleMinutes: IDLE_INTERVAL / 60_000,
-    reviewIntervalHours: REVIEW_INTERVAL / 3_600_000
-  };
-}
-
-function sampleHistory(workspace, runtime, reviews) {
+function sampleHistory(workspace, runtime, events) {
+  const reviews = events.filter(event => event.type === 'review');
+  const serviceSessions = new Set(events.filter(event => event.type === 'schedule' && event.sessionId).map(event => event.sessionId));
   const reviewed = new Set(reviews.flatMap(event => event.evidenceIds));
-  return recentConversations(workspace, runtime, reviewed);
+  return recentConversations(workspace, runtime, reviewed, serviceSessions);
 }
 
 function prepare(state, workspace, events, mode) {
-  const { directory, home, runtime } = state;
+  const { directory, runtime } = state;
   if (mode === '--scheduled') {
-    const gates = scheduledStatus(directory, home, events);
+    const gates = scheduledAccess(events);
     if (gates.status !== 'eligible') return gates;
   }
-  const reviews = events.filter(event => event.type === 'review');
-  const sample = sampleHistory(workspace, runtime, reviews);
+  const sample = sampleHistory(workspace, runtime, events);
   if (sample.status !== 'ready') return sample;
   if (mode === '--scheduled') {
-    const gates = scheduledStatus(directory, home, readEvents(directory));
+    const gates = scheduledAccess(readEvents(directory));
     if (gates.status !== 'eligible') return gates;
   }
   const evidenceIds = [...new Set(sample.conversations.flat().filter(message => message.fresh).map(message => message.id))].sort();
@@ -124,70 +100,85 @@ function prepare(state, workspace, events, mode) {
   };
 }
 
-function record(state, workspace, mode, inputFile) {
-  const { directory, home } = state;
-  const input = readInput(inputFile);
+function initialAttempt(events) {
+  return events.findLast(event => event.type === 'initial-attempt');
+}
+
+function onboardingChoice(events) {
+  return events.find(event => event.type === 'onboarding-choice')?.choice ??
+    events.find(event => event.type === 'onboarding')?.choice;
+}
+
+function initialAccess(events, batchId, handle) {
+  if (onboardingChoice(events) !== 'now') return false;
+  const attempt = initialAttempt(events);
+  if (attempt) return Boolean(handle && attempt.handle === handle && attempt.batchId === batchId);
+  // An in-flight draft from the previous version is bound to the original batch.
+  return events.some(event => event.type === 'onboarding' && event.batchId === batchId);
+}
+
+function record(state, workspace, mode, input, handle) {
+  const { directory } = state;
   if (typeof input?.batchId !== 'string' || !/^[a-f0-9]{64}$/.test(input.batchId) ||
       !Array.isArray(input.proposals)) throw new Error('invalid-input');
   const events = readEvents(directory);
+  if (mode === '--initial' && !initialAccess(events, input.batchId, handle)) {
+    return { status: 'sample-changed' };
+  }
+  if (mode === '--scheduled') {
+    const access = scheduledAccess(events);
+    if (access.status !== 'eligible') return access;
+  }
   const existing = events.find(event => event.id === `review-${input.batchId}`);
   if (existing) return { status: 'already-recorded', ids: existing.proposals.map(proposal => proposal.id) };
 
   const sample = prepare(state, workspace, events, mode);
   if (sample.status !== 'ready') return { status: sample.status };
   if (sample.batchId !== input.batchId) return { status: 'sample-changed' };
-  const referenceIds = new Set(sample.conversations.flat().map(message => message.id));
+  const sources = new Set(sample.conversations.flat().map(message => message.id));
+  const known = new Map(proposals(events).reverse().map(item => [normalizeSuggestion(item.suggestion), item]));
+  const included = new Set();
   const saved = input.proposals.map((proposal, i) => {
-    if (!Array.isArray(proposal?.evidenceIds) || proposal.evidenceIds.length < 2 ||
+    if (!Array.isArray(proposal?.evidenceIds) || !proposal.evidenceIds.length ||
         new Set(proposal.evidenceIds).size !== proposal.evidenceIds.length ||
-        !proposal.evidenceIds.every(id => referenceIds.has(id)) ||
+        !proposal.evidenceIds.every(id => sources.has(id)) ||
         !proposal.evidenceIds.some(id => sample.evidenceIds.includes(id))) throw new Error('invalid-evidence');
-    return {
+    const item = {
       id: `${input.batchId.slice(0, 24)}-${i + 1}`,
       observation: text(proposal.observation, 300),
       suggestion: text(proposal.suggestion, 300),
       check: text(proposal.check, 250),
       evidenceIds: proposal.evidenceIds
     };
-  });
+    const key = normalizeSuggestion(item.suggestion);
+    if (included.has(key)) return null;
+    const previous = known.get(key);
+    if (previous) {
+      if (proposal.reconsiders !== previous.id || (!previous.verification && previous.decision !== 'rejected') ||
+          !proposal.changedCircumstances) return null;
+      item.reconsiders = previous.id;
+      item.changedCircumstances = text(proposal.changedCircumstances, 300);
+    }
+    included.add(key);
+    return item;
+  }).filter(Boolean);
   for (let attempt = 0; attempt < 3; attempt++) {
     const current = readEvents(directory);
+    if (mode === '--initial' && !initialAccess(current, input.batchId, handle)) return { status: 'sample-changed' };
     const concurrent = current.find(event => event.id === `review-${input.batchId}`);
     if (concurrent) return { status: 'already-recorded', ids: concurrent.proposals.map(proposal => proposal.id) };
     if (mode === '--scheduled') {
-      const gates = scheduledStatus(directory, home, current);
+      const gates = scheduledAccess(current);
       if (gates.status !== 'eligible') return { status: gates.status };
     }
     if (lastReview(current)?.id !== lastReview(events)?.id) return { status: 'sample-changed' };
     const result = publishReviewUpdate(directory, current, 'review', {
-      mode: mode === '--scheduled' ? 'scheduled' : 'manual',
+      mode: { '--initial': 'initial', '--scheduled': 'scheduled', '--consent': 'manual' }[mode],
       evidenceIds: sample.evidenceIds, proposals: saved
     }, input.batchId);
     if (result) return { status: 'recorded', ids: saved.map(proposal => proposal.id) };
   }
   return { status: 'sample-changed' };
-}
-
-function personalReady(workspace) {
-  const cli = path.join(workspace, 'tools', 'kit.js');
-  if (!fs.existsSync(cli) || !fs.existsSync(path.join(workspace, 'config', 'my', 'config.json'))) return false;
-  const result = spawnSync(process.execPath, [cli, 'setup-status'], {
-    cwd: workspace, encoding: 'utf8', windowsHide: true, timeout: 5_000
-  });
-  if (result.status !== 0) return false;
-  try { return JSON.parse(result.stdout).personalReady === true; } catch { return false; }
-}
-
-function setSchedule(directory, enabled, automatic = false) {
-  for (let attempt = 0; attempt < 3; attempt++) {
-    const current = readEvents(directory);
-    const previous = current.findLast(event => event.type === 'schedule');
-    if (automatic && previous?.enabled === false) return { status: 'disabled' };
-    if (enabled === previous?.enabled || publishReviewUpdate(directory, current, 'schedule', { enabled })) {
-      return { status: enabled ? 'enabled' : 'disabled' };
-    }
-  }
-  return { status: 'schedule-changed' };
 }
 
 function run(args) {
@@ -200,15 +191,11 @@ function run(args) {
   }
   const workspace = process.cwd();
   const state = workspaceState(workspace);
-  const { home, runtime, directory } = state;
-  if (command === 'record' && options.length === 1 && ['--consent', '--scheduled'].includes(options[0])) {
-    return record(state, workspace, options[0], inputFile);
+  const { directory } = state;
+  if (command === 'record' && options.length === 1 && ['--initial', '--consent', '--scheduled'].includes(options[0])) {
+    return record(state, workspace, options[0], readInput(inputFile));
   }
-  if (command === 'schedule' && options.length === 1 && ['auto', 'enable', 'disable'].includes(options[0])) {
-    const automatic = options[0] === 'auto';
-    if (automatic && !personalReady(workspace)) return { status: 'not-initialized' };
-    return setSchedule(directory, options[0] !== 'disable', automatic);
-  }
+  if (command === 'schedule') return { status: 'use-schedule-command' };
   if (command === 'apply' && options.length === 1) {
     const [proposalId] = options;
     const input = readInput(inputFile);
@@ -239,16 +226,79 @@ function run(args) {
   }
   const events = readEvents(directory);
 
+  if (command === 'discard' && options.length === 1) {
+    handoff.discard(directory, options[0]);
+    return { status: 'discarded' };
+  }
+  if (command === 'finish' && options.length === 1) {
+    const [handle] = options;
+    try {
+      const { mode, batchId, file } = handoff.draft(directory, handle);
+      const input = readInput(file);
+      if (input?.batchId !== batchId) throw new Error('invalid-input');
+      const result = record(state, workspace, mode, input, handle);
+      if (result.status !== 'recorded') return { status: result.status };
+      const saved = readEvents(directory).find(event => event.id === 'review-' + batchId).proposals;
+      const shown = mode === '--scheduled' ? [] : saved.slice(0, saved.length > 10 ? 5 : 10);
+      return { status: 'recorded', total: saved.length, proposals: shown.map(({ evidenceIds, ...proposal }) => proposal) };
+    } finally {
+      handoff.discard(directory, handle);
+    }
+  }
+  if (command === 'onboarding' && (!options.length || (options.length === 1 && ['later', 'skip', 'now', 'retry'].includes(options[0])))) {
+    const old = events.find(event => event.type === 'onboarding');
+    const decision = onboardingChoice(events);
+    const previous = initialAttempt(events);
+    // Older versions spent their one-shot marker before the worker returned.
+    // A stranded batch with no recorded choice must obtain consent again.
+    if ((old && !old.choice && !old.batchId) || (decision && decision !== 'now') || previous?.completed ||
+        events.some(event => event.type === 'review' && (event.mode === 'initial' || event.id === 'review-' + old?.batchId))) {
+      return { status: 'already-initialized' };
+    }
+    if (!options.length) {
+      const offered = publish(directory, 'offer', {}, '1');
+      return { status: offered ? 'offer' : 'already-offered' };
+    }
+    if (!events.some(event => event.type === 'offer')) return { status: 'offer-required' };
+    const [choice] = options;
+    if (choice === 'retry' && !decision) return { status: 'consent-required' };
+    if (!decision && !publish(directory, 'onboarding-choice', { choice }, '1')) return { status: 'choice-already-recorded' };
+    if (choice === 'skip' || choice === 'later') {
+      return { status: decision ? 'choice-already-recorded' : choice };
+    }
+    handoff.expire(directory);
+    if (choice !== 'retry' && previous?.handle && handoff.exists(directory, previous.handle)) {
+      return { status: 'in-progress' };
+    }
+    const sample = prepare(state, workspace, events, '--initial');
+    const result = handoff.stage(directory, '--initial', sample);
+    if (result.status === 'unavailable') return result;
+    const claimed = publishReviewUpdate(directory, events, 'initial-attempt', {
+      handle: result.handle, batchId: sample.batchId, completed: result.status !== 'ready'
+    });
+    if (!claimed) {
+      if (result.handle) handoff.discard(directory, result.handle);
+      return { status: 'sample-changed' };
+    }
+    if (previous?.handle) handoff.discard(directory, previous.handle);
+    return result;
+  }
+  if (command === 'delegate' && options.length === 1) {
+    if (options[0] === '--initial') return { status: 'consent-required' };
+    if (['--scheduled', '--consent'].includes(options[0])) {
+      handoff.expire(directory);
+      return handoff.stage(directory, options[0], prepare(state, workspace, events, options[0]));
+    }
+  }
   if (command === 'prepare' && options.length === 1 && ['--consent', '--scheduled'].includes(options[0])) {
-    if (options[0] === '--scheduled') markScheduled(directory);
     return prepare(state, workspace, events, options[0]);
   }
-  if (command === 'latest' && options.length <= 2) {
+  if (['pending', 'latest'].includes(command) && options.length <= 2) {
     if (options.some(value => !/^\d+$/.test(value) || !Number.isSafeInteger(Number(value)))) {
       throw new Error('invalid-arguments');
     }
     const [offset = 0, limit] = options.map(Number);
-    const all = proposals(events);
+    const all = proposals(events).filter(item => command === 'latest' || item.decision === 'pending');
     const page = all.slice(offset, limit === undefined ? undefined : offset + limit);
     return {
       status: 'ready', total: all.length, offset,
@@ -267,12 +317,15 @@ function run(args) {
     };
   }
   if (command === 'status' && !options.length) {
-    const gates = scheduledStatus(directory, home, events);
-    if (gates.status !== 'eligible') return gates;
-    const history = sampleHistory(workspace, runtime, events.filter(event => event.type === 'review'));
-    return { ...gates, status: history.status === 'ready' ? 'eligible' : history.status, partial: history.partial };
+    const schedule = binding(events);
+    return { status: schedule.enabled ? 'enabled' : 'disabled', cron: schedule.cron ?? null,
+      taskId: schedule.taskId ?? null, lastReview: lastReview(events)?.at ?? null };
   }
   if (command === 'decide' && options.length === 2 && DECISIONS.includes(options[1])) {
+    const session = process.env.QWEN_CODE_SESSION_ID;
+    if (session && events.some(event => event.type === 'schedule' && event.sessionId === session)) {
+      return { status: 'interactive-decision-required' };
+    }
     const [proposalId, decision] = options;
     const proposal = proposals(events).find(item => item.id === proposalId);
     if (!proposal) return { status: 'unknown-proposal' };

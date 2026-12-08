@@ -85,7 +85,11 @@ try{
    assert.equal(result.personalReady,false);
    assert.ok(result.issues.includes('personal-base-unavailable'));
    git('update-ref','refs/remotes/origin/master',base);
-   try{assert.equal(inspect(tmp).personalReady,true);}
+   try{
+    assert.equal(inspect(tmp).personalReady,true);
+    git('config','--local',key,'f'.repeat(base.length));
+    assert.ok(inspect(tmp).issues.includes('personal-base-unavailable'));
+   }
    finally{git('update-ref','-d','refs/remotes/origin/master');}
   }finally{git('config','--local',key,base);}
  });
@@ -230,7 +234,7 @@ try{
   const file=path.join(tmp,'config/master/config.json'),bytes=fs.readFileSync(file);
   fs.writeFileSync(file,'PRIVATE_SHARED_ERROR');try{const result=inspect(tmp);assert.equal(result.personal.state,'unknown');assert.ok(result.issues.includes('shared-config-unavailable'));assert.ok(!result.issues.includes('personal-config-invalid'));assert.ok(!JSON.stringify(result).includes('PRIVATE_SHARED_ERROR'));}finally{fs.writeFileSync(file,bytes);}
  });
- check('a reopened my recovers the original base even if its tip was previously stored as the base',()=>{
+ check('a reopened my recovers the original base from its setup commit when the recorded SHA is stale',()=>{
   const repo=fixture({copy:false}),options={cwd:repo.tmp,encoding:'utf8'};
   try{
    const run=(...args)=>execFileSync('git',args,{...options,stdio:['ignore','pipe','pipe']}).trim();
@@ -252,12 +256,14 @@ try{
    assert.equal(inspect(repo.tmp).personalReady,true);
 
    const tip=run('rev-parse','HEAD');
-   run('config','--local',key,tip);
-   assert.equal(inspect(repo.tmp).personalReady,true);
    repo.write(file,JSON.stringify({...personal(),preferences:{responseDetail:'brief'}}));
-   const validation=spawnSync(process.execPath,[kit,'check','--only','levels','--json'],options);
-   assert.equal(validation.status,0,validation.stdout||validation.stderr);
-   assert.equal(run('config','--local','--get',key),tip);
+   for(const recorded of [tip,'f'.repeat(tip.length)]){
+    run('config','--local',key,recorded);
+    assert.equal(inspect(repo.tmp).personalReady,true);
+    const validation=spawnSync(process.execPath,[kit,'check','--only','levels','--json'],options);
+    assert.equal(validation.status,0,validation.stdout||validation.stderr);
+    assert.equal(run('config','--local','--get',key),recorded);
+   }
   }finally{repo.close();}
  });
 }finally{ctx.close();}

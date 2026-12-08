@@ -57,6 +57,14 @@ try {
     assert.equal(result.partial, true);
     assert.deepEqual(result.conversations.flat().map(row => row.text), ['Подготовь отчёт.']);
   });
+
+  check('a message over the character limit marks the selection as partial', () => {
+    const runtime = path.join(tmp, 'message-limit');
+    transcript(runtime, 'alpha', 'one', ['Короткая реплика', '😀'.repeat(1201)]);
+    const result = sample(runtime);
+    assert.deepEqual(result.conversations.flat().map(row => row.text), ['Короткая реплика']);
+    assert.equal(result.partial, true);
+  });
 } finally {
   fixture.close();
 }

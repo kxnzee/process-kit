@@ -72,7 +72,10 @@ async function check(cwd,{probe:withProbe=false,listFile=null,secretFile=null}={
   if(!fs.existsSync(file)){servers.push({name,status:'missing',reason:'server-files',file:rel});continue;}
   servers.push({name,file:rel,...(withProbe?await probe(cwd,file):{status:'installed'})});
  }
- const result={status:configReady&&servers.every(server=>['installed','ready','remote','external'].includes(server.status))?'completed':'blocked',probe:withProbe,servers};
+ // The installation status (including "remote" and "unconfirmed") is separate
+ // from the connection reported by the client and from reading business data.
+ for(const server of servers)server.clientState=listing?(lifted.get(server.name)?.state||'unknown'):'not-checked';
+ const result={status:configReady&&servers.every(server=>['installed','ready','remote','external'].includes(server.status))?'completed':'blocked',probe:withProbe,dataAccess:'not-checked',servers};
  result.counts={total:servers.length,remote:servers.filter(server=>server.status==='remote').length,lifted:null};
  // «blocked» без ближайшего шага в пилоте читалось как тупик: назвать операцию, а не только статус.
  const files=servers.filter(server=>server.reason==='server-files').map(server=>server.name);
@@ -109,7 +112,8 @@ async function check(cwd,{probe:withProbe=false,listFile=null,secretFile=null}={
   }
  }
  else if(refs.size)hints.push('Сверку ключей доступа выполняют так: сохранить вывод "gigacode mcp list-secrets" во временный файл вне копии и выполнить node tools/kit.js mcp-check --secrets <файл>.');
- hints.push('Значения доступов и подтверждение подключений заводит человек своим согласием, после подтверждения сессию перезапускают — .gigacode/references/mcp-approval.md.');
+ const pending=servers.filter(server=>project[server.name]&&server.clientState==='pending-approval');
+ if(pending.length)hints.push('Клиент ожидает подтверждения проектных серверов: '+pending.map(server=>server.name).join(', ')+'. Порядок согласования — .gigacode/references/mcp-approval.md.');
  result.hints=hints;
  return result;
 }

@@ -10,9 +10,10 @@ const {root}=require('../core/paths'),{inside}=require('../core/safe-path'),{loa
 const mcpList=require('../integrations/mcp-list');
 const clientSettings=require('../integrations/client-settings');
 
-function survey(cwd,{listFile=null,plan:processName=null,params={},clientFile=null}={}){
+function survey(cwd,{listFile=null,liveList=null,service:scope=null,plan:processName=null,params={},clientFile=null}={}){
  const master=loadMaster(cwd),config=loadConfig(cwd),settings=settingsOf(cwd);
- const listing=listFile?{file:listFile,...mcpList.parse(fs.readFileSync(path.resolve(cwd,listFile),'utf8'))}:{file:null,servers:[],unknown:[]};
+ const listing=liveList||(listFile?{file:listFile,...mcpList.parse(fs.readFileSync(path.resolve(cwd,listFile),'utf8'))}:{file:null,servers:[],unknown:[]});
+ const hasStatus=!!(liveList||listFile);
  const lifted=mcpList.byName(listing);
  const client=clientSettings.endpoints(clientFile?path.resolve(cwd,clientFile):undefined);
  // Одно имя может быть объявлено в проектном файле, в файле клиента и поднято в сессии — это одно
@@ -32,30 +33,27 @@ function survey(cwd,{listFile=null,plan:processName=null,params={},clientFile=nu
   const bindingKnown=!bound||machines.has(bound.server);
   // Кандидаты — только совпавшие по адресу или по пути скрипта. Совпадение имени без адреса
   // кандидатом не считается: у meta и meta-anything имя похоже, а точка доступа другая.
-  const candidates=[];
-  for(const item of machines.values())if(item.server!==fallback&&sameAccess(item,reference))candidates.push({server:item.server,level:item.level,...pick(item),inSession:item.inSession});
-  // Два имени одного локального сервера — не развилка: секция поставки и сервер человека
-  // различаются каталогом-родителем, а путь внутри .gigacode/mcp у них один. Остаётся одно имя,
-  // предпочтительно поднятое в сессии.
-  const unique=[];
-  for(const item of candidates){
-   const known=unique.find(other=>accessOf(other)===accessOf(item));
-   if(known){
-    if(item.inSession&&!known.inSession || item.inSession===known.inSession&&item.server===bound?.server)unique.splice(unique.indexOf(known),1,item);
-    continue;
-   }
-   unique.push(item);
+  const byAccess=new Map();
+  for(const item of machines.values()){
+   if(item.server===fallback||!sameAccess(item,reference))continue;
+   const key=accessOf(item),known=byAccess.get(key);
+   if(!known||preferCandidate(item,known,bound?.server))byAccess.set(key,item);
   }
-  // Секция поставки вытеснена только тогда, когда её закрыл поднятый сервер с той же точкой
-  // доступа: привязка уже ведёт на подтверждённого кандидата либо кандидат один и привязка
-  // пишется этим же шагом. Привязка на стороннюю инсталляцию доступ поставки не отменяет.
-  const available=item=>!listFile||item.inSession;
-  const single=unique.length===1&&available(unique[0]);
-  const keeper=bound&&unique.some(item=>item.server===bound.server&&available(item))?bound.server
-    :(!bound&&single?unique[0].server:null);
-  // Привязка уже ведёт на кандидата сверки — менять в карте нечего. Расхождение (привязка на
-  // другое имя, а кандидат один) — не автопривязка: запись человека старше этого сверки.
-  const alreadyBound=!!bound&&unique.some(item=>item.server===bound.server);
+  const unique=Array.from(byAccess.values(),item=>({server:item.server,level:item.level,...pick(item),inSession:item.inSession}));
+  const ready=unique.filter(item=>item.inSession);
+  const boundCandidate=bound&&ready.find(item=>item.server===bound.server);
+  const inSession=lifted.get(server)?.state==='ready';
+  let decision='нет дубля';
+  if(inSession)decision=bound?'привязка сохранена':'оставить сервер поставки';
+  else if(!hasStatus&&(unique.length||!bindingKnown))decision='проверить статус клиента';
+  else if(hasStatus&&lifted.has(server)&&!lifted.get(server).state)decision='проверить статус клиента';
+  else if(ready.length===1)decision=bound?'перепривязка: подтвердить замену':'автопривязка';
+  else if(ready.length>1)decision='вопрос человеку';
+  else if(lifted.get(server)?.state==='pending-approval')decision='ожидает подтверждения';
+  else if(hasStatus&&(unique.length||scope===service||bound||lifted.has(server)))decision='проверить подключение';
+  const choices=ready.map(item=>item.server);
+  const target=decision==='автопривязка'||decision==='перепривязка: подтвердить замену'?choices[0]:null;
+  const keeper=boundCandidate?.server||(decision==='автопривязка'?target:null);
   services.push({
    service,
    displayName:entry.displayName||service,
@@ -67,17 +65,13 @@ function survey(cwd,{listFile=null,plan:processName=null,params={},clientFile=nu
    server,
    source:bound?bound.level+'/mcpNames':fallback?'defaultServer':'не привязано',
    candidates:unique,
-   // Решает человек только там, где кандидатов несколько, точку доступа сверить не с чем или
-   // привязка ведёт на не поднятое имя: один кандидат с совпавшей точкой доступа привязывается
-   // сразу, согласия не требуется. Один кандидат не отменяет привязку, которую человек сделал
-   // на другое имя: такая замена — отдельное решение, а не автопривязка.
-   decision:!bindingKnown?'вопрос человеку':unique.length===0?'нет дубля':single?(bound&&!alreadyBound?'перепривязка: подтвердить замену':'автопривязка'):'вопрос человеку',
+   decision,choices,target,
    // С чем сверялось: имя секции поставки, её адрес (у локального сервера — переменная env вида
    // BITBUCKET_URL, она называется явно) или файл запуска. Без этого «нет дубля» не отличить от
    // «сверять было не с чем».
    match:!reference?'секции поставки в настройках нет':reference.url?'адрес секции поставки'+(reference.urlKey&&reference.urlKey!=='httpUrl'?' ('+reference.urlKey+')':''):'файл запуска секции поставки',
    verified:!!reference,
-   inSession:lifted.get(server)?.state==='ready',
+   inSession,
    replacedDelivery:keeper?{section:fallback,server:keeper}:null
   });
  }
@@ -93,6 +87,14 @@ function survey(cwd,{listFile=null,plan:processName=null,params={},clientFile=nu
  // Имя кандидата занято этим же прогоном: его секция не «без алиаса», а та, что остаётся после
  // чистки. Без этого сверка предлагала бы вырезать выжившую секцию и оставить дубль поставки.
  for(const item of services)for(const cand of item.candidates)known.add(cand.server);
+ // Проверяем все обращения после предложенных привязок, прежде чем рекомендовать удаление секции.
+ const usedServers=new Set([...literalServers,...Object.values(config.mcpNames).map(item=>item.server)]);
+ for(const item of services){
+  usedServers.add((!scope||scope===item.service)&&item.decision==='автопривязка'?item.target:item.server);
+ }
+ for(const item of services){
+  if(item.replacedDelivery&&usedServers.has(item.replacedDelivery.section))item.replacedDelivery=null;
+ }
  const displacedSections=services.filter(item=>item.replacedDelivery).map(item=>({service:item.service,...item.replacedDelivery}));
  // Поднятый сервер связан с алиасом, если его имя — привязка алиаса или подтверждённый
  // кандидат сверки: иначе автопривязка выглядела бы как поднятое без алиаса.
@@ -139,15 +141,7 @@ function settingsOf(cwd){
  let data={};
  try{data=JSON.parse(fs.readFileSync(file,'utf8'));}catch{return {servers,readable:false,file};}
  for(const [name,config]of Object.entries(data.mcpServers||{})){
-  // У локального сервера адреса в транспорте нет: его точка доступа лежит в env секции
-  // (BITBUCKET_URL и подобные). Адрес HTTP-транспорта первее — его поднимает сам клиент.
-  const direct=typeof config.httpUrl==='string'?config.httpUrl.trim():typeof config.url==='string'?config.url.trim():null;
-  // Значение доступа иногда записано прямо в URL секции (`https://user:tok3n@host/mcp?token=…`):
-  // адрес очищается на входе, как и адреса из файла клиента и из вывода клиента, — иначе он
-  // уехал бы в печатную сводку и в сохраняемый --json.
-  const address=isUrl(direct)?clientSettings.safeUrl(direct):null;
-  const urls=address?[{key:'httpUrl',url:address},...clientSettings.urlsOf(config).filter(item=>item.url!==address)]:clientSettings.urlsOf(config);
-  servers.set(name,{url:urls.length?urls[0].url:null,urlKey:urls.length?urls[0].key:null,urls:urls.map(item=>item.url),script:scriptOf(config)});
+  servers.set(name,{...clientSettings.endpoint(config),script:scriptOf(config)});
  }
  return {servers,readable:true,file};
 }
@@ -202,7 +196,11 @@ function sameAccess(left,right){
 // Одна точка доступа для сведения разных имён одного сервера: набор адресов либо путь внутри .gigacode/mcp.
 function accessOf(entry){
  const urls=addresses(entry);
- return urls.length?'url:'+[...new Set(urls)].sort().join(','):'script:'+relativeScript(entry.script||'');
+ return urls.length?'url:'+JSON.stringify([...new Set(urls)].sort()):'script:'+relativeScript(entry.script||'');
+}
+function preferCandidate(candidate,previous,boundServer){
+ if(candidate.inSession!==previous.inSession)return candidate.inSession;
+ return candidate.server===boundServer;
 }
 function relativeScript(file){
  const value=normalize(file);
@@ -214,7 +212,7 @@ function pick(entry){return entry?{url:entry.url||null,urlKey:entry.urlKey||null
 
 module.exports={survey,settingsOf,machinesOf,sameAccess,addresses};
 
-const USAGE='Использование: node tools/kit.js access [survey|plan|status] [--list <файл вывода mcp list>] [--client <файл настроек клиента>] [--process <имя> [--params <файл>]] [--json]';
+const USAGE='Настройка: node tools/kit.js access apply --service <алиас> [--select <сервер>] [--cli <путь к lib/cli.js>]\nСверка: node tools/kit.js access [survey|plan|status] [--list <файл вывода mcp list>] [--client <файл настроек клиента>] [--process <имя> [--params <файл>]] [--json]';
 
 // Все сигналы «сверяли было не с чем»: без них пустой список дублей читается как «дублей нет»,
 // хотя сравнение просто не выполнялось. Печатаются в каждом режиме, где есть обычный вывод.
@@ -228,18 +226,24 @@ function notesOf(result){
 
 if(require.main===module){
  const args=process.argv.slice(2),options={};
- let mode='survey';
+ const mode=['survey','plan','status','apply'].includes(args[0])?args.shift():'survey';
+ const flags={'--list':'listFile','--client':'clientFile','--service':'service','--select':'select','--cli':'cli','--process':'plan','--plan':'plan','--params':'params'};
  for(let i=0;i<args.length;i++){
   const arg=args[i];
-  if(['survey','plan','status'].includes(arg))mode=arg;
-  else if(arg==='--list')options.listFile=args[++i];
-  else if(arg==='--client')options.clientFile=args[++i];
-  else if(arg==='--process'||arg==='--plan')options.plan=args[++i];
-  else if(arg==='--params')options.params=JSON.parse(fs.readFileSync(args[++i],'utf8'));
-  else if(arg==='--json')options.json=true;
-  else{console.error(USAGE);process.exitCode=2;break;}
+  if(arg==='--json')options.json=true;
+  else if(Object.hasOwn(flags,arg)&&args[i+1]&&!args[i+1].startsWith('--')){
+   const value=args[++i];options[flags[arg]]=arg==='--params'?JSON.parse(fs.readFileSync(value,'utf8')):value;
+  }else{console.error(USAGE);process.exitCode=2;return;}
  }
- if(process.exitCode)return;
+ if(mode==='apply'){
+  if(!options.service||options.listFile||options.clientFile||options.plan||options.params){console.error(USAGE);process.exitCode=2;return;}
+  require('./access-apply').apply(root(),options,survey).then(
+   result=>console.log(JSON.stringify(result,null,2)),
+   error=>{console.error(error instanceof SyntaxError?'Проверьте формат JSON в настройках копии':error.message);process.exitCode=1;}
+  );
+  return;
+ }
+ if(options.select||options.cli||options.service){console.error(USAGE);process.exitCode=2;return;}
  if(mode==='plan'&&!options.plan){console.error('Для access plan нужен --process <имя>\n'+USAGE);process.exitCode=2;return;}
  if(mode==='status'){
   const result=survey(root(),{listFile:options.listFile,clientFile:options.clientFile});
@@ -261,20 +265,25 @@ if(require.main===module){
  // пишется в mcpNames: привязывается имя кандидата из колонки «привязать». Пока mcpNames пуст,
  // в «разрешено» всегда defaultServer поставки, и перенести его в mcpNames значит не связать ничего.
  const rows=[['алиас','разрешено','источник','совпадение','привязать','решение']];
- for(const item of result.services)rows.push([item.service,item.server||'—',item.source,item.match,item.candidates.map(c=>c.server).join(', ')||'—',item.decision]);
+ for(const item of result.services){
+  let target='—';
+  if(item.decision==='автопривязка'||item.decision==='перепривязка: подтвердить замену')target=item.target;
+  else if(item.decision==='вопрос человеку')target=item.choices.join(', ');
+  rows.push([item.service,item.server||'—',item.source,item.match,target,item.decision]);
+ }
  const width=rows[0].map((_,i)=>Math.max(...rows.map(row=>String(row[i]).length)));
  for(const row of rows)console.log(row.map((cell,i)=>String(cell).padEnd(width[i])).join('  '));
  // Готовые пары для config/my/config.json: брать их нужно отсюда, а не из колонки «разрешено».
- const bind=result.services.filter(item=>item.decision==='автопривязка').map(item=>`${item.service} → ${item.candidates[0].server}`);
- if(bind.length)console.log(`\nЗаписать в mcpNames: ${bind.join(', ')}`);
+ const bind=result.services.filter(item=>item.decision==='автопривязка').map(item=>`${item.service} → ${item.target}`);
+ if(bind.length)console.log(`\nПривязки для access apply: ${bind.join(', ')}`);
  // Уже сделанную привязку сверка не подменяет: замена точки доступа — решение человека,
  // иначе одна совпавшая секция переписывала бы выбор владельца без вопроса.
  const repin=result.services.filter(item=>item.decision==='перепривязка: подтвердить замену');
- if(repin.length)console.log(`Перепривязка требует ответа человека: ${repin.map(item=>`${item.service}: сейчас ${item.binding.server} (${item.binding.level}), кандидат ${item.candidates[0].server}`).join('; ')} — в mcpNames не записывать без его ответа`);
+ if(repin.length)console.log(`Перепривязка требует ответа человека: ${repin.map(item=>`${item.service}: сейчас ${item.binding.server} (${item.binding.level}), кандидат ${item.target}`).join('; ')} — в mcpNames не записывать без его ответа`);
  // Привязка на не поднятое имя не проходит молча: план прогона выдал бы вызов несуществующего сервера.
  const stale=result.services.filter(item=>item.binding&&item.bindingKnown===false);
- if(stale.length)console.log(`Привязки ведут на не поднятое имя: ${stale.map(item=>`${item.service} → ${item.binding.server} (${item.source})`).join(', ')} — подними этот сервер или поправь mcpNames`);
- if(result.displacedSections.length)console.log(`\nВырезать секции поставки: ${result.displacedSections.map(item=>`${item.section} → ${item.server}`).join(', ')} — их закрыл поднятый сервер с той же точкой доступа`);
+ if(stale.length)console.log(`Привязки ведут на не поднятое имя: ${stale.map(item=>`${item.service} → ${item.binding.server} (${item.source})`).join(', ')} — проверь текущий статус подключения`);
+ if(result.displacedSections.length)console.log(`\nСекции для очистки через access apply: ${result.displacedSections.map(item=>`${item.section} → ${item.server}`).join(', ')} — их закрыл поднятый сервер с той же точкой доступа`);
  if(result.extraServers.length)console.log(`\nПоднято без алиаса: ${result.extraServers.map(item=>item.server).join(', ')}`);
  if(result.literalServers.length)console.log(`Прямые имена серверов в записях конфига (без суффикса -alias): ${result.literalServers.join(', ')} — работают только на этой машине`);
  if(result.unusedSections.length)console.log(`Секции без алиаса: ${result.unusedSections.join(', ')} — не удалять: эти имена не связаны со справочником`);

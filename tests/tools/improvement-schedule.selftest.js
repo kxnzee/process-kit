@@ -17,6 +17,12 @@ async function run() {
     process.env.GIGACODE_HOME = path.join(workspace, 'profile');
     process.env.ROCKIT_GIGACODE_WORKSPACE_URL = 'http://127.0.0.1:12345';
     process.env.QWEN_CODE_SESSION_ID = randomUUID();
+    globalThis.fetch = async (url, { method }) => {
+      assert.equal(method, 'GET');
+      assert.equal(new URL(url).pathname, '/workspace/agents');
+      return Response.json({ workspaceCwd: path.join(workspace, 'missing') });
+    };
+    await assert.rejects(manage(['enable', '0 17 * * 5']), { message: 'workspace-mismatch' });
     globalThis.fetch = async (url, { method, body }) => {
       const route = new URL(url).pathname;
       if (method === 'GET' && route === '/workspace/agents') return Response.json({ workspaceCwd: workspace });

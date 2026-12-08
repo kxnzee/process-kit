@@ -10,6 +10,7 @@ const MAX_FILE_BYTES = 8 * 1024 * 1024;
 const MAX_CONVERSATIONS = 30;
 const MAX_PER_CONVERSATION = 6;
 const MAX_CHARS_PER_CONVERSATION = 1200;
+const OVER_MESSAGE_LIMIT = Symbol('over-message-limit');
 const BUILTIN_CONTEXT = /<qwen:(user-prompt-submit-context|session-start-context)\b[^>]*>[\s\S]*?<\/qwen:\1>/gi;
 
 function messageText(record) {
@@ -30,7 +31,7 @@ function messageText(record) {
     [original] = authoredParts;
   }
   const text = original.replace(BUILTIN_CONTEXT, '').trim();
-  if (text.length > MAX_CHARS_PER_CONVERSATION * 2 || Array.from(text).length > MAX_CHARS_PER_CONVERSATION) return '';
+  if (text.length > MAX_CHARS_PER_CONVERSATION * 2 || Array.from(text).length > MAX_CHARS_PER_CONVERSATION) return OVER_MESSAGE_LIMIT;
   if (/(?:\/|:)(?:rk-)?agent-improvement\b|\x60{3}|-----BEGIN |\bBearer\s+\S|\$secret:|<[\/]?(?:qwen:|state_snapshot\b)|\b(?:token|secret|password|api[_-]?key)\s*[:=]/i.test(text)) return '';
   return text.replace(/https?:\/\/[^\s<>]+/gi, '[ссылка]').replace(/[\w.+-]+@[\w.-]+\.[a-z]{2,}/gi, '[адрес]');
 }
@@ -80,6 +81,10 @@ function readConversation(file, sourceKey, since, now) {
     if (record.type !== 'user') continue;
     const text = messageText(record);
     currentMessage = null;
+    if (text === OVER_MESSAGE_LIMIT) {
+      partial = true;
+      continue;
+    }
     if (!text) continue;
     const id = digest([sourceKey, record.uuid ?? null, time, text]).slice(0, 24);
     currentMessage = { id, time, text };

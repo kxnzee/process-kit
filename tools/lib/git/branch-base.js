@@ -21,16 +21,15 @@ function branchBase(git, branch) {
   const configPath = branch === 'my' ? 'config/my/config.json' : 'config/team/config.json';
   const recorded = git('config', '--local', '--get', `branch.${branch}.rockitBase`);
   if (recorded !== null) {
-    if (!fullSha.test(recorded) || git('merge-base', '--is-ancestor', recorded, 'HEAD') === null) {
-      return { base: null, invalid: true };
+    if (!fullSha.test(recorded)) return { base: null, invalid: true };
+    if (git('merge-base', '--is-ancestor', recorded, 'HEAD') !== null) {
+      const configAtBase = git('ls-tree', recorded, '--', configPath);
+      if (configAtBase === null) return { base: null, invalid: true };
+      if (configAtBase === '') return { base: recorded, invalid: false };
     }
-    const configAtBase = git('ls-tree', recorded, '--', configPath);
-    if (configAtBase === null) return { base: null, invalid: true };
-    if (configAtBase === '') return { base: recorded, invalid: false };
-    // Older recovery could save the tip of a re-created my ref. The owner's
-    // config already exists there, so that commit cannot be the original base.
   }
 
+  // A stale SHA or a saved tip containing the owner's config requires evidence from this branch.
   const base = baseFromHistory(git, configPath);
   return { base, invalid: recorded !== null && base === null };
 }

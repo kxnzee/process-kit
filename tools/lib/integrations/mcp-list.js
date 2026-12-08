@@ -11,22 +11,27 @@ const ANSI=/\u001b\[[0-9;]*m/g;
 const {safeUrl}=require('./client-settings');
 function parse(text){
  const servers=[],unknown=[];
+ let current=null;
  for(const raw of String(text||'').split(/\r?\n/)){
-  const line=raw.replace(ANSI,'').replace(/\s+$/,'');
+  const line=raw.replace(ANSI,'').trimEnd();
   if(!line.trim())continue;
-  // Знак состояния у клиента свой: ✓ подключён, ✗ не поднялся. Имя идёт сразу за ним.
-  const head=line.match(/^\s*(\S+)?\s*([A-Za-z0-9][A-Za-z0-9._-]*):\s+(.*)$/);
-  if(!head||!/^[✓✗✔✘√×]$/.test(head[1]||'')||/^configured/i.test(line.trim())){
-   const url=line.match(/https?:\/\/[^\s,;)]+/i);
-   if(url&&servers.length)servers[servers.length-1].url=safeUrl(url[0]);
-   else if(/^[-•]\s*\S/.test(line)||/^\s{2,}\S/.test(line)){if(servers.length)servers[servers.length-1].detail=(servers[servers.length-1].detail||'')+scrub(line).trim()+' ';}
-   else unknown.push(scrub(line).trim());
+  const head=line.match(/^\s*([✓✗✔✘√×●])\s*([A-Za-z0-9][A-Za-z0-9._-]*):\s+(.*)$/);
+  if(!head){
+   // Only an explicit URL continuation belongs to the preceding server. A new
+   // or unknown status row must never donate its endpoint to another name.
+   const address=line.match(/^\s+(?:(?:url|address|адрес)\s*:\s*)?(https?:\/\/[^\s,;)]+)\s*$/i);
+   if(current&&address&&!current.url)current.url=safeUrl(address[1]);
+   else if(current&&/^(?:\s{2,}[\wа-яё]|[-•]\s+)/iu.test(line))current.detail=(current.detail||'')+scrub(line).trim()+' ';
+   else {current=null;unknown.push(scrub(line).trim());}
    continue;
   }
-  const name=head[2],rest=head[3]||'';
+  const [,mark,name,rest]=head;
   const url=rest.match(/https?:\/\/[^\s,;)]+/i);
   const transport=rest.match(/\(([a-z-]+)\)/i);
-  servers.push({name,url:url?safeUrl(url[0]):null,script:scriptOf(rest),transport:transport?transport[1]:null,state:/^[✗✘×]$/.test(head[1])?'failed':stateOf(rest.split(/\s-\s/).pop()),line:scrub(line).trim()});
+  const status=rest.split(/\s-\s/).pop();
+  const state=/^[✗✘×]$/.test(mark)?'failed':mark==='●'&&!/pending approval/i.test(status)?null:stateOf(status);
+  current={name,url:url?safeUrl(url[0]):null,script:scriptOf(rest),transport:transport?transport[1]:null,state,line:scrub(line).trim()};
+  servers.push(current);
  }
  return {servers,unknown};
 }
@@ -41,6 +46,7 @@ function scriptOf(rest){
 }
 function stateOf(text){
  const value=String(text||'').trim().toLowerCase().replace(/^подключение\s*:\s*/,'');
+ if(/^pending approval$/.test(value))return 'pending-approval';
  if(/\b(failed|error|disconnected|not connected|not ready|timed out)\b|ошибк|не удалось|не подключ|отключ/.test(value))return 'failed';
  if(/^(?:недоступ(?:ен|на|но|ны)|не\s+готов(?:а|о|ы)?)(?=$|[\s:.,(])/.test(value))return 'failed';
  if(/^(?:connected|ready|ok|подключ[её]н(?:а|о|ы)?|готов(?:а|о|ы)?)(?:\s+\(\d+ tools?\))?$/.test(value))return 'ready';

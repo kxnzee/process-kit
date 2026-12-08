@@ -1,6 +1,7 @@
 'use strict';
 
 const fs = require('node:fs');
+const path = require('node:path');
 const { randomUUID } = require('node:crypto');
 const { workspaceState, readEvents, publishReviewUpdate } = require('./storage.cjs');
 
@@ -52,13 +53,28 @@ function api(endpoint) {
   };
 }
 
+function verifyWorkspace(reportedPath, cwd) {
+  if (typeof reportedPath !== 'string' || !path.isAbsolute(reportedPath)) throw new Error('workspace-mismatch');
+  let resolved;
+  try {
+    resolved = fs.realpathSync(reportedPath);
+  } catch (error) {
+    if (error.code === 'ENOENT' || error.code === 'ENOTDIR') throw new Error('workspace-mismatch');
+    throw new Error('workspace-path-unavailable');
+  }
+  if (resolved !== cwd) throw new Error('workspace-mismatch');
+}
+
 function claim(directory, action) {
   for (let i = 0; i < 4; i++) {
     const events = readEvents(directory);
     const previous = binding(events);
     if (previous.owner) {
       try { process.kill(previous.owner, 0); }
-      catch (error) { if (error.code === 'ESRCH') previous.owner = null; }
+      catch (error) {
+        if (error.code !== 'ESRCH') throw new Error('schedule-owner-unverified');
+        previous.owner = null;
+      }
       if (previous.owner) throw new Error('schedule-busy');
     }
     const state = { key: previous.key || randomUUID(), taskId: previous.taskId, sessionId: previous.sessionId,
@@ -94,7 +110,7 @@ async function manage([action, expression, ...extra]) {
     const endpoint = new URL(address).href.replace(/\/$/, '');
     const request = api(endpoint);
     const info = await request(new URL(endpoint).pathname === '/' ? '/workspace/agents' : '/agents');
-    if (typeof info.workspaceCwd !== 'string' || fs.realpathSync(info.workspaceCwd) !== cwd) throw new Error('workspace-mismatch');
+    verifyWorkspace(info?.workspaceCwd, cwd);
     // The verified workspace inventory survives resetting this copy's local journal.
     const owned = task => taskKey(task) || legacyPrompt.test(task.prompt?.trim());
     const list = async () => {

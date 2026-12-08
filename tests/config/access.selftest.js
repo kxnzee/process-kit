@@ -39,12 +39,12 @@ try{
   assert.equal(service(result,'jira-sigma-alias').server,'rk-jira');
  });
 
- check('MCP-003: the same address under another section asks the person instead of picking silently',()=>{
+ check('MCP-003: without session status the same address only triggers a client check',()=>{
   sections({'rk-jira':{httpUrl:'https://api.example.invalid/jira/mcp'},'rk-jira-2':{httpUrl:'https://api.example.invalid/jira/mcp'},'rk-bitbucket':{args:['.gigacode/mcp/bitbucket-mcp/dist/index.js']},'rk-email':{args:['.gigacode/mcp/mcp-email/dist/index.js']}});
   const result=survey(tmp,{clientFile:CLIENT});
   assert.deepEqual(service(result,'jira-sigma-alias').candidates.map(item=>item.server),['rk-jira-2']);
   assert.equal(service(result,'jira-sigma-alias').candidates[0].level,'проектный файл');
-  assert.equal(service(result,'jira-sigma-alias').decision,'автопривязка');
+  assert.equal(service(result,'jira-sigma-alias').decision,'проверить статус клиента');
   assert.equal(service(result,'bitbucket-ci-alias').decision,'нет дубля');
  });
 
@@ -55,8 +55,75 @@ try{
   const jira=service(result,'jira-sigma-alias');
   assert.equal(jira.candidates[0].state,'failed');
   assert.equal(jira.candidates[0].inSession,false);
-  assert.equal(jira.decision,'вопрос человеку');
+  assert.equal(jira.decision,'проверить подключение');
   assert.equal(jira.replacedDelivery,null);
+ });
+
+ check('MCP candidates are grouped by their complete set of addresses',()=>{
+  const shared='https://demo.invalid/jira',second='https://other.invalid/jira';
+  const section=(a,b)=>({env:{FIRST_URL:a,SECOND_URL:b}});
+  const candidates=(other)=>{
+   write('mcp-list.txt','✓ one: Connected\n✓ two: Connected');
+   sections({'rk-jira':{httpUrl:shared},one:section(shared,second),two:other});
+   return service(survey(tmp,{clientFile:CLIENT,listFile:'mcp-list.txt'}),'jira-sigma-alias');
+  };
+  const different=candidates(section(shared,'https://third.invalid/jira'));
+  assert.deepEqual(different.candidates.map(item=>item.server),['one','two']);
+  assert.equal(different.decision,'вопрос человеку');
+  for(const listing of ['✓ rk-jira: Connected\n✗ one: Disconnected\n✗ two: Disconnected',
+                         '✓ rk-jira: Connected\n✓ one: Connected\n✓ two: Connected']){
+   write('mcp-list.txt',listing);
+   const activeDefault=service(survey(tmp,{listFile:'mcp-list.txt',clientFile:CLIENT}),'jira-sigma-alias');
+   assert.equal(activeDefault.decision,'оставить сервер поставки');
+   assert.equal(activeDefault.server,'rk-jira');
+   assert.equal(activeDefault.replacedDelivery,null);
+  }
+  write('mcp-list.txt','✓ two: Connected');
+  const soleReady=service(survey(tmp,{listFile:'mcp-list.txt',clientFile:CLIENT}),'jira-sigma-alias');
+  assert.equal(soleReady.decision,'автопривязка');
+  assert.equal(soleReady.target,'two');
+  write('config/my/config.json',JSON.stringify({schemaVersion:2,teamId:null,profile:{name:'Test',email:'test@example.invalid'},storage:{mode:'local'},mcpNames:{'jira-sigma-alias':'two'}}));
+  try{
+   write('mcp-list.txt','✓ one: Connected\n✓ two: Connected');
+   const chosen=service(survey(tmp,{listFile:'mcp-list.txt',clientFile:CLIENT}),'jira-sigma-alias');
+   assert.equal(chosen.decision,'привязка сохранена');
+   assert.equal(chosen.server,'two');
+   assert.equal(chosen.replacedDelivery.server,'two');
+  }finally{fs.rmSync(path.join(tmp,'config/my/config.json'),{force:true});}
+  const reordered=candidates(section(second,shared));
+  assert.deepEqual(reordered.candidates.map(item=>item.server),['one']);
+  assert.equal(reordered.decision,'автопривязка');
+ });
+
+ check('client address sets distinguish local servers and HTTP uses its transport address',()=>{
+  const shared='https://demo.invalid/jira';
+  sections({'rk-jira':{httpUrl:shared}});
+  clientSettings({
+   one:{env:{FIRST_URL:shared,SECOND_URL:'https://one.invalid'}},
+   two:{env:{FIRST_URL:shared,SECOND_URL:'https://two.invalid'}},
+   other:{httpUrl:'https://other.invalid',env:{MONITOR_URL:shared}}
+  });
+  try{
+   write('mcp-list.txt','✓ one: Connected\n✓ two: Connected\n✓ other: Connected');
+   const jira=service(survey(tmp,{listFile:'mcp-list.txt',clientFile:CLIENT}),'jira-sigma-alias');
+   assert.deepEqual(jira.candidates.map(item=>item.server),['one','two']);
+   assert.equal(jira.candidates[0].urlKey,'FIRST_URL');
+   assert.equal(jira.decision,'вопрос человеку');
+  }finally{clientSettings({});}
+ });
+
+ check('a second alias keeps a supply section that the first alias can replace',()=>{
+  const url='https://demo.invalid/jira';
+  sections({'rk-jira':{httpUrl:url},one:{httpUrl:url}});
+  write('config/my/config.json',JSON.stringify({schemaVersion:2,teamId:null,profile:{name:'Test',email:'test@example.invalid'},storage:{mode:'local'},mcpNames:{'jira-delta-alias':'rk-jira'}}));
+  try{
+   write('mcp-list.txt','✓ one: Connected');
+   const result=survey(tmp,{clientFile:CLIENT,listFile:'mcp-list.txt'});
+   const jira=service(result,'jira-sigma-alias');
+   assert.equal(jira.decision,'автопривязка');
+   assert.equal(jira.replacedDelivery,null);
+   assert.deepEqual(result.displacedSections,[]);
+  }finally{fs.rmSync(path.join(tmp,'config/my/config.json'),{force:true});}
  });
 
  check('MCP-004: a name from the owner overrides the supply default and is visible as the source',()=>{
@@ -146,7 +213,8 @@ try{
  check('MCP-011: the displaced supply section is named for removal and the kept name is not offered as unused',()=>{
   clientSettings({});
   sections({'rk-jira':{httpUrl:'https://api.example.invalid/jira/mcp'},'rk-jira-2':{httpUrl:'https://api.example.invalid/jira/mcp'},'rk-bitbucket':{args:['.gigacode/mcp/bitbucket-mcp/dist/index.js']},'rk-email':{args:['.gigacode/mcp/mcp-email/dist/index.js']}});
-  const result=survey(tmp,{clientFile:CLIENT});
+  write('mcp-list.txt','✓ rk-jira-2: Connected');
+  const result=survey(tmp,{clientFile:CLIENT,listFile:'mcp-list.txt'});
   assert.equal(service(result,'jira-sigma-alias').decision,'автопривязка');
   // Чистку называет явная строка: секция поставки и поднятое имя, которое её закрыло.
   assert.deepEqual(result.displacedSections,[{service:'jira-sigma-alias',section:'rk-jira',server:'rk-jira-2'}]);
@@ -164,7 +232,7 @@ try{
    mine({'jira-sigma-alias':'rk-jira1'});
    const typo=survey(tmp,{clientFile:CLIENT});
    assert.equal(service(typo,'jira-sigma-alias').bindingKnown,false);
-   assert.equal(service(typo,'jira-sigma-alias').decision,'вопрос человеку');
+   assert.equal(service(typo,'jira-sigma-alias').decision,'проверить статус клиента');
    // Опечатка в привязке не вытесняет секцию поставки и не проходит как здоровая.
    assert.deepEqual(typo.displacedSections,[]);
    mine({'jira-sigma-alias':'rk-jira'});
@@ -181,7 +249,8 @@ try{
   sections({'rk-jira':{httpUrl:'https://api.example.invalid/jira/mcp'},'rk-jira-2':{httpUrl:'https://api.example.invalid/jira/mcp'},'my-jira':{httpUrl:'https://own.example.invalid/jira/mcp'},'rk-bitbucket':{args:['.gigacode/mcp/bitbucket-mcp/dist/index.js']},'rk-email':{args:['.gigacode/mcp/mcp-email/dist/index.js']}});
   write('config/my/config.json',JSON.stringify({schemaVersion:2,teamId:null,profile:{name:'Test',email:'test@example.invalid'},storage:{mode:'local'},taskStores:[],codeStores:[],defaults:{},preferences:{},mcpNames:{'jira-sigma-alias':'my-jira'}}));
   try{
-   const result=survey(tmp,{clientFile:CLIENT});
+   write('mcp-list.txt','✓ rk-jira-2: Connected');
+   const result=survey(tmp,{clientFile:CLIENT,listFile:'mcp-list.txt'});
    const jira=service(result,'jira-sigma-alias');
    assert.equal(jira.bindingKnown,true);
    assert.deepEqual(jira.candidates.map(item=>item.server),['rk-jira-2']);
@@ -192,12 +261,12 @@ try{
    // Секция поставки не предлагается к вырезке, пока привязка ведёт на другое имя.
    assert.deepEqual(result.displacedSections,[]);
    // Подсказка под таблицей — что берёт на себя агент: она не должна звать перезаписывать карту.
-   const out=execFileSync('node',[path.join(__dirname,'..','..','tools','lib','config','access.js'),'--client',CLIENT],{cwd:tmp,encoding:'utf8'});
-   assert.ok(!/Записать в mcpNames:.*jira-sigma-alias/.test(out),'сверка предложила записать привязку поверх существующей: '+out);
+   const out=execFileSync('node',[path.join(__dirname,'..','..','tools','lib','config','access.js'),'--client',CLIENT,'--list','mcp-list.txt'],{cwd:tmp,encoding:'utf8'});
+   assert.ok(!/Привязки для access apply:.*jira-sigma-alias/.test(out),'сверка предложила записать привязку поверх существующей: '+out);
    assert.ok(/Перепривязка требует ответа человека:.*jira-sigma-alias.*кандидат rk-jira-2/.test(out),'расхождение привязки не названо отдельным решением: '+out);
-   // Здоровый случай (привязка ведёт на самого кандидата) остаётся автопривязкой.
+   // Действующая привязка не требует повторной записи.
    write('config/my/config.json',JSON.stringify({schemaVersion:2,teamId:null,profile:{name:'Test',email:'test@example.invalid'},storage:{mode:'local'},taskStores:[],codeStores:[],defaults:{},preferences:{},mcpNames:{'jira-sigma-alias':'rk-jira-2'}}));
-   assert.equal(service(survey(tmp,{clientFile:CLIENT}),'jira-sigma-alias').decision,'автопривязка');
+   assert.equal(service(survey(tmp,{clientFile:CLIENT,listFile:'mcp-list.txt'}),'jira-sigma-alias').decision,'привязка сохранена');
   }finally{fs.rmSync(path.join(tmp,'config/my/config.json'),{force:true});}
  });
 

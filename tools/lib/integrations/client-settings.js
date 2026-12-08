@@ -7,7 +7,11 @@
 // два имени одной системы надо по адресу, а не по каталогу, из которого её подняли.
 const fs=require('node:fs'),os=require('node:os'),path=require('node:path');
 const URL_VARIABLE=/^[A-Za-z0-9_]*URL$/;
-function file(){return path.join(os.homedir(),'.gigacode','settings.json');}
+function file(){
+ const configured=process.env.GIGACODE_HOME||path.join(os.homedir(),'.gigacode');
+ const home=/^~(?:[/\\]|$)/.test(configured)?path.join(os.homedir(),configured.slice(2)):path.resolve(configured);
+ return path.join(home,'settings.json');
+}
 // Адрес точки доступа печатается в сводке и попадает в сохраняемый --json, поэтому из него
 // вырезаются userinfo (`https://user:tok3n@host/…`) и запрос с фрагментом (`?token=…`): значение
 // доступа, записанное прямо в URL секции, не должно утекать в вывод прогона. Точка доступа при
@@ -26,17 +30,20 @@ function urlsOf(config){
  }
  return urls;
 }
+// Для HTTP точка доступа задаётся транспортом. Адреса из env нужны для локального сервера.
+function endpoint(config){
+ const direct=typeof config?.httpUrl==='string'?config.httpUrl.trim():typeof config?.url==='string'?config.url.trim():null;
+ const urls=/^https?:\/\/\S+$/i.test(direct||'')?[{key:'httpUrl',url:safeUrl(direct)}]:urlsOf(config);
+ return {url:urls[0]?.url||null,urlKey:urls[0]?.key||null,urls:urls.map(item=>item.url)};
+}
 function endpoints(clientFile=file()){
  try{
   const data=JSON.parse(fs.readFileSync(clientFile,'utf8'));
   const servers=new Map();
   for(const [name,config]of Object.entries(data&&data.mcpServers&&typeof data.mcpServers==='object'?data.mcpServers:{})){
-   // Адрес HTTP-транспорта — тоже точка доступа, она идёт в приоритет перед переменной env.
-   const direct=typeof config?.httpUrl==='string'?config.httpUrl.trim():typeof config?.url==='string'?config.url.trim():null;
-   const urls=direct&&/^https?:\/\/\S+$/i.test(direct)?[{key:'httpUrl',url:safeUrl(direct)},...urlsOf(config)]:urlsOf(config);
-   servers.set(name,{urls,url:urls.length?urls[0].url:null,key:urls.length?urls[0].key:null,script:null});
+   servers.set(name,{...endpoint(config),script:null});
   }
   return {file:clientFile,servers,readable:true};
  }catch{return {file:clientFile,servers:new Map(),readable:false};}
 }
-module.exports={file,endpoints,urlsOf,safeUrl};
+module.exports={file,endpoints,endpoint,urlsOf,safeUrl};

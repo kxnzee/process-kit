@@ -34,7 +34,7 @@ JSON-строка на месте пути не принимается. Посл
 | recover | output | Завершить прерванную запись и получить следующую карточку без повтора внешнего действия. |
 | retry | output, attemptId, effect: {source: mcp или user, requestId, outcome: not-applied, reference} | Только при достоверном отсутствии эффекта. Для повтора той же операции следующая карточка содержит готовый spec. |
 | execute | output, step; attemptId для уже начатой попытки | Выполнить объявленную локальную функцию и сохранить результат. Не вызывает MCP и не выполняет act. |
-| begin | output, step; для live act approval: {source: conversation, requestId, outcome: approved} или готовый spec карточки повтора | Только текущий узел после choose. Результат содержит pending.params и attemptId. |
+| begin | output, step; для live act approval: {source: conversation, requestId, outcome: approved} или готовый spec карточки повтора | Только текущий узел после choose. Параметры находятся в `pending.params`, идентификатор попытки — в `pending.id`. |
 | save | output, step, attemptId, artifact, extension: json/md/txt, content, next; для live act effect: {source: mcp или user, requestId, outcome: applied, reference} | После действия: artifact и next ровно из шага, JSON content — объект, текст — строка. |
 | enter | output, step | Для узла процесс:, step — узел родителя, не имя ребёнка. |
 | leave | output | После end ребёнка; возвращает параметры и продолжение родителя. |
@@ -68,6 +68,11 @@ delegation:"agent" и требование передать шаг отдель�
 approvalRequest.id, в effect — effectRequest.id из текущей карточки. Reference
 содержит короткий идентификатор ответа или записи у провайдера. Источник mcp означает результат подключения, user — результат, который человек сам проверил для текущей попытки. Передавай идентификатор без полного ответа,
 URL и секретов. При неизвестном исходе оставь pending и продолжи сверку через recover.
+
+Для live act с согласием из диалога компактный ответ `begin` содержит `pending.operationId`.
+Если провайдер поддерживает ключ идемпотентности, передай это значение при первом вызове.
+В карточке `reconcile` от `next` или `recover` тот же ключ находится в поле `operationId`.
+При разрешённом повторе той же записи ключ сохраняется, а попытка получает новый `pending.id`.
 
 На branch используйте decisionMode карточки. При code выбор проверяется branchRule
 процесса; при model агент проверяет условия и передаёт непустой decision. Контроллер

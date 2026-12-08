@@ -72,6 +72,16 @@
   "hooks": {
     "PreToolUse": [
       {
+        "matcher": "^(Edit|Write|edit|write_file)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node tools/lib/config/access-edits.js",
+            "timeout": 2000
+          }
+        ]
+      },
+      {
         "matcher": "^(CronCreate|cron_create)$",
         "hooks": [
           {

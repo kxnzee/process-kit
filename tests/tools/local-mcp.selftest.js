@@ -55,7 +55,15 @@ const {check:inspect}=require('../../tools/lib/integrations/local-mcp-check');
   assert.ok(!result.lifted&&!result.secrets);
   assert.match(result.hints.join(' '),/--list <файл>/);
   assert.match(result.hints.join(' '),/--secrets <файл>/);
-  assert.match(result.hints.join(' '),/mcp-approval\.md/);
+  assert.equal(result.dataAccess,'not-checked');
+  assert.ok(result.servers.every(server=>server.clientState==='not-checked'));
+  assert.doesNotMatch(result.hints.join(' '),/mcp-approval\.md/);
+ });
+ write('pending.txt','● rk-jira: https://jira.invalid/mcp (http) - Pending approval');
+ result=await inspect(tmp,{listFile:'pending.txt'});
+ check('only a pending project server needs client approval',()=>{
+  assert.equal(result.servers.find(server=>server.name==='rk-jira').clientState,'pending-approval');
+  assert.match(result.hints.find(hint=>hint.includes('mcp-approval.md')),/rk-jira/);
  });
  const catalog=JSON.parse(ctx.fs.readFileSync(ctx.path.join(ctx.source,'config/master/config.json'),'utf8'));
  const settings=Object.fromEntries(Object.values(catalog.mcpServersAlias).map(({defaultServer})=>[defaultServer,{httpUrl:'https://demo.invalid/'+defaultServer}]));

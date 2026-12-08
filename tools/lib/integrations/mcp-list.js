@@ -40,9 +40,10 @@ function scriptOf(rest){
  return file?file[1]:null;
 }
 function stateOf(text){
- const value=String(text||'').toLowerCase();
+ const value=String(text||'').trim().toLowerCase().replace(/^подключение\s*:\s*/,'');
  if(/\b(failed|error|disconnected|not connected|not ready|timed out)\b|ошибк|не удалось|не подключ|отключ/.test(value))return 'failed';
- if(/\b(connected|ready|ok)\b|^подключ[её]н/.test(value))return 'ready';
+ if(/^(?:недоступ(?:ен|на|но|ны)|не\s+готов(?:а|о|ы)?)(?=$|[\s:.,(])/.test(value))return 'failed';
+ if(/^(?:connected|ready|ok|подключ[её]н(?:а|о|ы)?|готов(?:а|о|ы)?)(?:\s+\(\d+ tools?\))?$/.test(value))return 'ready';
  return null;
 }
 function byName(result){

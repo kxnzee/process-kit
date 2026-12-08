@@ -23,6 +23,9 @@ try{
   assert.equal(result.servers[1].transport,'stdio');
   assert.equal(result.servers[2].state,'failed');
   assert.equal(result.unknown.length,1);
+  const statuses=['Подключение: готово','Подключение: недоступно','Подключение: не готово','Подключение: ожидается','Подключён'];
+  const localized=mcpList.parse(statuses.map(status=>'✓ rk-jira: '+status).join('\n'));
+  assert.deepEqual(localized.servers.map(server=>server.state),['ready','failed','failed',null,'ready']);
  });
 
  check('MCP-002: a section without an address is not equal to a local server with a script',()=>{

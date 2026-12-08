@@ -212,7 +212,7 @@ function pick(entry){return entry?{url:entry.url||null,urlKey:entry.urlKey||null
 
 module.exports={survey,settingsOf,machinesOf,sameAccess,addresses};
 
-const USAGE='Настройка: node tools/kit.js access apply --service <алиас> [--select <сервер>] [--cli <путь к lib/cli.js>]\nСверка: node tools/kit.js access [survey|plan|status] [--list <файл вывода mcp list>] [--client <файл настроек клиента>] [--process <имя> [--params <файл>]] [--json]';
+const USAGE='Настройка: node tools/kit.js access apply --service <алиас> [--reply] [--select <сервер>] [--cli <путь к lib/cli.js>]\nСверка: node tools/kit.js access [survey|plan|status] [--list <файл вывода mcp list>] [--client <файл настроек клиента>] [--process <имя> [--params <файл>]] [--json]';
 
 // Все сигналы «сверяли было не с чем»: без них пустой список дублей читается как «дублей нет»,
 // хотя сравнение просто не выполнялось. Печатаются в каждом режиме, где есть обычный вывод.
@@ -231,14 +231,19 @@ if(require.main===module){
  for(let i=0;i<args.length;i++){
   const arg=args[i];
   if(arg==='--json')options.json=true;
+  else if(arg==='--reply'&&mode==='apply')options.reply=true;
   else if(Object.hasOwn(flags,arg)&&args[i+1]&&!args[i+1].startsWith('--')){
    const value=args[++i];options[flags[arg]]=arg==='--params'?JSON.parse(fs.readFileSync(value,'utf8')):value;
   }else{console.error(USAGE);process.exitCode=2;return;}
  }
  if(mode==='apply'){
-  if(!options.service||options.listFile||options.clientFile||options.plan||options.params){console.error(USAGE);process.exitCode=2;return;}
+  if(!options.service||options.listFile||options.clientFile||options.plan||options.params||(options.reply&&options.json)){console.error(USAGE);process.exitCode=2;return;}
   require('./access-apply').apply(root(),options,survey).then(
-   result=>console.log(JSON.stringify(result,null,2)),
+   result=>{
+    if(options.reply&&result.summary&&['finish-setup','unavailable'].includes(result.nextAction)){
+     console.log(result.summary);
+    }else console.log(JSON.stringify(result,null,2));
+   },
    error=>{console.error(error instanceof SyntaxError?'Проверьте формат JSON в настройках копии':error.message);process.exitCode=1;}
   );
   return;

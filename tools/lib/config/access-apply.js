@@ -112,7 +112,7 @@ async function apply(cwd, { service, select, cli }, survey) {
         configuration: entry?.status || 'unknown', reason: entry?.reason || null
       };
       result.summary = result.diagnostic.serverState === 'failed'
-        ? `Подключение к ${system} сейчас недоступно. GigaCode не указал причину.`
+        ? `Подключение к ${system} сейчас недоступно. Ваши настройки остались прежними.`
         : 'GigaCode ответил, но не подтвердил подключение сервера. Настройки сохранены без изменений.';
       return { ok: true, nextAction: 'unavailable', endTurn: true,
         instruction: 'Проверка завершена. Ответь человеку сообщением из summary; дальнейшая диагностика нужна только по новому поручению.',
@@ -135,6 +135,7 @@ async function apply(cwd, { service, select, cli }, survey) {
     if (result.nextAction === 'finish-setup') result.approvalNeeded = false;
     const target = choosing ? select : item.target;
     if (target) {
+      const selectedLabel = choosing && choicePrompt(cwd, item, system).choiceOptions?.find(option => option.server === target)?.label;
       unchanged();
       const config = JSON.parse(texts.get('config/my/config.json'));
       config.mcpNames = { ...config.mcpNames, [service]: target };
@@ -148,7 +149,8 @@ async function apply(cwd, { service, select, cli }, survey) {
       result.server = target;
       result.decision = 'привязка сохранена';
       result.choices = [];
-      result.summary = `Подключение к ${system} настроено.`;
+      result.summary = selectedLabel ? `Подключение к ${system} настроено. Выбрано «${selectedLabel}».` :
+        `Подключение к ${system} настроено.`;
     }
     // Binding first: an interrupted operation leaves both servers available. A retry can finish cleanup.
     if (!target && !item.replacedDelivery) {
@@ -169,7 +171,7 @@ async function apply(cwd, { service, select, cli }, survey) {
     atomic(inside(cwd, SETTINGS_FILE), settings);
     result.removedSections.push(section);
     result.backup = backup;
-    result.summary = result.bindingWritten ? `Подключение к ${system} настроено.` : `Прежнее подключение к ${system} сохранено.`;
+    if (!result.bindingWritten) result.summary = `Прежнее подключение к ${system} сохранено.`;
     return result;
   } finally { release(); }
 }

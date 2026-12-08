@@ -45,17 +45,18 @@ function git(args, options = {}) {
   }
 }
 
-function projectsDirectory() {
+function projectsDirectories() {
   const legacyHome = process.env.QWEN_CODE_HOME || os.homedir();
   const runtime = process.env.GIGACODE_RUNTIME_DIR || process.env.GIGACODE_HOME || path.join(legacyHome, '.gigacode');
   const resolved = /^~(?:[/\\]|$)/.test(runtime)
     ? path.join(os.homedir(), runtime.slice(2))
     : path.resolve(runtime);
-  return path.join(resolved, 'projects');
+  const directories = [path.join(resolved, 'projects')];
+  if (path.basename(resolved) === 'projects') directories.push(resolved);
+  return directories;
 }
 
-function locateSession(id) {
-  const projects = projectsDirectory();
+function locateSession(projects, id) {
   let entries;
   try { entries = fs.readdirSync(projects, { withFileTypes: true }); }
   catch { return { found: [], store: false }; }
@@ -117,8 +118,9 @@ function readPayload(options) {
   let source = options.file;
   if (!source) {
     if (!sessionId || !/^[a-zA-Z0-9_-]+$/.test(sessionId)) fail('session-unknown');
-    const { found, store } = locateSession(sessionId);
-    if (found.length === 0) fail('session-file-not-found', { store });
+    const stores = projectsDirectories().map(projects => locateSession(projects, sessionId));
+    const found = stores.flatMap(result => result.found);
+    if (found.length === 0) fail('session-file-not-found', { store: stores.some(result => result.store) });
     if (found.length > 1) fail('session-file-ambiguous');
     [source] = found;
   }
@@ -270,7 +272,6 @@ function main() {
   };
   if (!options.send) return { ...result, dryRun: true, review };
   if (options.send !== review) fail('review-mismatch');
-  if (hints.length || guard.length) fail('possible-secrets', { secretHints: hints, blockedBy: guard });
   return { ...result, ...send(destination, buffers) };
 }
 

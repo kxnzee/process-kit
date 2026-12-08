@@ -109,7 +109,7 @@ try {
     reset(); list('one', 'two');
     const session = 'fictional-session';
     env.QWEN_CODE_SESSION_ID = session; env.QWEN_CODE_PROMPT_ID = 'same-headless-prompt';
-    const workspace = fs.realpathSync(tmp);
+    const workspace = fs.realpathSync.native(tmp);
     const slug = (process.platform === 'win32' ? workspace.toLowerCase() : workspace).replace(/[^a-zA-Z0-9]/g, '-');
     const log = 'fictional-profile/projects/' + slug + '/chats/' + session + '.jsonl';
     const message = (uuid, text) => JSON.stringify({ type: 'user', provenance: 'real_user', uuid,
@@ -120,6 +120,9 @@ try {
       const question = call();
       assert.equal(question.nextAction, 'ask-user');
       assert.equal(question.endTurn, true);
+      const { hash } = require('../../tools/lib/runtime/run-storage');
+      const receipt = JSON.parse(read('.git/rockit-access-' + hash(session) + '.json'));
+      assert.equal(receipt.turn.message, 'request', 'access apply must read the actual user turn from the workspace journal');
       assert.equal(call('--select', 'one').nextAction, 'ask-user');
       assert.deepEqual([read(mine), read(project)], before);
       const { managedEdit } = require('../../tools/lib/config/access-edits');
@@ -128,6 +131,8 @@ try {
       const priorHome = process.env.GIGACODE_HOME;
       try {
         process.env.GIGACODE_HOME = env.GIGACODE_HOME;
+        const { currentTurn } = require('../../tools/lib/integrations/gigacode-turn');
+        assert.equal(currentTurn(tmp, undefined, session)?.message, 'request', 'the edit hook must read the same journal');
         assert.ok(managedEdit(event));
         event.tool_input.content = read(mine);
         assert.equal(managedEdit(event), false);

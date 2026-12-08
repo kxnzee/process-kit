@@ -4,6 +4,22 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
+// GigaCode names its project directory after the workspace path it received.
+// On Windows, Git may expand an 8.3 path which the client kept in that name.
+function projectSlugs(cwd) {
+  const resolved = fs.realpathSync(cwd);
+  const paths = [path.resolve(cwd), resolved];
+  if (process.platform === 'win32') {
+    const physical = fs.realpathSync.native(cwd);
+    paths.push(physical);
+    if (fs.realpathSync.native(process.cwd()).toLowerCase() === physical.toLowerCase()) {
+      paths.push(process.cwd());
+    }
+  }
+  return new Set(paths.map(dir =>
+    (process.platform === 'win32' ? dir.toLowerCase() : dir).replace(/[^a-zA-Z0-9]/g, '-')));
+}
+
 // A resumed headless session can reuse its first prompt ID. In that case the
 // latest actual user message identifies the new turn. Never persist its text.
 function currentTurn(cwd, selected, session = process.env.QWEN_CODE_SESSION_ID) {
@@ -12,12 +28,14 @@ function currentTurn(cwd, selected, session = process.env.QWEN_CODE_SESSION_ID) 
   const owner = { session, prompt, message: null };
   const home = path.join(os.homedir(), '.gigacode');
   const roots = new Set([process.env.GIGACODE_RUNTIME_DIR, process.env.GIGACODE_HOME, home].filter(Boolean));
-  const workspace = fs.realpathSync(cwd);
-  const slug = (process.platform === 'win32' ? workspace.toLowerCase() : workspace).replace(/[^a-zA-Z0-9]/g, '-');
+  const slugs = projectSlugs(cwd);
+  const files = [];
   for (const root of roots) {
     const dir = root.replace(/^~(?=[/\\]|$)/, os.homedir());
     const projects = path.basename(dir) === 'projects' ? dir : path.join(dir, 'projects');
-    const file = path.join(projects, slug, 'chats', session + '.jsonl');
+    for (const slug of slugs) files.push(path.join(projects, slug, 'chats', session + '.jsonl'));
+  }
+  for (const file of files) {
     let fd;
     try {
       fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));

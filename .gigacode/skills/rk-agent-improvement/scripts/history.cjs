@@ -2,6 +2,7 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
+const { authoredText } = require('../../../../tools/lib/integrations/gigacode-turn');
 const { digest, within, projectDirectory } = require('./storage.cjs');
 
 const PERIOD_DAYS = 30;
@@ -11,7 +12,6 @@ const MAX_CONVERSATIONS = 30;
 const MAX_PER_CONVERSATION = 6;
 const MAX_CHARS_PER_CONVERSATION = 1200;
 const OVER_MESSAGE_LIMIT = Symbol('over-message-limit');
-const BUILTIN_CONTEXT = /<qwen:(user-prompt-submit-context|session-start-context)\b[^>]*>[\s\S]*?<\/qwen:\1>/gi;
 
 function messageText(record) {
   const parts = record.message?.parts;
@@ -19,18 +19,7 @@ function messageText(record) {
   if ((record.provenance !== undefined && record.provenance !== 'real_user') ||
       (record.subtype && record.subtype !== 'mid_turn_user_message') || record.backgroundTurn) return '';
   if ([record.source, record.promptSource, record.origin?.kind].includes('cron')) return '';
-  if (parts.some(part => part?.functionCall || part?.functionResponse)) return '';
-  let original = record.systemPayload?.displayText;
-  if (typeof original !== 'string') {
-    if (record.systemPayload?.attachmentReferences?.length) return '';
-    const authoredParts = parts
-      .filter(part => !part?.thought && typeof part?.text === 'string')
-      .map(part => part.text.replace(BUILTIN_CONTEXT, '').trim())
-      .filter(Boolean);
-    if (authoredParts.length !== 1) return '';
-    [original] = authoredParts;
-  }
-  const text = original.replace(BUILTIN_CONTEXT, '').trim();
+  const text = authoredText(record);
   if (text.length > MAX_CHARS_PER_CONVERSATION * 2 || Array.from(text).length > MAX_CHARS_PER_CONVERSATION) return OVER_MESSAGE_LIMIT;
   if (/(?:\/|:)(?:rk-)?agent-improvement\b|\x60{3}|-----BEGIN |\bBearer\s+\S|\$secret:|<[\/]?(?:qwen:|state_snapshot\b)|\b(?:token|secret|password|api[_-]?key)\s*[:=]/i.test(text)) return '';
   return text.replace(/https?:\/\/[^\s<>]+/gi, '[ссылка]').replace(/[\w.+-]+@[\w.-]+\.[a-z]{2,}/gi, '[адрес]');

@@ -11,7 +11,8 @@ const { execFileSync } = require('node:child_process');
 const { randomUUID } = require('node:crypto');
 const { parseArgs } = require('node:util');
 const { atomic, hash, lock } = require('../../../../tools/lib/runtime/run-storage');
-const { currentTurn, sameTurn } = require('../../../../tools/lib/integrations/gigacode-turn');
+const { currentTurn, isUserTurn, authoredText } = require('../../../../tools/lib/integrations/gigacode-turn');
+const { createInterface } = require('node:readline');
 const { problems } = require('../../../../tools/lib/git/commit-guard');
 
 const MAX_BYTES = 32 * 1024 * 1024;
@@ -121,17 +122,19 @@ function assertNoBlockedSecrets(buffers) {
   if (blocked.length) fail('secret-blocked', { secretHints: blocked });
 }
 
-function readPayload(options) {
-  const sessionId = process.env.QWEN_CODE_SESSION_ID;
-  let source = options.file;
-  if (!source) {
-    if (!sessionId || !/^[a-zA-Z0-9_-]+$/.test(sessionId)) fail('session-unknown');
-    const stores = projectsDirectories().map(projects => locateSession(projects, sessionId));
-    const found = stores.flatMap(result => result.found);
-    if (found.length === 0) fail('session-file-not-found', { store: stores.some(result => result.store) });
-    if (found.length > 1) fail('session-file-ambiguous');
-    [source] = found;
-  }
+function sessionJournal() {
+  const session = process.env.QWEN_CODE_SESSION_ID;
+  if (!session || !/^[a-zA-Z0-9_-]+$/.test(session)) return { reason: 'session-unknown' };
+  const stores = projectsDirectories().map(projects => locateSession(projects, session));
+  const found = stores.flatMap(result => result.found);
+  if (!found.length) return { reason: 'session-file-not-found', store: stores.some(result => result.store) };
+  if (found.length !== 1) return { reason: 'session-file-ambiguous' };
+  return { file: found[0], session };
+}
+
+function readPayload(options, journal) {
+  let source = options.file || journal.file;
+  if (!source) fail(journal.reason, { store: journal.store });
   source = path.resolve(source);
   let sourceInfo;
   let transcript;
@@ -169,8 +172,16 @@ function pushDestination() {
 }
 
 function recipientLabel(destination) {
+  // Keep the host, port and repository path visible. Never print HTTP credentials.
+  if (/^(https?|ssh|git):\/\//i.test(destination)) {
+    let url;
+    try { url = new URL(destination); } catch { return null; }
+    if (!url.hostname || !url.pathname.slice(1) || url.search || url.hash) return null;
+    const user = url.protocol === 'ssh:' && url.username ? url.username + '@' : '';
+    return url.protocol + '//' + user + url.host + url.pathname;
+  }
   const identity = require('../../../../tools/lib/git/destination').identity(repo, destination);
-  if (identity?.startsWith('remote:')) return identity.slice(7);
+  if (identity?.startsWith('remote:')) return destination; // SCP-style SSH address.
   if (identity?.startsWith('file:')) {
     const dir = identity.slice(5);
     return path.basename(dir) === '.git' ? path.dirname(dir) : dir;
@@ -198,105 +209,218 @@ function withReviews(update) {
   } finally { release(); }
 }
 
-function prepareReview(destination, payload, options) {
-  const target = hash(JSON.stringify([destination, branchRef]));
-  const source = hash(fs.realpathSync(payload.source));
-  const transcript = hash(payload.buffers[0]);
-  const session = process.env.QWEN_CODE_SESSION_ID;
-  const owner = session ? hash(session) : null;
-  const turn = currentTurn(repo);
-  const original = payload.source;
+// The client owns the session journal. Bind a question to this file and its end
+// position so only replies appended after the question can authorize a push.
+function journalCursor(pathname, stat) {
+  if (!stat.isFile()) return;
+  return { id: hash([fs.realpathSync(pathname), stat.dev, stat.ino, stat.birthtimeNs].join('|')), offset: Number(stat.size) };
+}
+
+function questionCursor(journal) {
+  if (!journal.file) return;
+  try { return journalCursor(journal.file, fs.lstatSync(journal.file, { bigint: true })); }
+  catch { return; }
+}
+
+async function journalEvidence(journal, since, reply, confirmation = null) {
+  if (!journal.file) return {};
+  let file;
   try {
-    return withReviews(records => {
-      let record = records.find(row => row.original === source || row.snapshots.includes(source));
-      record ??= records.find(row => row.target !== target && (row.transcript === transcript || (owner && row.owner === owner)));
+    file = await fs.promises.open(journal.file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
+    const stat = await file.stat({ bigint: true });
+    const cursor = journalCursor(journal.file, stat);
+    if (!cursor || !since || since.id !== cursor.id || cursor.offset < since.offset) return { cursor };
+    if (cursor.offset === since.offset) return { cursor, confirmation };
+    const input = fs.createReadStream(journal.file, { fd: file.fd, start: since.offset, end: cursor.offset - 1, autoClose: false });
+    for await (const line of createInterface({ input, crlfDelay: Infinity })) {
+      if (!line.trim()) continue;
+      let row;
+      try { row = JSON.parse(line); } catch { confirmation = null; continue; }
+      if (!isUserTurn(row, journal.session)) continue;
+      confirmation = typeof row.uuid === 'string' &&
+        (!row.subtype || row.subtype === 'mid_turn_user_message') &&
+        ![row.source, row.promptSource, row.origin?.kind].includes('cron') &&
+        !row.systemPayload?.attachmentReferences?.length && authoredText(row) === reply ? row.uuid : null;
+    }
+    return { cursor, confirmation };
+  } catch { return {}; }
+  finally { if (file) await file.close(); }
+}
+
+function question(record) {
+  const { previousRecipient } = record.review;
+  const reply = record.review.reply ?? `Отправить журнал в ${record.label}, ветка ${branch}`;
+  return {
+    nextAction: record.review.cursor ? 'ask-user' : 'check-client', sent: false, previousRecipient,
+    proposedRecipient: record.label,
+    summary: record.review.cursor
+      ? (previousRecipient ? 'Получатель изменился. ' : '') +
+        `Отправить полный журнал сессии в ветку ${branch}? Для подтверждения пришлите строку ниже.\n\n${reply}`
+      : 'Для подтверждения нужен журнал текущего диалога GigaCode. После его подключения повторите проверку снимка.',
+  };
+}
+
+function askRecipient(record, target, label, cursor) {
+  const previous = record.target && record.target !== target ? record.label : undefined;
+  record.target = target;
+  record.label = label;
+  Object.assign(record.review, { id: randomUUID(), cursor, reply: `Отправить в ${label}`, previousRecipient: previous });
+  return question(record);
+}
+
+function payloadInfo(payload) {
+  const { buffers } = payload;
+  return {
+    ok: true, source: payload.source, bytes: buffers[0].length, noteBytes: buffers[1]?.length ?? 0,
+    remote, branch, secretHints: secretHints(buffers),
+    blockedBy: [...new Set(buffers.flatMap((buffer, index) =>
+      problems(index === 0 ? 'feedback/session.jsonl' : 'feedback/note.md', buffer.toString('utf8'))))],
+  };
+}
+
+function previewReview(options, journal, { owner, target, label, turn }) {
+  function waitingPreview(records) {
+    const record = owner && records.find(row => row.owner === owner && row.review?.id);
+    if (!record) return;
+    // Older reviews only retained a path hash. Their original --continue / --cancel still works.
+    if (!record.review.preview) fail('review-pending');
+    if (turn) record.lastTurn = turn;
+    const cursor = questionCursor(journal);
+    const previous = record.review.cursor;
+    if (previous && (cursor?.id !== previous.id || cursor.offset < previous.offset)) fail('confirmation-journal-unavailable');
+    const renew = record.target !== target || (!previous && cursor);
+    const prompt = renew ? askRecipient(record, target, label, cursor) : question(record);
+    return { ...record.review.preview, dryRun: true, ...prompt };
+  }
+  const waiting = withReviews(waitingPreview);
+  if (waiting) return waiting;
+
+  const payload = readPayload(options, journal);
+  const original = hash(fs.realpathSync(payload.source));
+  const info = payloadInfo(payload);
+  let temporary;
+  let retained = false;
+  try {
+    if (options.snapshot || (journal.file && fs.realpathSync(journal.file) === fs.realpathSync(payload.source))) {
+      temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'rk-feedback-review-'));
+      info.source = path.join(fs.realpathSync(temporary), path.basename(payload.source));
+      try { fs.writeFileSync(info.source, payload.buffers[0], { flag: 'wx', mode: 0o600 }); }
+      catch { fail('snapshot-failed'); }
+    }
+    const source = hash(fs.realpathSync(info.source));
+    const digest = hash(JSON.stringify([source, ...payload.buffers.map(hash)]));
+    const preview = withReviews(records => {
+      // Another call may have prepared the question while we were copying the file.
+      const existing = waitingPreview(records);
+      if (existing) return existing;
+      let record = records.find(row => !row.review && (row.original === original || row.snapshots.includes(original)));
       if (!record) {
-        if (options['confirm-destination']) fail('destination-confirmation-stale');
-        record = { id: randomUUID(), original: source, snapshots: [], transcript, owner, target, label: recipientLabel(destination) };
-        if (!options.send) records.push(record);
+        record = { id: randomUUID(), original, snapshots: [] };
+        records.push(record);
       }
       if (turn) record.lastTurn = turn;
-      if (record.target !== target) {
-        const pending = record.pending;
-        const laterAnswer = pending && (turn ? !sameTurn(turn, pending.turn) : !pending.turn || process.stdin.isTTY);
-        if (laterAnswer && pending.target === target && options['confirm-destination'] === pending.code) {
-          record.target = target;
-          record.label = recipientLabel(destination);
-        } else {
-          if (pending?.target !== target) record.pending = { target, code: randomUUID(), turn };
-          const proposedRecipient = recipientLabel(destination);
-          const result = { changed: true, nextAction: 'ask-user', sent: false, previousRecipient: record.label,
-            proposedRecipient, summary: 'Получатель изменился после проверки журнала. Отправить в новый репозиторий' +
-              (proposedRecipient ? ' «' + proposedRecipient + '»?' : '?') };
-          if (!sameTurn(turn, record.pending.turn)) result.confirmation = record.pending.code;
-          return result;
-        }
-      }
+      if (temporary) record.snapshots.push(source);
+      record.owner = owner;
+      record.review = { digest, source, preview: info };
       delete record.pending;
-      if (options.snapshot) {
-        const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'rk-feedback-review-'));
-        const snapshot = path.join(temporary, path.basename(payload.source));
-        try { fs.writeFileSync(snapshot, payload.buffers[0], { flag: 'wx', mode: 0o600 }); }
-        catch {
-          fs.rmSync(temporary, { recursive: true, force: true });
-          fail('snapshot-failed');
-        }
-        record.snapshots.push(hash(fs.realpathSync(snapshot)));
-        payload.source = snapshot;
-      }
-      return { id: record.id };
+      return { ...info, dryRun: true, ...askRecipient(record, target, label, questionCursor(journal)) };
     });
-  } catch (error) {
-    if (payload.source !== original) fs.rmSync(path.dirname(payload.source), { recursive: true, force: true });
-    throw error;
-  }
+    retained = preview.source === info.source;
+    return preview;
+  } finally { if (temporary && !retained) fs.rmSync(temporary, { recursive: true, force: true }); }
 }
 
-function finishReview(id, payload) {
+async function continueReview(options, journal, { owner, target, label, turn, destination }) {
+  const payload = readPayload(options, journal);
+  const source = hash(fs.realpathSync(payload.source));
+  const pending = records => records.find(row => row.owner === owner && row.review?.source === source);
+  const prior = withReviews(records => {
+    const review = pending(records)?.review;
+    if (!review && records.some(row => row.owner !== owner && row.review?.source === source)) fail('confirmation-journal-unavailable');
+    return review;
+  });
+  if (!prior?.id) fail('review-required');
+  const amending = options['previous-note'] !== undefined || options['previous-note-file'] !== undefined;
+  const reviewedBuffers = amending ? [payload.buffers[0], ...readNote(options['previous-note'], options['previous-note-file'])] : payload.buffers;
+  if (prior.digest !== hash(JSON.stringify([source, ...reviewedBuffers.map(hash)]))) fail('review-mismatch');
+  const reply = prior.reply ?? `Отправить журнал в ${label}, ветка ${branch}`;
+  const evidence = await journalEvidence(journal, prior.cursor, reply);
+  const result = payloadInfo(payload);
+  const prepared = withReviews(records => {
+    const record = pending(records);
+    if (record?.review.id !== prior.id) fail('review-required');
+    if (!prior.cursor || evidence.cursor?.id !== prior.cursor.id || evidence.cursor.offset < prior.cursor.offset) {
+      fail('confirmation-journal-unavailable');
+    }
+    if (turn) record.lastTurn = turn;
+    if (record.target !== target) return askRecipient(record, target, label, evidence.cursor);
+    if (!evidence.confirmation) return question(record);
+    return { authorized: true, id: record.id, reviewId: prior.id, snapshot: record.snapshots.includes(source),
+      label, reply, cursor: evidence.cursor, confirmation: evidence.confirmation };
+  });
+  if (!prepared.authorized) {
+    if (options.continue) return { ...result, ...prepared };
+    fail(prepared.previousRecipient ? 'push-destination-changed' : 'recipient-confirmation-required', prepared);
+  }
+  const sent = await send(destination, prepared, payload.buffers, journal);
+  try { finishReview(prepared, payload); } catch { /* The remote commit is authoritative. */ }
+  return { ...result, sent: true, ...sent };
+}
+
+// Only the first push for this exact review may leave the machine. Preparation
+// failures before this point leave the review available for a retry.
+function claimReview(prepared) {
+  withReviews(records => {
+    const record = records.find(row => row.id === prepared.id);
+    if (record?.review?.id !== prepared.reviewId) fail('review-required');
+    delete record.review;
+  });
+}
+
+// Keep other snapshots of the same original, including a newer pending review.
+function releaseSnapshot(record, records, source, file) {
+  if (record.snapshots.includes(source)) {
+    if (fs.lstatSync(file, { throwIfNoEntry: false })?.isFile()) {
+      fs.unlinkSync(file);
+      try { fs.rmdirSync(path.dirname(file)); } catch { /* Leave unrelated files alone. */ }
+    }
+    record.snapshots = record.snapshots.filter(snapshot => snapshot !== source);
+  }
+  if (!record.review && !record.snapshots.length) records.splice(records.indexOf(record), 1);
+}
+
+function finishReview(prepared, payload) {
   const file = fs.realpathSync(payload.source);
   const source = hash(file);
-  const ownedSnapshot = withReviews(records => {
-    const index = records.findIndex(row => row.id === id);
-    if (index < 0) return false;
-    const record = records[index];
-    const owned = record.snapshots.includes(source);
-    record.snapshots = record.snapshots.filter(snapshot => snapshot !== source);
-    if (!record.snapshots.length) records.splice(index, 1);
-    return owned;
+  if (prepared.snapshot && !fs.readFileSync(file).equals(payload.buffers[0])) return;
+  withReviews(records => {
+    const record = records.find(row => row.id === prepared.id);
+    if (record && record.review?.source !== source) releaseSnapshot(record, records, source, file);
   });
-  if (ownedSnapshot && fs.lstatSync(payload.source).isFile() && fs.readFileSync(file).equals(payload.buffers[0])) {
-    fs.unlinkSync(file);
-    fs.rmdirSync(path.dirname(file)); // Remove only an empty snapshot directory.
-  }
 }
 
-// Cancellation does not require the remote or the journal to remain readable.
-// Only script-created snapshots may be removed, never the user's original.
 function cancelReview(file) {
-  const resolved = path.resolve(file);
-  const source = hash(fs.existsSync(resolved) ? fs.realpathSync(resolved) : resolved);
-  const owned = withReviews(records => {
-    const index = records.findIndex(row => row.original === source || row.snapshots.includes(source));
-    if (index < 0) return false;
-    const record = records[index];
-    records.splice(index, 1);
-    return record.snapshots.includes(source);
+  const resolved = fs.existsSync(file) ? fs.realpathSync(file) : path.resolve(file);
+  const source = hash(resolved);
+  withReviews(records => {
+    const owner = process.env.QWEN_CODE_SESSION_ID ? hash(process.env.QWEN_CODE_SESSION_ID) : null;
+    const record = records.find(row => row.snapshots.includes(source)) ??
+      records.find(row => row.original === source && row.owner === owner);
+    if (!record) return;
+    if (!record.review?.source || record.review.source === source || record.original === source) delete record.review;
+    releaseSnapshot(record, records, source, resolved);
   });
-  if (owned && fs.lstatSync(resolved, { throwIfNoEntry: false })?.isFile()) {
-    fs.unlinkSync(resolved);
-    try { fs.rmdirSync(path.dirname(resolved)); } catch { /* Leave any unrelated files alone. */ }
-  }
   return { ok: true, cancelled: true, sent: false };
 }
 
-function readRemoteTip(destination, fetchedRef) {
-  const result = git(['ls-remote', '--heads', '--', destination, branchRef]);
+function readRemoteTip(destination, fetchedRef, transport) {
+  const result = transport(['ls-remote', '--heads', '--', destination, branchRef]);
   if (!result.ok) fail('fetch-failed', { branch });
   if (!result.out) return null;
   const [tip, ref] = result.out.split(/\s+/);
   if (ref !== branchRef || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(tip)) fail('fetch-failed', { branch });
   if (git(['cat-file', '-e', tip + '^{commit}']).ok) return tip;
-  const fetch = git(['fetch', '--quiet', '--no-tags', '--no-write-fetch-head', '--', destination, branchRef + ':' + fetchedRef]);
+  const fetch = transport(['fetch', '--quiet', '--no-tags', '--no-write-fetch-head', '--', destination, branchRef + ':' + fetchedRef]);
   const fetched = git(['rev-parse', '--verify', fetchedRef + '^{commit}']);
   if (!fetch.ok || !fetched.ok) fail('fetch-failed', { branch });
   return fetched.out;
@@ -306,7 +430,7 @@ function ancestor(before, after) {
   return git(['merge-base', '--is-ancestor', before, after]).ok;
 }
 
-function send(destination, buffers) {
+async function send(destination, prepared, buffers, journal) {
   assertNoBlockedSecrets(buffers);
   // A relative local path may have the same name as a different Git remote.
   const endpoint = destination.includes(':') || path.isAbsolute(destination) ? destination : path.resolve(repo, destination);
@@ -325,7 +449,15 @@ function send(destination, buffers) {
     return must(inIndex(['write-tree']), 'write-tree');
   };
   try {
-    let tip = readRemoteTip(endpoint, fetchedRef);
+    // Git expands a URL once. Bind a fresh alias directly to the reviewed push
+    // endpoint for both fetch and push, even when origin has its own pushurl.
+    const alias = 'rk-feedback-' + randomUUID() + '://';
+    const config = path.join(temporary, 'destination.gitconfig');
+    for (const rule of ['insteadOf', 'pushInsteadOf']) {
+      must(git(['config', '--file', config, 'url.' + endpoint + '.' + rule, alias]), 'bind-destination');
+    }
+    const transport = args => git(['-c', 'include.path=' + config, ...args]);
+    let tip = readRemoteTip(alias, fetchedRef, transport);
     const blobs = buffers.map(buffer => must(git(['hash-object', '-w', '--stdin'], { input: buffer }), 'hash-object'));
     const stem = folder + '/' + slug(personalName()) + '_' + stamp(new Date());
     const extensions = buffers.length === 2 ? ['.jsonl', '.md'] : ['.jsonl'];
@@ -347,13 +479,17 @@ function send(destination, buffers) {
       const tree = makeTree(tip, entries, blobs);
       const message = 'обратная связь: ' + path.basename(entries[0], '.jsonl');
       const commit = must(git(['commit-tree', tree, ...(tip ? ['-p', tip] : []), '-m', message]), 'commit-tree');
-      if (pushDestination() !== destination) fail('push-destination-changed');
-      const pushed = git(['push', '--', endpoint, commit + ':' + branchRef]);
+      if (pushDestination() !== destination || recipientLabel(destination) !== prepared.label) fail('push-destination-changed');
+      const latestReply = await journalEvidence(journal, prepared.cursor, prepared.reply, prepared.confirmation);
+      if (latestReply.confirmation !== prepared.confirmation) fail('confirmation-no-longer-current', { sent: false });
+      prepared.cursor = latestReply.cursor;
+      if (attempt === 0) claimReview(prepared);
+      const pushed = transport(['push', '--', alias, commit + ':' + branchRef]);
       if (pushed.ok) return { entries, commit };
 
       // Query again before retrying so a lost response cannot cause a second upload.
       let latest;
-      try { latest = readRemoteTip(endpoint, fetchedRef); }
+      try { latest = readRemoteTip(alias, fetchedRef, transport); }
       catch { fail('push-unverified', { branch, commit }); }
       if (latest && ancestor(commit, latest)) return { entries, commit };
       if (attempt === 0 && latest && latest !== tip && (!tip || ancestor(tip, latest))) {
@@ -368,7 +504,7 @@ function send(destination, buffers) {
   }
 }
 
-function main() {
+async function main() {
   let options;
   try {
     ({ values: options } = parseArgs({ options: {
@@ -379,9 +515,8 @@ function main() {
       snapshot: { type: 'boolean' },
       'previous-note': { type: 'string' },
       'previous-note-file': { type: 'string' },
-      'confirm-destination': { type: 'string' },
-      send: { type: 'string' },
-      continue: { type: 'string' },
+      send: { type: 'boolean' },
+      continue: { type: 'boolean' },
       cancel: { type: 'boolean' },
     } }));
   } catch {
@@ -398,42 +533,19 @@ function main() {
   if (options.send && (options['dry-run'] || options.snapshot || !options.file)) fail('invalid-arguments');
 
   const amending = options['previous-note'] !== undefined || options['previous-note-file'] !== undefined;
-  if (options['confirm-destination'] && (!options['dry-run'] || options.send)) fail('invalid-arguments');
   if (amending && !options.send) fail('invalid-arguments');
   const destination = pushDestination();
-  const payload = readPayload(options);
-  const { buffers } = payload;
-  const reviewedBuffers = amending
-    ? [buffers[0], ...readNote(options['previous-note'], options['previous-note-file'])]
-    : buffers;
-  const prepared = prepareReview(destination, payload, options);
-  if (prepared.changed) {
-    // In the dialogue workflow a question is a normal outcome, not a failed
-    // shell operation to retry. Strict --send still exits unsuccessfully.
-    if (options.continue) return { ok: true, sent: false, nextAction: 'ask-user',
-      summary: prepared.summary, previousRecipient: prepared.previousRecipient, proposedRecipient: prepared.proposedRecipient,
-      instruction: 'Передай вопрос человеку и дождись его ответа. До ответа все действия по этой отправке завершены.' };
-    fail('push-destination-changed', prepared);
-  }
-  const hints = secretHints(buffers);
-  const guard = [...new Set(buffers.flatMap((buffer, index) =>
-    problems(index === 0 ? 'feedback/session.jsonl' : 'feedback/note.md', buffer.toString('utf8'))))];
-  const review = hash(JSON.stringify([destination, branchRef, payload.source, ...reviewedBuffers.map(hash)]));
-  const result = {
-    ok: true, source: payload.source, bytes: buffers[0].length, noteBytes: buffers[1]?.length ?? 0,
-    remote, branch, secretHints: hints, blockedBy: guard,
-  };
-  if (!options.send) return { ...result, dryRun: true, review };
-  if (options.send !== review) fail('review-mismatch');
-  const sent = send(destination, buffers);
-  // The remote commit is authoritative even when local bookkeeping is unavailable.
-  try { finishReview(prepared.id, payload); } catch { /* Local cleanup may be retried separately. */ }
-  return { ...result, sent: true, ...sent };
+  const journal = sessionJournal();
+  const label = recipientLabel(destination);
+  if (!label || /[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/u.test(label)) fail('push-destination-unavailable');
+  const target = hash(JSON.stringify([destination, branchRef, label]));
+  const session = process.env.QWEN_CODE_SESSION_ID;
+  const owner = session ? hash(session) : null;
+  const context = { destination, target, label, owner, turn: currentTurn(repo) };
+  return options.send ? continueReview(options, journal, context) : previewReview(options, journal, context);
 }
 
-try {
-  console.log(JSON.stringify(main()));
-} catch (error) {
+main().then(result => console.log(JSON.stringify(result))).catch(error => {
   console.log(JSON.stringify({ ok: false, reason: error.reason || 'unavailable', ...error.details }));
   process.exitCode = 1;
-}
+});

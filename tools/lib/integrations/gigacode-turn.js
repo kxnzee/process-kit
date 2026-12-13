@@ -49,9 +49,7 @@ function currentTurn(cwd, session = process.env.QWEN_CODE_SESSION_ID) {
         if (!rows[i].includes('"real_user"')) continue;
         let record;
         try { record = JSON.parse(rows[i]); } catch { continue; }
-        if (record.sessionId !== session || record.type !== 'user' || record.provenance !== 'real_user' ||
-            record.message?.role !== 'user' || record.backgroundTurn || record.isSidechain ||
-            record.forkedFrom || record.agentName || typeof record.uuid !== 'string') continue;
+        if (!isUserTurn(record, session) || typeof record.uuid !== 'string') continue;
         return { ...owner, message: record.uuid };
       }
       return prompt ? owner : null;
@@ -62,9 +60,34 @@ function currentTurn(cwd, session = process.env.QWEN_CODE_SESSION_ID) {
   return prompt ? owner : null;
 }
 
+function isUserTurn(record, session) {
+  return record?.sessionId === session && record.type === 'user' && record.provenance === 'real_user' &&
+    record.message?.role === 'user' && !record.backgroundTurn && !record.isSidechain &&
+    !record.forkedFrom && !record.agentName;
+}
+
+const BUILTIN_CONTEXT = /<qwen:(user-prompt-submit-context|session-start-context)\b[^>]*>[\s\S]*?<\/qwen:\1>/gi;
+
+function authoredText(record) {
+  const parts = record.message?.parts;
+  if (!Array.isArray(parts)) return '';
+  if (parts.some(part => part?.functionCall || part?.functionResponse)) return '';
+  let original = record.systemPayload?.displayText;
+  if (typeof original !== 'string') {
+    if (record.systemPayload?.attachmentReferences?.length) return '';
+    const authoredParts = parts
+      .filter(part => !part?.thought && typeof part?.text === 'string')
+      .map(part => part.text.replace(BUILTIN_CONTEXT, '').trim())
+      .filter(Boolean);
+    if (authoredParts.length !== 1) return '';
+    [original] = authoredParts;
+  }
+  return original.replace(BUILTIN_CONTEXT, '').trim();
+}
+
 function sameTurn(first, second) {
   if (!first || !second || first.session !== second.session) return false;
   return first.message && second.message ? first.message === second.message : first.prompt === second.prompt;
 }
 
-module.exports = { currentTurn, sameTurn };
+module.exports = { currentTurn, sameTurn, isUserTurn, authoredText };

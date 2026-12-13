@@ -11,6 +11,7 @@ const {updateHistory}=require('./history');
 const storage=require('./run-storage'),trust=require('./trust');
 const demo=require('./demo-case'),authoring=require('../entities/authoring-plan');
 const simulate=Symbol('simulate');
+const retryWindowMs=15*60*1000;
 const {validateDefinition,branchChoice,validateRunInput}=require('../entities/process-definition');
 const hash=value=>crypto.createHash('sha256').update(value).digest('hex');
 function atomic(file,value){fs.mkdirSync(path.dirname(file),{recursive:true});storage.atomic(file,value);}
@@ -210,12 +211,22 @@ function operationLocked(cwd,command,spec,environment={}){
    return {route,index};
   }
   function demoReply(attempt){return effects[attempt.route]?.[attempt.index];}
+  function needsAdapterEvidence(){
+   const adapter=state.pending.adapter;
+   return !/^none(?: |$)/.test(adapter?.declaration)||Boolean(adapter?.connections?.length);
+  }
   function verifyEffect(outcome){
    if(!effects){
     const request=effectRequest();
-    return conversationActs&&state.pending.approval?.verification==='conversation-recorded'
-     ?trust.observedEffect(request,spec.effect,outcome)
-     :trust.verify(environment,'effect',request,spec.effect,outcome);
+    if(!conversationActs||state.pending.approval?.verification!=='conversation-recorded'||spec.effect?.source==='adapter')
+     return trust.verify(environment,'effect',request,spec.effect,outcome);
+    if(outcome==='not-applied'&&needsAdapterEvidence()){
+     // A human may attest the outcome, but cannot supply the provider's correlation by assertion.
+     if(spec.effect?.source!=='user')throw new Error('Для not-applied нужен проверенный ответ адаптера с operationId');
+     const provider=trust.verify(environment,'effect',request,spec.effect.receipt,outcome);
+     return {...trust.observedEffect(environment,request,spec.effect,outcome),provider};
+    }
+    return trust.observedEffect(environment,request,spec.effect,outcome);
    }
    const attempt=state.pending.simulation;
    if(!spec[simulate]||!attempt||demoReply(attempt)?.outcome!==outcome)throw demo.error('demo-effect-unavailable','Исход demo определяет контроллер по сценарию');
@@ -252,20 +263,32 @@ function operationLocked(cwd,command,spec,environment={}){
     const selected=config.resolveStore(cwd,config.loadConfig(cwd,model.data.requires.config||[]),slot,params[slot],config.requiredFields(cwd,state.cursorProcess,params),params[slot+'McpServer'],declared.roles.length>0);
     connections.push({slot,id:selected.id,adapterFile:selected.adapterFile,mcpService:selected.mcpService,mcpServer:selected.mcpServer,mcpSource:selected.mcpSource,mcpLiteral:selected.mcpLiteral,settings:selected.settings});
    }
-   return trust.request(state,spec.output,'external-action',{step:step.name,action:step.ref,adapter:{declaration:meta.adapter,connections},params});
+   const description=[step.ref,...meta.consumes.params
+    .filter(key=>Object.hasOwn(params,key)).map(key=>key+'='+JSON.stringify(params[key]))].join(', ');
+   const inputFiles=meta.consumes.artifacts.map(name=>state.artifacts[name]);
+   return trust.request(state,spec.output,'external-action',{step:step.name,action:step.ref,description,inputFiles,adapter:{declaration:meta.adapter,connections},params});
   }
-  function effectRequest(){return trust.request(state,spec.output,'external-effect',{step:state.pending.step,action:model.steps.find(s=>s.name===state.pending.step).ref,attemptId:state.pending.id,approvalRequestId:state.pending.approval?.requestId||null,...(state.pending.adapter?{adapter:state.pending.adapter}:{}),params:state.pending.params});}
+  function effectRequest(){return trust.request(state,spec.output,'external-effect',{step:state.pending.step,action:model.steps.find(s=>s.name===state.pending.step).ref,attemptId:state.pending.id,operationId:state.pending.operationId,description:state.pending.description,inputFiles:state.pending.inputFiles,approvalRequestId:state.pending.approval?.requestId||null,...(state.pending.adapter?{adapter:state.pending.adapter}:{}),params:state.pending.params});}
   function recordedApproval(request){
-   if(!conversationActs||!state.retryConsent||state.retryConsent.operationId!==trust.operationId(request,state.last_step+1))return null;
-   return {source:'recorded',requestId:request.id,originalRequestId:state.retryConsent.originalRequestId};
+   const consent=state.retryConsent;
+   if(!conversationActs||consent?.remainingRetries!==1||!Number.isSafeInteger(consent.expiresAt)||
+      Date.now()>=consent.expiresAt||!consent.originalRequestId||consent.operationId!==trust.operationId(request,state.last_step+1))return null;
+   if(!consent.userTurn||consent.userTurn!==environment.currentUserTurn?.())return null;
+   return {source:'recorded',requestId:request.id,originalRequestId:consent.originalRequestId};
   }
   function approveAction(request){
    if(!conversationActs)return trust.verify(environment,'approval',request,spec.approval,'approved');
-   if(spec.approval?.source!=='recorded')return trust.conversationApproval(request,spec.approval);
+   if(spec.approval?.source!=='recorded'){
+    const approval=trust.conversationApproval(request,spec.approval);
+    // A reply to “repeat?” authorizes this begin only.
+    if(state.retryConsent)return {...approval,userTurnUuid:trust.userReply(environment,request,'retry'),remainingRetries:0};
+    const userTurn=environment.currentUserTurn?.()||null;
+    return {...approval,userTurn,remainingRetries:1,expiresAt:Date.now()+retryWindowMs};
+   }
    const recorded=recordedApproval(request);
    if(!recorded||spec.approval.requestId!==recorded.requestId||spec.approval.originalRequestId!==recorded.originalRequestId)
     throw new Error('Сохранённое согласие не относится к текущей операции');
-   return {verification:'conversation-recorded',outcome:'approved',requestId:request.id,originalRequestId:recorded.originalRequestId};
+   return {verification:'conversation-recorded',outcome:'approved',requestId:request.id,originalRequestId:recorded.originalRequestId,remainingRetries:0,expiresAt:state.retryConsent.expiresAt};
   }
   const stepStatus=state.status==='failed'?'failed':state.status==='completed'?'completed':state.pending?(action(cwd,model.steps.find(s=>s.name===state.pending.step).ref).kind==='act'?'blocked':'running'):'pending';
   const responsePaths={stepStatus,outputDir:path.dirname(dir),summaryFile:path.join(path.dirname(dir),'итог.md'),resultFile:state.result?path.join(path.dirname(dir),state.result):null,...(state.identity.startRequest?.requestFileHash?{startRequestFile:inside(dir,'start-request.json')}:{} )};
@@ -294,19 +317,30 @@ function operationLocked(cwd,command,spec,environment={}){
    }
    if(state.pending&&meta.kind==='act'){
     const observed=conversationActs&&state.pending.approval?.verification==='conversation-recorded';
+    const adapterRequired=needsAdapterEvidence(),canVerify=typeof environment.verifyEffect==='function';
+    const request=effectRequest();
+    const outcomes=adapterRequired&&!canVerify?['applied']:['applied','not-applied'];
+    let instruction='Проверьте исход конкретной попытки. Save требует проверенный adapter receipt applied, retry — проверенный not-applied. Пока исход неизвестен, повтор действия запрещён.';
+    if(observed){
+     instruction='Сверьте эту попытку. Для save можно передать наблюдавшийся applied с source=mcp. Если человек сообщил результат своими словами, сначала сверьте запись чтением. Если чтение недоступно и нужна помощь человека, задайте вопрос из userEffectQuestions отдельным сообщением. Попросите номер записи. Если человек уже прислал ссылку, сверьте по ней запись. Если он уже назвал запись, запросите next с effectReference и задайте вопрос о ней, когда чтением проверить не удалось. При неизвестном исходе сохраните попытку и объясните, что удалось проверить.';
+     if(adapterRequired)instruction+=canVerify
+      ?' Для not-applied нужен receipt адаптера с operationId (при source=user вложите его в effect.receipt).'
+      :' В этой среде нет проверки ответа адаптера. Повтор и закрытие попытки через fail недоступны.';
+    }
     return {...responsePaths,status:state.status,operation:'reconcile',action:step.ref,params:state.pending.params,
-     readFiles:[`actions/${step.ref}/ACTION.md`],save:saveRequest(cwd,state,spec.output),effectRequest:effectRequest(),
-     verificationAvailable:typeof environment.verifyEffect==='function',attemptId:state.pending.id,...(state.pending.operationId?{operationId:state.pending.operationId}:{}),
-     spec:{output:spec.output,step:step.name,attemptId:state.pending.id},instruction:observed
-      ?'Продолжайте ту же попытку. Используйте ответ MCP или сверьте результат чтением. Если человек сам проверил исход, примите идентификатор записи или окончательного отказа для этой попытки с source=user. Сохраните applied через save, при достоверном not-applied допустим retry. Просьба продолжить разрешает сверку. При неизвестном исходе оставьте попытку открытой.'
-      :'Проверьте исход конкретной попытки. Save требует проверенный adapter receipt applied, retry — проверенный not-applied. Пока исход неизвестен, повтор действия запрещён.'};
+     readFiles:[`actions/${step.ref}/ACTION.md`],save:saveRequest(cwd,state,spec.output),effectRequest:request,
+     verificationAvailable:canVerify,attemptId:state.pending.id,...(state.pending.operationId?{operationId:state.pending.operationId}:{}),
+     ...(observed?{userEffectQuestions:Object.fromEntries(outcomes.map(outcome=>[outcome,trust.dialogueQuestion(request,outcome,spec.effectReference)]))}:{}),
+     spec:{output:spec.output,step:step.name,attemptId:state.pending.id},instruction};
    }
    if(meta.kind==='act'){
     const prepared=prepareAction(step,meta),approvalRequest=actionRequest(step,prepared),recorded=recordedApproval(approvalRequest);
     return {...responsePaths,stepStatus:recorded?'pending':'blocked',status:state.status,operation:'approval-required',action:step.ref,
      params:prepared,approvalRequest,verificationAvailable:typeof environment.verifyApproval==='function',
-     readFiles:[`actions/${step.ref}/ACTION.md`],spec:{output:spec.output,step:step.name,...(recorded?{approval:recorded}:{})},instruction:recorded
+     ...(conversationActs&&state.retryConsent&&!recorded?{userApprovalQuestion:trust.dialogueQuestion(approvalRequest,'retry')}:{}),
+     readFiles:[`actions/${step.ref}/ACTION.md`],...(state.identity.mode==='live'?{beforeBegin:'Выполните предусмотренные рецептом проверки чтением до begin. При препятствии завершите прогон через fail, пока запись не начата.'}:{}),spec:{output:spec.output,step:step.name,...(recorded?{approval:recorded}:{})},instruction:recorded
       ?'Для повтора той же операции используйте готовый spec в begin, пока поручение в силе. При отмене остановитесь.'
+      :conversationActs&&state.retryConsent?'Передайте userApprovalQuestion отдельным сообщением, сохранив ссылку. Достаточно короткого согласия человека. После ответа передайте в begin approval с source=conversation, текущим requestId и outcome=approved.'
       :conversationActs?'Если человек уже поручил это изменение с теми же целью, подключением и содержимым, сразу передайте в begin approval с source=conversation, текущим requestId и outcome=approved. Уточните только недостающее согласие. При отказе остановитесь.'
       :typeof environment.verifyApproval==='function'
        ?'До begin передайте проверенный adapter receipt для текущего approvalRequest.'
@@ -368,16 +402,16 @@ function operationLocked(cwd,command,spec,environment={}){
    const request=meta.kind==='act'&&!simulation?actionRequest(step,params):null;
    const approval=request&&approveAction(request);
    const index=state.last_step+1;
-   state.next_step=step.name;state.pending={id:crypto.randomUUID(),step:spec.step,process:state.cursorProcess,index,params,...(approval?{approval}:{}),...(request?{adapter:request.adapter}:{}),...(request&&conversationActs?{operationId:trust.operationId(request,index)}:{}),...(simulation?{simulation}:{})};
-   delete state.retryConsent;
+   state.next_step=step.name;state.pending={id:crypto.randomUUID(),step:spec.step,process:state.cursorProcess,index,params,...(approval?{approval}:{}),...(request?{adapter:request.adapter,description:request.description,inputFiles:request.inputFiles,operationId:trust.operationId(request,index)}:{}),...(simulation?{simulation}:{})};
    event(dir,'step_started',{id:state.pending.id,step:spec.step,process:state.cursorProcess,index:state.pending.index,...(approval?{approval}:{}),...(simulation?{simulation}:{})});
   }else if(command==='retry'){
    if(state.status!=='running'||!state.pending||spec.attemptId!==state.pending.id)throw new Error('Retry требует текущий attemptId');
    if(action(cwd,model.steps.find(s=>s.name===state.pending.step).ref).kind!=='act')throw new Error('Retry предназначен только для внешнего действия');
    const effect=confirmNotApplied();
-   if(conversationActs&&state.pending.operationId&&state.pending.approval?.verification==='conversation-recorded'){
+   if(!effects){
     const {operationId,approval}=state.pending;
-    state.retryConsent={operationId,originalRequestId:approval.originalRequestId||approval.requestId};
+    state.retryConsent={operationId,originalRequestId:approval?.originalRequestId||approval?.requestId,
+     userTurn:approval?.userTurn,remainingRetries:approval?.remainingRetries===1?1:0,expiresAt:approval?.expiresAt};
    }
    event(dir,'step_retry_authorized',{id:state.pending.id,step:state.pending.step,effect});state.pending=null;
   }else if(command==='save'){
@@ -437,6 +471,7 @@ function operationLocked(cwd,command,spec,environment={}){
    if(!fs.existsSync(human))fs.writeFileSync(human,bytes,{flag:'wx',mode:0o600});
    state.published={...(state.published||{}),[spec.artifact]:spec.name};
   }else throw new Error('Неизвестная операция');
+  if(command!=='retry')delete state.retryConsent;
   state.updated=now();if(spec.summary)state.summary=spec.summary;
   storage.stage(dir,state,events,spec);storage.restore(dir);project(cwd,spec.output,state,spec);storage.finish(dir);
   return {...state,save:saveRequest(cwd,state,spec.output),summaryFile:path.join(path.dirname(dir),'итог.md'),outputDir:path.dirname(dir),resultFile:state.result?path.join(path.dirname(dir),state.result):null};

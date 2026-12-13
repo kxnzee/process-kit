@@ -11,7 +11,7 @@ module.exports=function trustedIntegration(){
   return proof.body;
  }
  return {environment:{verifyApproval:verify,verifyEffect:verify},receipt(request,outcome='approved'){
-  const body={requestId:request.id,purpose:request.purpose,outcome,authority:'test:trusted-host',reference:'synthetic:'+request.id};
+  const body={requestId:request.id,purpose:request.purpose,...(request.operationId?{operationId:request.operationId}:{}),outcome,authority:'test:trusted-host',reference:'synthetic:'+request.id};
   return {source:'adapter',requestId:request.id,proof:{body,signature:signature(body)}};
  }};
 };

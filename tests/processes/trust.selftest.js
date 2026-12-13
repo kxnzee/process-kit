@@ -12,7 +12,7 @@ function gate(name,mode,defaultTarget='end'){
 }
 function setupAct(){
  fs.cpSync(path.join(tmp,'actions/example'),path.join(tmp,'actions/my-write'),{recursive:true});
- const file=path.join(tmp,'actions/my-write/ACTION.md');fs.writeFileSync(file,fs.readFileSync(file,'utf8').replace('name: example','name: my-write').replace('kind: transform','kind: act'));
+ const file=path.join(tmp,'actions/my-write/ACTION.md');fs.writeFileSync(file,fs.readFileSync(file,'utf8').replace('name: example','name: my-write').replace('kind: transform','kind: act').replace('adapter: none','adapter: example'));
  write('processes/my-write/PROCESS.md','---\nname: my-write\nversion: 1.0.0\narea: test\nstatus: действует\npublication: required\ndescription: External operation test\nexample: test\nentry: write\nparams:\n  text: receipt\n  rule: default\n---\n## Шаги\n### write\n- действие: my-write\n- артефакт: receipt\n- следующий: end\n');
  require('../fixture').seedPublication(tmp,'my-write');
  return ()=>journal.start(tmp,{process:'my-write',mode:'live'}).output;
@@ -98,28 +98,102 @@ try{
   assert.deepEqual(state(output),before);assert.equal(trace(output),log);
  });
  const create=setupAct();
- check('dialogue consent survives a confirmed retry of the same write',()=>{
-  const output=create(),environment={conversationActs:true};
+ check('effect confirmation reads the latest authored turn of the active client session',()=>{
+  const {confirmedReply}=require('../../tools/lib/integrations/gigacode-turn');
+  const session='retry-confirmation',runtime=path.join(tmp,'client-runtime'),cwd=fs.realpathSync(tmp);
+  const slug=(process.platform==='win32'?cwd.toLowerCase():cwd).replace(/[^a-zA-Z0-9]/g,'-');
+  const chats=path.join(runtime,'projects',slug,'chats');
+  fs.mkdirSync(chats,{recursive:true});
+  const file=path.join(chats,session+'.jsonl'),reply='Номер: DEMO-12';
+  const trust=require('../../tools/lib/runtime/trust'),request={id:'fixture-request',run:'fixture-run'};
+  const decision={question:trust.dialogueQuestion(request,'applied'),decision:'applied',reference:'DEMO-12'};
+  const prompt={type:'assistant',sessionId:session,uuid:'assistant-question',message:{role:'model',parts:[{text:decision.question}]}};
+  const row={sessionId:session,type:'user',uuid:'client-turn',parentUuid:prompt.uuid,message:{role:'user',parts:[{text:reply}]}};
+  const saved={GIGACODE_RUNTIME_DIR:process.env.GIGACODE_RUNTIME_DIR,QWEN_CODE_SESSION_ID:process.env.QWEN_CODE_SESSION_ID};
+  try{
+   process.env.GIGACODE_RUNTIME_DIR=runtime;process.env.QWEN_CODE_SESSION_ID=session;
+   fs.writeFileSync(file,JSON.stringify(prompt)+'\n'+JSON.stringify(row)+'\n');
+   assert.equal(confirmedReply(cwd,decision),null);
+   fs.appendFileSync(file,JSON.stringify({...row,provenance:'real_user'})+'\n');
+   assert.equal(confirmedReply(cwd,decision),row.uuid);
+   assert.equal(confirmedReply(cwd,{...decision,question:trust.dialogueQuestion({...request,id:'other'},'applied')}),null);
+   assert.equal(confirmedReply(cwd,{...decision,reference:'DEMO-21'}),null);
+   fs.appendFileSync(file,JSON.stringify({...row,uuid:'refused',provenance:'real_user',message:{role:'user',parts:[{text:'Номер отказа: DEMO-12'}]}})+'\n');
+   assert.equal(confirmedReply(cwd,decision),null);
+   const confirmation=trust.dialogueQuestion(request,'applied',decision.reference);
+   const ask={...prompt,uuid:'confirm-known',message:{role:'model',parts:[{text:confirmation}]}};
+   const yes={...row,uuid:'answer-known',parentUuid:ask.uuid,provenance:'real_user',message:{role:'user',parts:[{text:'Да.'}]}};
+   fs.appendFileSync(file,JSON.stringify(ask)+'\n'+JSON.stringify(yes)+'\n');
+   assert.equal(confirmedReply(cwd,{...decision,confirmation}),yes.uuid);
+   const ambiguous={...ask,uuid:'two-questions',message:{role:'model',parts:[{text:'Продолжить обсуждение? '+confirmation}]}};
+   fs.appendFileSync(file,JSON.stringify(ambiguous)+'\n'+JSON.stringify({...yes,parentUuid:ambiguous.uuid})+'\n');
+   assert.equal(confirmedReply(cwd,{...decision,confirmation}),null);
+   assert.equal(confirmedReply(cwd,{decision:'retry',question:trust.dialogueQuestion(request,'retry')}),null);
+   fs.appendFileSync(file,JSON.stringify({type:'system',data:'x'.repeat(2*1024*1024)})+'\n');
+   assert.equal(require('../../tools/lib/integrations/gigacode-turn').latestUserTurn(cwd),null);
+   fs.appendFileSync(file,JSON.stringify(ask)+'\n'+JSON.stringify(yes)+'\n');
+   assert.equal(confirmedReply(cwd,{...decision,confirmation}),yes.uuid);
+   fs.appendFileSync(file,JSON.stringify({...row,provenance:'real_user',uuid:'new-turn',message:{role:'user',parts:[{text:'Стоп'}]}})+'\n');
+   assert.equal(confirmedReply(cwd,decision),null);
+  }finally{for(const [key,value]of Object.entries(saved)){if(value===undefined)delete process.env[key];else process.env[key]=value;}}
+ });
+ check('dialogue consent permits one verified retry within its original deadline',()=>{
+  let reply,uuid,turn='original-turn';
+  const output=create(),host=trusted(),environment={conversationActs:true,...host.environment,currentUserTurn:()=>turn,confirmUserReply:({question})=>question===reply?uuid:null};
   const run=(command,spec={})=>journal.operation(tmp,command,{output,...spec},environment);
   const first=run('next'),approval={source:'conversation',requestId:first.approvalRequest.id,outcome:'approved'};
   const begun=run('begin',{...first.spec,approval}),pending=run('recover');
+  const known=run('next',{effectReference:' CAL-23 '});
+  assert.deepEqual(known.userEffectQuestions,run('next',{effectReference:'CAL-23'}).userEffectQuestions);
+  assert.equal(known.effectRequest.id,pending.effectRequest.id);
+  assert.notEqual(known.userEffectQuestions.applied,pending.userEffectQuestions.applied);
+  const effect={source:'user',requestId:pending.effectRequest.id,outcome:'not-applied',reference:'fixture-final-rejection',receipt:host.receipt(pending.effectRequest,'not-applied')};
   assert.equal(pending.operation,'reconcile');
-  assert.ok(begun.pending.operationId);
-  assert.equal(pending.operationId,begun.pending.operationId);
-  assert.throws(()=>run('retry',pending.spec),/фактический исход/);
+  assert.equal(pending.effectRequest.operationId,begun.pending.operationId);
+  for(const command of ['retry','fail']){
+   assert.throws(()=>run(command,{...pending.spec,effect:{...effect,source:'mcp'}}),/not-applied/);
+   assert.throws(()=>run(command,{...pending.spec,effect}),/ответ человека/);
+  }
   assert.equal(run('recover').attemptId,begun.pending.id);
-  run('retry',{...pending.spec,effect:{source:'mcp',requestId:pending.effectRequest.id,outcome:'not-applied',reference:'fixture-final-rejection'}});
+  assert.throws(()=>run('retry',{...pending.spec,effect:{...effect,receipt:undefined}}),/adapter receipt/);
+  run('retry',{...pending.spec,effect:effect.receipt});
   const retry=run('recover');
   assert.equal(retry.spec.approval.originalRequestId,approval.requestId);
   assert.throws(()=>run('begin',{...retry.spec,output:create()}),/Сохранённое согласие/);
-  assert.throws(()=>run('begin',{...retry.spec,approval}),/текущий approvalRequest/);
+  const clock=Date.now;
+  try{
+   Date.now=()=>begun.pending.approval.expiresAt;
+   assert.ok(run('next').userApprovalQuestion);
+   assert.throws(()=>run('begin',retry.spec),/Сохранённое согласие/);
+   assert.throws(()=>run('begin',{...retry.spec,approval:{...approval,requestId:retry.approvalRequest.id}}),/ответ человека/);
+  }finally{Date.now=clock;}
+  const changedTurn={...environment,currentUserTurn:()=>'later-turn'};
+  assert.throws(()=>journal.operation(tmp,'begin',retry.spec,changedTurn),/Сохранённое согласие/);
   const again=run('begin',retry.spec),result=run('next');
   assert.equal(again.pending.operationId,begun.pending.operationId);
   assert.notEqual(again.pending.id,begun.pending.id);
-  run('save',{...again.save,content:{text:'receipt'},effect:{source:'user',requestId:result.effectRequest.id,outcome:'applied',reference:'DEMO-12'}});
+  assert.throws(()=>run('retry',{...result.spec,effect:host.receipt({...result.effectRequest,operationId:'different'},'not-applied')}),/operationId/);
+  reply=result.userEffectQuestions['not-applied'];
+  turn=uuid='user-effect-turn';
+  run('retry',{...result.spec,effect:{...effect,requestId:result.effectRequest.id,receipt:host.receipt(result.effectRequest,'not-applied')}});
+  const fresh=run('recover');
+  assert.equal(fresh.spec.approval,undefined);
+  const renewed={...fresh.spec,approval:{...approval,requestId:fresh.approvalRequest.id}};
+  assert.throws(()=>run('begin',renewed),/ответ человека/);
+  reply=fresh.userApprovalQuestion;turn=uuid='user-approval-turn';
+  const last=run('begin',renewed),final=run('next');
+  assert.equal(last.pending.approval.userTurnUuid,uuid);
+  assert.equal(last.pending.approval.remainingRetries,0);
+  const sharedLink='https://records.example.invalid/12?key=fixture-only';
+  run('save',{...last.save,content:{text:'receipt'},effect:{source:'mcp',requestId:final.effectRequest.id,outcome:'applied',reference:sharedLink}});
   assert.equal(run('finish',{resultName:'receipt.json'}).status,'completed');
   const evidence=trace(output).trim().split('\n').map(JSON.parse).filter(event=>event.effect);
-  assert.deepEqual(evidence.map(event=>event.effect.verification),['agent-observed','user-reported']);
+  assert.deepEqual(evidence.map(event=>event.effect.verification),['adapter-verified','user-reported','agent-observed']);
+  assert.equal(evidence[0].type,'step_retry_authorized');
+  assert.equal(evidence[1].effect.userTurnUuid,'user-effect-turn');
+  assert.equal(evidence[0].effect.operationId,begun.pending.operationId);
+  assert.equal(evidence[2].effect.reference,'sha256:'+require('node:crypto').createHash('sha256').update(sharedLink).digest('hex'));
+  assert.ok(!trace(output).includes('fixture-only'));
  });
  check('external begin needs trusted approval bound to this run and exact payload',()=>{
   const output=create(),host=trusted(),card=journal.operation(tmp,'next',{output}),before=state(output);

@@ -70,6 +70,26 @@ try {
     assert.equal(result.errors, null);
   });
 
+  check('a sidechain preserves the parent prefix and marks its conversation as incomplete', () => {
+    for (const marker of [{ forkedFrom: 'parent' }, { isSidechain: true }, { agentName: 'worker' }]) {
+      const runtime = path.join(tmp, Object.keys(marker)[0]);
+      const file = transcript(runtime, 'alpha', 'branched', ['Начало', 'Уточнение']);
+      const user = { type: 'user', timestamp: now + 2, message: { parts: [{ text: 'После развилки' }] } };
+      fs.appendFileSync(file, '\n' + JSON.stringify({ ...user, ...marker }) + '\n' + JSON.stringify(user));
+      transcript(runtime, 'beta', 'ordinary', ['Другой диалог']);
+
+      const result = sample(runtime);
+      assert.equal(result.status, 'ready');
+      assert.equal(result.partial, true);
+      assert.equal(result.errors, null);
+      const groups = result.conversations.map(group => group.map(message => message.text));
+      const branched = groups.findIndex(texts => texts.includes('Начало'));
+      assert.deepEqual(groups[branched], ['Начало', 'Уточнение']);
+      assert.deepEqual(groups.filter((_, i) => i !== branched), [['Другой диалог']]);
+      assert.deepEqual(result.limited, { sidechains: [{ row: 3, conversation: branched + 1 }] });
+    }
+  });
+
   check('unreadable project chats are reported as read errors without blocking the rest', () => {
     const runtime = path.join(tmp, 'unread');
     transcript(runtime, 'alpha', 'good', ['Готовый отчёт готов.']);

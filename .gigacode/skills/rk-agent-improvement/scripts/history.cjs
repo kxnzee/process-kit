@@ -31,7 +31,7 @@ function messageTime(timestamp) {
   return timestamp < 1e12 ? timestamp * 1000 : timestamp;
 }
 
-// Ошибки чтения сообщаются через throw; штатные отсечения по объёму возвращаются в поле limited.
+// Ошибки чтения сообщаются через throw, причины усечения возвращаются в поле limited.
 function readConversation(file, sourceKey, since, now) {
   const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
   let contents;
@@ -52,14 +52,16 @@ function readConversation(file, sourceKey, since, now) {
   let malformed = 0;
   let trimmed = false;
   let currentMessage = null;
+  const limited = {};
   const messages = [];
-  for (const line of contents.split('\n')) {
+  for (const [index, line] of contents.split('\n').entries()) {
     if (!line.trim()) continue;
     let record;
     try { record = JSON.parse(line); } catch { malformed++; continue; }
     if (!record || typeof record !== 'object') continue;
     if (record.forkedFrom || record.isSidechain || record.agentName) {
-      return { limited: malformed ? { malformedRows: malformed } : null };
+      limited.sidechainAtRow = index + 1;
+      break;
     }
     const time = messageTime(record.timestamp);
     if (!(time >= since && time <= now)) continue;
@@ -84,7 +86,6 @@ function readConversation(file, sourceKey, since, now) {
     messages.push(currentMessage);
   }
   messages.sort((a, b) => b.time - a.time);
-  const limited = {};
   if (malformed) limited.malformedRows = malformed;
   if (trimmed || messages.length > MAX_PER_CONVERSATION) limited.messagesTrimmed = true;
   return {
@@ -138,10 +139,12 @@ function recentConversations(workspace, runtime, reviewed, serviceSessions) {
   if (files.length > MAX_FILES) limited.filesOverLimit = true;
   const withNewMessages = [];
   const alreadyReviewed = [];
+  const sidechains = new Map();
   for (const { file, sourceKey } of files.slice(0, MAX_FILES)) {
     try {
       const read = readConversation(file, sourceKey, since, now);
       if (read.limited) {
+        if (read.limited.sidechainAtRow) sidechains.set(read.messages, { row: read.limited.sidechainAtRow });
         if (read.limited.oversizeFile) limited.oversizeFiles = (limited.oversizeFiles ?? 0) + 1;
         if (read.limited.malformedRows) errors.malformedRows = (errors.malformedRows ?? 0) + read.limited.malformedRows;
         if (read.limited.messagesTrimmed) limited.messagesTrimmed = true;
@@ -181,11 +184,15 @@ function recentConversations(workspace, runtime, reviewed, serviceSessions) {
   }
   for (const messages of conversations) {
     const included = messages.filter(message => selected.has(message)).reverse();
-    if (included.length) result.conversations.push(included.map(({ id, time, text, toolResults }) => ({
+    if (!included.length) continue;
+    result.conversations.push(included.map(({ id, time, text, toolResults }) => ({
       id, date: new Date(time).toISOString().slice(0, 10), text, fresh: !reviewed.has(id),
       ...(toolResults && { toolResults })
     })));
+    const sidechain = sidechains.get(messages);
+    if (sidechain) sidechain.conversation = result.conversations.length;
   }
+  if (sidechains.size) limited.sidechains = [...sidechains.values()];
   if (Object.keys(limited).length) result.limited = limited;
   if (Object.keys(errors).length) result.errors = errors;
   result.partial = Boolean(result.limited || result.errors);

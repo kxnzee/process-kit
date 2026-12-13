@@ -22,7 +22,7 @@ function projectSlugs(cwd) {
 
 // A resumed headless session can reuse its first prompt ID. In that case the
 // latest actual user message identifies the new turn. Never persist its text.
-function currentTurn(cwd, selected, session = process.env.QWEN_CODE_SESSION_ID) {
+function currentTurn(cwd, session = process.env.QWEN_CODE_SESSION_ID) {
   const prompt = process.env.QWEN_CODE_PROMPT_ID || null;
   if (!session || !/^[\w-]+$/.test(session)) return null;
   const owner = { session, prompt, message: null };
@@ -52,18 +52,7 @@ function currentTurn(cwd, selected, session = process.env.QWEN_CODE_SESSION_ID) 
         if (record.sessionId !== session || record.type !== 'user' || record.provenance !== 'real_user' ||
             record.message?.role !== 'user' || record.backgroundTurn || record.isSidechain ||
             record.forkedFrom || record.agentName || typeof record.uuid !== 'string') continue;
-        const turn = { ...owner, message: record.uuid };
-        if (selected) {
-          const parts = record.message.parts || [];
-          const authored = record.systemPayload?.displayText ??
-            (parts.length === 1 && !parts[0]?.thought ? parts[0]?.text : null);
-          if (typeof authored === 'string') {
-            const first = authored.trim().split(/[.!?](?:\s|$)/u)[0].trim();
-            turn.explicitSelection = [selected, 'выбираю ' + selected, 'используй ' + selected]
-              .some(answer => first.toLowerCase() === answer.toLowerCase());
-          }
-        }
-        return turn;
+        return { ...owner, message: record.uuid };
       }
       return prompt ? owner : null;
     } catch (error) {

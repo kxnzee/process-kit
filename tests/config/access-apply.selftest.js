@@ -105,7 +105,7 @@ try {
     assert.deepEqual(result.choices, []);
     assert.deepEqual([read(mine), read(project)], before);
   });
-  check('a model cannot supply its own answer in the turn that requested a selection', () => {
+  check('the edit hook protects the connection managed in the current turn', () => {
     reset(); list('one', 'two');
     const session = 'fictional-session';
     env.QWEN_CODE_SESSION_ID = session; env.QWEN_CODE_PROMPT_ID = 'same-headless-prompt';
@@ -123,7 +123,6 @@ try {
       const { hash } = require('../../tools/lib/runtime/run-storage');
       const receipt = JSON.parse(read('.git/rockit-access-' + hash(session) + '.json'));
       assert.equal(receipt.turn.message, 'request', 'access apply must read the actual user turn from the workspace journal');
-      assert.equal(call('--select', 'one').nextAction, 'ask-user');
       assert.deepEqual([read(mine), read(project)], before);
       const { managedEdit } = require('../../tools/lib/config/access-edits');
       const event = { cwd: tmp, session_id: session, tool_input: { file_path: mine, content:
@@ -132,7 +131,7 @@ try {
       try {
         process.env.GIGACODE_HOME = env.GIGACODE_HOME;
         const { currentTurn } = require('../../tools/lib/integrations/gigacode-turn');
-        assert.equal(currentTurn(tmp, undefined, session)?.message, 'request', 'the edit hook must read the same journal');
+        assert.equal(currentTurn(tmp, session)?.message, 'request', 'the edit hook must read the same journal');
         assert.ok(managedEdit(event));
         event.tool_input.content = read(mine);
         assert.equal(managedEdit(event), false);
@@ -140,36 +139,27 @@ try {
         if (priorHome === undefined) delete process.env.GIGACODE_HOME;
         else process.env.GIGACODE_HOME = priorHome;
       }
-      fs.appendFileSync(path.join(tmp, log), message('answer', 'Мне подходит второй вариант.'));
-      assert.equal(call('--select', 'two').bindingWritten, 'two');
     } finally { delete env.QWEN_CODE_SESSION_ID; delete env.QWEN_CODE_PROMPT_ID; }
   });
-  check('an expired pending question is dropped and asked again, taking stray files with it', () => {
-    reset(); list('one', 'two');
-    const session = 'expiring-session';
-    env.QWEN_CODE_SESSION_ID = session; env.QWEN_CODE_PROMPT_ID = 'expired-prompt';
-    const workspace = fs.realpathSync.native(tmp);
-    const slug = (process.platform === 'win32' ? workspace.toLowerCase() : workspace).replace(/[^a-zA-Z0-9]/g, '-');
-    const log = 'fictional-profile/projects/' + slug + '/chats/' + session + '.jsonl';
-    write(log, JSON.stringify({ type: 'user', provenance: 'real_user', uuid: 'request',
-      sessionId: session, message: { role: 'user', parts: [{ text: 'Настрой Jira' }] } }) + '\n');
+  check('the selected option is applied in a client session without a chat journal', () => {
+    reset({}, [{ id: 'ops', mcpServer: 'one', displayName: 'Операции' },
+      { id: 'orders', mcpServer: 'two', displayName: 'Заказы' }]);
+    list('one', 'two');
+    env.QWEN_CODE_SESSION_ID = 'session-without-journal';
+    env.QWEN_CODE_PROMPT_ID = 'prompt';
     try {
-      assert.equal(call().nextAction, 'ask-user');
-      const { hash } = require('../../tools/lib/runtime/run-storage');
-      const gitDir = path.join(tmp, '.git');
-      const own = path.join(gitDir, 'rockit-choice-' + hash(JSON.stringify([session, alias])) + '.json');
-      assert.ok(fs.existsSync(own));
-      const stray = path.join(gitDir, 'rockit-choice-' + 'e'.repeat(64) + '.json');
-      fs.writeFileSync(stray, '{}');
-      const old = new Date(Date.now() - 2 * 86_400_000);
-      fs.utimesSync(own, old, old); fs.utimesSync(stray, old, old);
-      assert.equal(call().nextAction, 'ask-user');
-      assert.ok(!fs.existsSync(stray), 'the stray expired file must be removed');
-      assert.ok(fs.existsSync(own), 'the question is asked again with a fresh file');
-      assert.ok(Date.now() - fs.statSync(own).mtimeMs < 60_000);
+      const question = call();
+      assert.equal(question.nextAction, 'ask-user');
+      const [first, selected] = question.choiceOptions;
+      assert.deepEqual(selected, { server: 'two', label: 'Заказы' });
+      const firstPosition = question.summary.indexOf(first.label);
+      assert.ok(firstPosition >= 0 && question.summary.indexOf(selected.label) > firstPosition,
+        'the question must show both labels in choiceOptions order');
+      assert.equal(call('--select', selected.server).bindingWritten, selected.server);
+      assert.equal(JSON.parse(read(mine)).mcpNames[alias], selected.server);
     } finally { delete env.QWEN_CODE_SESSION_ID; delete env.QWEN_CODE_PROMPT_ID; }
   });
- check('a configuration edit during the status check survives and prevents cleanup', () => {
+  check('a configuration edit during the status check survives and prevents cleanup', () => {
     reset(); list('two');
     const before = read(mine);
     write('cli.js', "const fs=require('node:fs');const file='.gigacode/settings.json';const value=JSON.parse(fs.readFileSync(file));value.permissions={allow:['changed']};fs.writeFileSync(file,JSON.stringify(value));process.stdout.write(fs.readFileSync('mcp.txt'));");

@@ -15,7 +15,8 @@ function stateFile(cwd, session) {
 
 // A connection managed by access apply must not be changed a second time by a
 // generic editor in the same model turn. Other fields and later tasks are independent.
-function remember(cwd, turn, item) {
+function remember(cwd, item) {
+  const turn = currentTurn(cwd);
   if (!turn) return;
   const file = stateFile(cwd, turn.session);
   const old = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : null;
@@ -47,7 +48,7 @@ function managedEdit(event) {
   try { file = stateFile(cwd, event.session_id); } catch { return false; }
   const permissionsChanged = !personal && !isDeepStrictEqual(before?.permissions, after?.permissions);
   if (!permissionsChanged && !fs.existsSync(file)) return false;
-  const turn = currentTurn(cwd, undefined, event.session_id);
+  const turn = currentTurn(cwd, event.session_id);
   const state = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : null;
   if (!sameTurn(state?.turn, turn)) {
     if (!permissionsChanged || !turn) return false;

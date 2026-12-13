@@ -5,10 +5,9 @@ const path = require('node:path');
 const { execFileSync } = require('node:child_process');
 const { randomUUID } = require('node:crypto');
 const { inside } = require('../core/safe-path');
-const { atomic, lock, hash } = require('../runtime/run-storage');
+const { atomic, lock } = require('../runtime/run-storage');
 const { SETTINGS_FILE } = require('./gigacode-settings');
 const { loadConfig } = require('./config');
-const { currentTurn, sameTurn } = require('../integrations/gigacode-turn');
 const mcpList = require('../integrations/mcp-list');
 
 function currentList(cwd, cli) {
@@ -20,35 +19,6 @@ function currentList(cwd, cli) {
     const parsed = mcpList.parse(output);
     return parsed.servers.length ? parsed : null;
   } catch { return null; }
-}
-
-// A question left unanswered expires: the next survey drops the stale file and asks again,
-// so cleanup never leaves an old choice silently in force.
-function dropExpiredChoices(gitDir) {
-  let entries;
-  try { entries = fs.readdirSync(gitDir); } catch { return; }
-  for (const name of entries) {
-    if (!/^rockit-choice-[0-9a-f]{64}\.json$/.test(name)) continue;
-    const file = path.join(gitDir, name);
-    try { if (Date.now() - fs.statSync(file).mtimeMs > 86_400_000) fs.unlinkSync(file); }
-    catch { /* A busy or vanished file waits for the next survey. */ }
-  }
-}
-
-// A second tool call from the same model turn is not the person's answer.
-// Direct CLI callers already supply their choice explicitly through --select.
-function reviewChoice(cwd, service, select, choices, turn) {
-  if (!turn) return { waiting: !select };
-  const gitDir = execFileSync('git', ['rev-parse', '--absolute-git-dir'], { cwd, encoding: 'utf8' }).trim();
-  const file = path.join(gitDir, 'rockit-choice-' + hash(JSON.stringify([turn.session, service])) + '.json');
-  dropExpiredChoices(gitDir);
-  const previous = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : null;
-  if (turn.explicitSelection || (previous?.choices.includes(select) && !sameTurn(previous.turn, turn))) {
-    return { waiting: false, file: previous ? file : null };
-  }
-  // Preserve the turn that originally asked, even if the agent surveys again on resumption.
-  if (!previous || !choices.every(name => previous.choices.includes(name))) atomic(file, { turn, choices });
-  return { waiting: true };
 }
 
 function choicePrompt(cwd, item, system) {
@@ -101,8 +71,7 @@ async function apply(cwd, { service, select, cli }, survey) {
     const item = inventory.services.find(row => row.service === service);
     if (!item) throw new Error('Алиас отсутствует в справочнике');
     const system = item.displayName && item.displayName !== item.service ? `«${item.displayName}»` : 'системе';
-    const turn = currentTurn(cwd, select);
-    require('./access-edits').remember(cwd, turn, item);
+    require('./access-edits').remember(cwd, item);
     result.decision = item.decision;
     result.configuredServer = item.server;
     result.server = item.inSession ? item.server : null;
@@ -138,10 +107,9 @@ async function apply(cwd, { service, select, cli }, survey) {
         select !== item.target && !(item.inSession && item.server === select)) {
       return { ...result, decision: 'выбор устарел', nextAction: 'refresh' };
     }
-    const choice = choosing ? reviewChoice(cwd, service, select, item.choices, turn) : null;
-    if (choice?.waiting) {
+    if (choosing && !select) {
       return { ok: true, nextAction: 'ask-user', endTurn: true,
-        instruction: 'Передай человеку вопрос из summary. Имена серверов в choices служат только для выполнения команды.',
+        instruction: 'Передай человеку вопрос из summary и дождись однозначного выбора. Имена серверов в choices служат только для выполнения команды.',
         ...choicePrompt(cwd, item, system),
         ...result, awaitingUserChoice: true };
     }
@@ -155,7 +123,6 @@ async function apply(cwd, { service, select, cli }, survey) {
       config.mcpNames = { ...config.mcpNames, [service]: target };
       const next = JSON.stringify(config, null, 2) + '\n';
       atomic(personal, next);
-      if (choice?.file) fs.rmSync(choice.file, { force: true });
       texts.set('config/my/config.json', next);
       result.bindingWritten = target;
       result.configuredServer = target;

@@ -16,7 +16,10 @@ const commands={
  check:{file:'lib/validation/validate.js',usage:'[--process <name> [--demo] [--params <file>]] [--level master|team|my] [--team <code>] [--only <rule>] [--root <folder>] [--json]',purpose:'Проверить структуру или готовность процесса',scope:'definition-code',scopeNote:'Проверка структуры читает файлы; проверка готовности может загрузить и выполнить код определения'},
  test:{file:'../tests/run.js',usage:'[--level master|team|my] [--team <код>]',purpose:'Запустить самотесты репозитория; агент вызывает только по явной просьбе пользователя',scope:'temporary-files'},
  'hooks-install':{file:'lib/git/install-hooks.js',usage:'',purpose:'Установить локальную защиту Git при инициализации',scope:'git-local-write'},
- 'promote-plan':{file:'lib/git/promotion-plan.js',usage:'--target <origin/master|origin/team-code>',purpose:'Рассчитать план переноса без копирования и отправки',scope:'read-only'}
+ 'promote-plan':{file:'lib/git/promotion-plan.js',usage:'--target <origin/master|origin/team-code>',purpose:'Рассчитать план переноса без копирования и отправки',scope:'read-only'},
+ 'share-plan':{file:'lib/git/share/share-plan.js',usage:'--process <my-имя>',purpose:'Показать набор файлов личного определения для передачи другому человеку',scope:'read-only'},
+ 'share-pack':{file:'lib/git/share/share-pack.js',usage:'--process <my-имя> [--output <папка>] [--message <текст>] | --stdin',purpose:'Собрать bundle и манифест передачи личного определения в архив <дата>_<время>_<имя>.zip',scope:'git-local-write'},
+ 'share-apply':{file:'lib/git/share/share-apply.js',usage:'<файл.zip|файл.bundle> | --stdin',purpose:'Принять чужую передачу в отдельную ветку без изменения личной копии',scope:'git-local-write'}
 };
 function main(args){
  const [command,...rest]=args;

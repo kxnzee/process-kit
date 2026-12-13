@@ -2,19 +2,19 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
-const { randomUUID } = require('node:crypto');
-const { workspaceState, readEvents, publishReviewUpdate } = require('./storage.cjs');
+const { bindingKey, workspaceState, readEvents, publishRevision } = require('./storage.cjs');
 
-const legacyPrompt = /^\/(?:rk-agent-improvement|(?:agent-improvement:)?agent-improvement)\s+scheduled$/;
+const legacyPrompt = /^\/(?:rk-agent-improvement|(?:agent-improvement:)?agent-improvement)(?:\s|$)/i;
 const uuid = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i;
+const keyPattern = /^[0-9a-f][0-9a-f-]{7,62}$/;
 
 const taskName = 'RocKit · Журнал улучшений';
 const backgroundPrefix = '/rk-agent-improvement background ';
 
 function taskKey(task) {
-  if (!task.prompt?.startsWith(backgroundPrefix)) return null;
-  const key = task.prompt.slice(backgroundPrefix.length);
-  return uuid.test(key) ? key : null;
+  if (typeof task.prompt !== 'string' || !task.prompt.startsWith(backgroundPrefix)) return null;
+  const key = task.prompt.slice(backgroundPrefix.length).trim();
+  return keyPattern.test(key) ? key.toLowerCase() : null;
 }
 
 function dedicated(task) {
@@ -23,14 +23,32 @@ function dedicated(task) {
 
 function binding(events) {
   const state = events.findLast(event => event.type === 'schedule');
-  return state?.key ? state : { enabled: false };
+  // Запись с активным владельцем — действующий клейм даже без ключа (журнал мог быть потерян).
+  return state && (state.key || state.owner) ? state : { enabled: false };
 }
 
-function scheduledAccess(events) {
+// Запуск по расписанию допускается только в служебной сессии этой копии при действующем ключе.
+function scheduledAccess(events, key) {
   const state = binding(events);
   if (!state.enabled) return { status: 'disabled' };
+  if (state.key !== key) return { status: 'rebind-required' };
   const eligible = uuid.test(state.sessionId) && state.sessionId === process.env.QWEN_CODE_SESSION_ID;
   return { status: eligible ? 'eligible' : 'outside-task-session' };
+}
+
+// Владение задачей: точный ключ этой копии в промпте либо запись в её журнале.
+// Остальные задачи скилла — чужие или устаревшие; их показывают, но не изменяют.
+function classify(tasks, state, key) {
+  const mine = new Map();
+  for (const task of tasks) {
+    if (!dedicated(task)) continue;
+    const own = taskKey(task) === key ||
+      (Boolean(state.taskId) && task.id === state.taskId && taskKey(task) === state.key);
+    if (own) mine.set(task.id, task);
+  }
+  const others = tasks.filter(task => !mine.has(task.id) &&
+    (taskKey(task) !== null || legacyPrompt.test((task.prompt ?? '').trim())));
+  return { mine: [...mine.values()], others };
 }
 
 function api(endpoint) {
@@ -67,7 +85,7 @@ function verifyWorkspace(reportedPath, cwd) {
 
 function claim(directory, action) {
   for (let i = 0; i < 4; i++) {
-    const events = readEvents(directory);
+    const { events } = readEvents(directory);
     const previous = binding(events);
     if (previous.owner) {
       try { process.kill(previous.owner, 0); }
@@ -77,32 +95,40 @@ function claim(directory, action) {
       }
       if (previous.owner) throw new Error('schedule-busy');
     }
-    const state = { key: previous.key || randomUUID(), taskId: previous.taskId, sessionId: previous.sessionId,
-      cron: previous.cron, endpoint: previous.endpoint, remoteDisabled: previous.remoteDisabled,
-      enabled: action === 'enable' && previous.enabled === true, owner: process.pid };
-    if (publishReviewUpdate(directory, events, 'schedule', state)) return state;
+    const state = {
+      key: previous.key, taskId: previous.taskId, sessionId: previous.sessionId,
+      cron: previous.cron, endpoint: previous.endpoint,
+      enabled: action === 'enable' && previous.enabled === true, owner: process.pid
+    };
+    if (publishRevision(directory, 'schedule', state)) return state;
   }
   throw new Error('schedule-busy');
 }
 
 function release(directory, state) {
   for (let i = 0; i < 4; i++) {
-    const events = readEvents(directory);
+    const { events } = readEvents(directory);
     if (binding(events).owner !== process.pid) throw new Error('schedule-changed');
-    if (publishReviewUpdate(directory, events, 'schedule', { ...state, owner: null })) return;
+    if (publishRevision(directory, 'schedule', { ...state, owner: null })) return;
   }
   throw new Error('schedule-changed');
 }
 
+function matches(task, cron) {
+  return item => item.id === task.id && item.enabled && dedicated(item) &&
+    item.sessionId === task.sessionId && item.cron === cron && item.prompt === task.prompt;
+}
+
 async function manage([action, expression, ...extra]) {
   const cron = expression?.trim().replace(/\s+/g, ' ');
-  if (!['enable','disable','status'].includes(action) || extra.length ||
+  if (!['enable', 'disable', 'status'].includes(action) || extra.length ||
       (action === 'enable' ? !cron || cron.split(' ').length !== 5 : cron !== undefined)) {
     throw new Error('invalid-arguments');
   }
   const cwd = fs.realpathSync(process.cwd());
-  const { directory } = workspaceState(cwd);
-  const state = action === 'status' ? binding(readEvents(directory)) : claim(directory, action);
+  const { directory, home } = workspaceState(cwd);
+  const key = bindingKey(home, cwd);
+  const state = action === 'status' ? binding(readEvents(directory).events) : claim(directory, action);
   try {
     const address = process.env.ROCKIT_GIGACODE_WORKSPACE_URL || state.endpoint;
     if (!address && action === 'status') return { status: 'unknown', remote: 'unknown' };
@@ -111,76 +137,89 @@ async function manage([action, expression, ...extra]) {
     const request = api(endpoint);
     const info = await request(new URL(endpoint).pathname === '/' ? '/workspace/agents' : '/agents');
     verifyWorkspace(info?.workspaceCwd, cwd);
-    // The verified workspace inventory survives resetting this copy's local journal.
-    const owned = task => taskKey(task) || legacyPrompt.test(task.prompt?.trim());
     const list = async () => {
       const result = await request('/scheduled-tasks');
       if (!Array.isArray(result.tasks)) throw new Error('invalid-task-inventory');
       return result.tasks;
     };
     const patch = (id, fields) => request('/scheduled-tasks/' + encodeURIComponent(id), 'PATCH', fields);
+    const createTask = async () => {
+      const created = await request('/scheduled-tasks', 'POST', { name: taskName, prompt: backgroundPrefix + key,
+        cron, recurring: true, enabled: false, sessionMode: 'persistent' });
+      if (!created.id || created.prompt !== backgroundPrefix + key || !dedicated(created) ||
+          created.sessionId === process.env.QWEN_CODE_SESSION_ID) {
+        throw new Error('dedicated-session-unavailable');
+      }
+      return created;
+    };
     const tasks = await list();
-    const legacy = tasks.filter(task => legacyPrompt.test(task.prompt?.trim()) && task.enabled);
-    const managed = tasks.filter(taskKey);
-    if (state.endpoint && state.endpoint.replace(/\/$/, '') !== endpoint && !state.remoteDisabled &&
-        !managed.some(task => task.id === state.taskId && task.sessionId === state.sessionId)) {
-      throw new Error('schedule-endpoint-changed');
-    }
-    const active = managed.filter(task => task.enabled);
+    const { mine, others } = classify(tasks, state, key);
+    const active = mine.filter(task => task.enabled);
+    const unbound = active.filter(task => task.id !== state.taskId || state.key !== key).map(task => task.id);
+    const otherIds = () => others.map(task => task.id);
+
     if (action === 'status') {
-      const confirmed = state.enabled && active.length === 1 && active[0].id === state.taskId &&
-        uuid.test(state.sessionId) && active[0].sessionId === state.sessionId &&
-        active[0].sessionMode === 'persistent' && active[0].recurring && active[0].cron === state.cron;
+      const confirmed = state.enabled && state.key === key && active.length === 1 &&
+        active[0].id === state.taskId && active[0].sessionId === state.sessionId && active[0].cron === state.cron;
       let status = confirmed ? 'enabled' : 'disabled';
-      if (legacy.length || (active.length > 0 && !confirmed) || (state.enabled && !confirmed)) status = 'needs-reconciliation';
-      return { status, legacy: legacy.map(task => task.id), active: active.map(task => task.id), cron: active[0]?.cron };
+      if (state.enabled && (!confirmed || unbound.length)) status = 'needs-reconciliation';
+      return {
+        status, ...(active[0] && { cron: active[0].cron }), ...(state.taskId && { taskId: state.taskId }),
+        ...(unbound.length && { unbound }), ...(others.length && { others: otherIds() })
+      };
+    }
+
+    if (state.enabled && !mine.length && state.endpoint && state.endpoint.replace(/\/$/, '') !== endpoint) {
+      // Расписание живёт в другой службе: сначала отключите его по прежнему адресу.
+      throw new Error('schedule-endpoint-changed');
     }
 
     if (action === 'disable') {
-      for (const task of [...legacy, ...active]) await patch(task.id, { enabled: false });
-      if ((await list()).some(task => task.enabled && owned(task))) throw new Error('disable-unverified');
-      Object.assign(state, { endpoint, remoteDisabled: true });
-      return { status: 'disabled' };
+      for (const task of active) await patch(task.id, { enabled: false });
+      if ((await list()).some(task => task.enabled && mine.some(item => item.id === task.id))) {
+        throw new Error('disable-unverified');
+      }
+      Object.assign(state, { endpoint, enabled: false });
+      return { status: 'disabled', ...(others.length && { others: otherIds() }) };
     }
 
-    const usable = managed.filter(task => dedicated(task) && task.sessionId !== process.env.QWEN_CODE_SESSION_ID);
-    let task = usable.find(item => item.id === state.taskId) || usable.find(item => item.enabled) || usable[0];
-    if (!task) {
-      // Only remove inactive, sessionless drafts left by a server without a session bridge.
-      for (const draft of managed.filter(item => !item.enabled && item.sessionId === null)) {
-        await request('/scheduled-tasks/' + encodeURIComponent(draft.id), 'DELETE');
-      }
-      const prompt = backgroundPrefix + state.key;
-      task = await request('/scheduled-tasks', 'POST', { name: taskName, prompt, cron,
-        recurring: true, enabled: false, sessionMode: 'persistent' });
-      if (!task.id || task.prompt !== prompt || !dedicated(task) || task.sessionId === process.env.QWEN_CODE_SESSION_ID) {
-        throw new Error('dedicated-session-unavailable');
-      }
+    if (active.length > 1) {
+      // Две активные свои задачи однозначно не различить: показываем кандидатов и ничего не меняем.
+      return { status: 'ambiguous', ids: active.map(task => task.id), ...(others.length && { others: otherIds() }) };
     }
-    if (!task.enabled || task.cron !== cron) await patch(task.id, { cron, enabled: true });
-    const matches = item => item.id === task.id && item.enabled && dedicated(item) &&
-      item.sessionId === task.sessionId && item.cron === cron && item.prompt === task.prompt;
-    const afterEnable = await list();
-    if (!afterEnable.some(matches)) throw new Error('schedule-unverified');
-
-    // Keep the verified replacement usable even if cleanup has to be retried.
-    Object.assign(state, { key: taskKey(task), taskId: task.id, sessionId: task.sessionId, cron,
-      endpoint, enabled: true, remoteDisabled: false });
-    const obsolete = afterEnable.filter(item => owned(item) && item.enabled && item.id !== task.id);
-    for (const item of obsolete) await patch(item.id, { enabled: false });
-    if (obsolete.length) {
+    // Перенастройка ведёт активную задачу из записи журнала; без неё — первую активную свою.
+    let task = active.find(item => item.id === state.taskId) ?? active[0] ?? mine[0];
+    if (task && taskKey(task) !== key) {
+      // Подтверждённая журналом привязка со старым случайным ключом: создаём задачу
+      // с устойчивым ключом и гасим прежнюю после проверки новой.
+      const replacement = await createTask();
+      try {
+        if (!replacement.enabled || replacement.cron !== cron) await patch(replacement.id, { cron, enabled: true });
+        if (!(await list()).some(matches(replacement, cron))) throw new Error('schedule-unverified');
+      } catch (error) {
+        // Новая задача не подтверждена: глушим её, прежняя остаётся активной.
+        await patch(replacement.id, { enabled: false }).catch(() => {});
+        throw error;
+      }
+      await patch(task.id, { enabled: false });
       const final = await list();
-      if (!final.some(matches) || final.some(item => item.enabled && owned(item) && item.id !== task.id)) {
-        throw new Error('schedule-unverified');
-      }
+      if (final.some(item => item.id === task.id && item.enabled)) throw new Error('disable-unverified');
+      if (!final.some(matches(replacement, cron))) throw new Error('schedule-unverified');
+      Object.assign(state, { key, taskId: replacement.id, sessionId: replacement.sessionId, cron, endpoint, enabled: true });
+      return { status: 'enabled', taskId: replacement.id, cron };
     }
+    if (!task) task = await createTask();
+    if (!task.enabled || task.cron !== cron) await patch(task.id, { cron, enabled: true });
+    const afterEnable = await list();
+    if (!afterEnable.some(matches(task, cron))) throw new Error('schedule-unverified');
+    Object.assign(state, { key, taskId: task.id, sessionId: task.sessionId, cron, endpoint, enabled: true });
     return { status: 'enabled', taskId: task.id, cron };
   } finally {
     if (action !== 'status') release(directory, state);
   }
 }
 
-module.exports = { manage, binding, scheduledAccess };
+module.exports = { manage, scheduledAccess };
 if (require.main === module) manage(process.argv.slice(2)).then(
   result => console.log(JSON.stringify(result)),
   error => { console.log(JSON.stringify({ status: 'unavailable', reason: /^[a-z][a-z0-9-]+$/.test(error.message) ? error.message : 'workspace-api-unavailable' })); process.exitCode = 1; }

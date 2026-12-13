@@ -144,7 +144,32 @@ try {
       assert.equal(call('--select', 'two').bindingWritten, 'two');
     } finally { delete env.QWEN_CODE_SESSION_ID; delete env.QWEN_CODE_PROMPT_ID; }
   });
-  check('a configuration edit during the status check survives and prevents cleanup', () => {
+  check('an expired pending question is dropped and asked again, taking stray files with it', () => {
+    reset(); list('one', 'two');
+    const session = 'expiring-session';
+    env.QWEN_CODE_SESSION_ID = session; env.QWEN_CODE_PROMPT_ID = 'expired-prompt';
+    const workspace = fs.realpathSync.native(tmp);
+    const slug = (process.platform === 'win32' ? workspace.toLowerCase() : workspace).replace(/[^a-zA-Z0-9]/g, '-');
+    const log = 'fictional-profile/projects/' + slug + '/chats/' + session + '.jsonl';
+    write(log, JSON.stringify({ type: 'user', provenance: 'real_user', uuid: 'request',
+      sessionId: session, message: { role: 'user', parts: [{ text: 'Настрой Jira' }] } }) + '\n');
+    try {
+      assert.equal(call().nextAction, 'ask-user');
+      const { hash } = require('../../tools/lib/runtime/run-storage');
+      const gitDir = path.join(tmp, '.git');
+      const own = path.join(gitDir, 'rockit-choice-' + hash(JSON.stringify([session, alias])) + '.json');
+      assert.ok(fs.existsSync(own));
+      const stray = path.join(gitDir, 'rockit-choice-' + 'e'.repeat(64) + '.json');
+      fs.writeFileSync(stray, '{}');
+      const old = new Date(Date.now() - 2 * 86_400_000);
+      fs.utimesSync(own, old, old); fs.utimesSync(stray, old, old);
+      assert.equal(call().nextAction, 'ask-user');
+      assert.ok(!fs.existsSync(stray), 'the stray expired file must be removed');
+      assert.ok(fs.existsSync(own), 'the question is asked again with a fresh file');
+      assert.ok(Date.now() - fs.statSync(own).mtimeMs < 60_000);
+    } finally { delete env.QWEN_CODE_SESSION_ID; delete env.QWEN_CODE_PROMPT_ID; }
+  });
+ check('a configuration edit during the status check survives and prevents cleanup', () => {
     reset(); list('two');
     const before = read(mine);
     write('cli.js', "const fs=require('node:fs');const file='.gigacode/settings.json';const value=JSON.parse(fs.readFileSync(file));value.permissions={allow:['changed']};fs.writeFileSync(file,JSON.stringify(value));process.stdout.write(fs.readFileSync('mcp.txt'));");

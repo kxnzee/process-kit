@@ -155,26 +155,38 @@ function writeJson(file, data, { exclusive = false } = {}) {
   }
 }
 
+const EVENT_NAME = /^(?:(?:offer|onboarding|onboarding-choice)-1|review-update-[1-9]\d*|(?:review|decision|application|verification|delivery|schedule|cronclaim|croncreated|cronsettled|cronreleased)-[a-f0-9-]+)\.json$/;
+const REVISION_TYPES = ['review', 'schedule', 'initial-attempt', 'decision', 'application', 'verification'];
+const LIFECYCLE_TYPES = new Set(REVISION_TYPES);
+
+// Повреждённая запись не должна делать недоступным весь журнал: её пропускают и называют отдельно.
 function readEvents(directory) {
   let entries;
   try { entries = fs.readdirSync(directory, { withFileTypes: true }); } catch (error) {
-    if (error.code === 'ENOENT') return [];
-    throw error;
+    if (error.code === 'ENOENT') return { events: [], damaged: [] };
+    return { events: [], damaged: [{ file: '', reason: 'journal-unreadable' }] };
   }
-  return entries.filter(entry => entry.isFile() &&
-    /^(?:(?:offer|onboarding|onboarding-choice)-1|review-update-[1-9]\d*|(?:review|decision|application|verification|delivery|schedule|cronclaim|croncreated|cronsettled|cronreleased)-[a-f0-9-]+)\.json$/.test(entry.name))
-    .map(entry => {
-      const event = JSON.parse(fs.readFileSync(within(directory, entry.name), 'utf8'));
-      if (event.version !== 1 || typeof event.at !== 'string' || typeof event.id !== 'string') {
-        throw new Error('invalid-state');
-      }
-      if (entry.name.startsWith('review-update-') && (
-        !Number.isSafeInteger(event.revision) || entry.name !== `review-update-${event.revision}.json` ||
-        !['review', 'schedule', 'initial-attempt'].includes(event.type)
-      )) throw new Error('invalid-state');
-      return event;
-    })
-    .sort((a, b) => a.at.localeCompare(b.at) || a.id.localeCompare(b.id));
+  const events = [];
+  const damaged = [];
+  for (const entry of entries) {
+    if (!entry.isFile() || !EVENT_NAME.test(entry.name)) continue;
+    let event;
+    try { event = JSON.parse(fs.readFileSync(within(directory, entry.name), 'utf8')); } catch {
+      damaged.push({ file: entry.name, reason: 'unreadable' });
+      continue;
+    }
+    if (!event || event.version !== 1 || typeof event.at !== 'string' || typeof event.id !== 'string' ||
+        (entry.name.startsWith('review-update-') && (
+          !Number.isSafeInteger(event.revision) || entry.name !== `review-update-${event.revision}.json` ||
+          !REVISION_TYPES.includes(event.type)
+        ))) {
+      damaged.push({ file: entry.name, reason: 'invalid-state' });
+      continue;
+    }
+    events.push(event);
+  }
+  events.sort((a, b) => a.at.localeCompare(b.at) || a.id.localeCompare(b.id));
+  return { events, damaged };
 }
 
 function publish(directory, type, data, identity = randomUUID(), fileName) {
@@ -184,16 +196,45 @@ function publish(directory, type, data, identity = randomUUID(), fileName) {
   return writeJson(destination, event, { exclusive: true }) ? event : null;
 }
 
-function publishReviewUpdate(directory, events, type, data, identity) {
-  const previous = events.findLast(event => event.revision || event.type === 'review' || event.type === 'schedule');
-  const revision = (events.findLast(event => Number.isSafeInteger(event.revision))?.revision ?? 0) + 1;
-  const lastTime = Date.parse(previous?.at) || 0;
-  const at = new Date(Math.max(Date.now(), lastTime + 1)).toISOString();
-  // Consent changes and saved reviews compete for the same next revision.
-  return publish(directory, type, { ...data, revision, at }, identity, `review-update-${revision}.json`);
+function nextRevision(directory, events) {
+  let revision = 0;
+  for (const event of events) {
+    if (Number.isSafeInteger(event.revision) && event.revision > revision) revision = event.revision;
+  }
+  // Имена файлов читаются даже когда содержимое записи повреждено.
+  let names = [];
+  try { names = fs.readdirSync(directory); } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+  }
+  for (const name of names) {
+    const match = /^review-update-([1-9]\d*)\.json$/.exec(name);
+    if (match) revision = Math.max(revision, Number(match[1]));
+  }
+  return revision + 1;
+}
+
+// Последовательные ревизии упорядочивают решения, применения и проверки независимо от совпадения времени.
+function publishRevision(directory, type, data, identity = randomUUID()) {
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const { events } = readEvents(directory);
+    const previous = events.findLast(event => LIFECYCLE_TYPES.has(event.type) || Number.isSafeInteger(event.revision));
+    const lastTime = Date.parse(previous?.at) || 0;
+    const at = new Date(Math.max(Date.now(), lastTime + 1)).toISOString();
+    const revision = nextRevision(directory, events);
+    // Параллельные записи соперничают за одну ревизию; проигравший пересчитывает её заново.
+    const written = publish(directory, type, { ...data, revision, at }, identity, `review-update-${revision}.json`);
+    if (written) return written;
+  }
+  return null;
+}
+
+// Устойчивый ключ привязки: рабочая копия и профиль GigaCode, без случайных идентификаторов.
+function bindingKey(home, workspace) {
+  const [profile] = profilePaths(home);
+  return digest(JSON.stringify([profile, fs.realpathSync(workspace)])).slice(0, 32);
 }
 
 module.exports = {
   digest, within, projectDirectory, workspaceState, rememberTranscriptLocation, writeJson, readEvents, publish,
-  publishReviewUpdate
+  publishRevision, bindingKey
 };

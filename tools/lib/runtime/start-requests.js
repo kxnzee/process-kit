@@ -27,10 +27,11 @@ function withOutput(cwd,base,request,create){
    // record. Holding the slot lock proves it is no longer writing that record.
    if(/^[a-f0-9]{64}$/.test(owner)){
     const record=inside(cwd,'.history/start-requests/'+owner+'.json');
-    if(!fs.existsSync(record)||JSON.parse(fs.readFileSync(record,'utf8')).output!==name){
-     fs.unlinkSync(claim);
-     return false;
-    }
+    if(!fs.existsSync(record)){fs.unlinkSync(claim);return false;}
+    // Unreadable record proves nothing: a transient read failure must not free a live reservation.
+    let output;
+    try{output=JSON.parse(fs.readFileSync(record,'utf8')).output;}catch(error){release();release=null;return true;}
+    if(output!==name){try{fs.unlinkSync(claim);}catch(error){}return false;}
    }
   }
   release();release=null;
@@ -119,7 +120,8 @@ function start(cwd,spec,environment,create,resume){
  try{
   const file=inside(dir,keyHash+'.json');let record;
   if(fs.existsSync(file)){
-   record=JSON.parse(fs.readFileSync(file,'utf8'));
+   try{record=JSON.parse(fs.readFileSync(file,'utf8'));}
+   catch{throw new Error('Повреждена запись start по ключу idемпотентности; новый запуск не создан');}
    if(record.version!==1||record.keyHash!==keyHash||record.requestHash!==requestHash)throw new Error('Ключ start уже использован с другими параметрами');
    if(!validRunFolderName(record.output)||record.date!==record.output.slice(0,10)||!['reserved','ready'].includes(record.status))throw new Error('Повреждена запись start');
    const run=inside(cwd,'outputs/'+record.output+'/.run');

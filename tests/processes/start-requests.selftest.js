@@ -101,7 +101,21 @@ async function main(){
  });
  check('corrupt request records never silently create another run',()=>{
   const spec={...base,idempotencyKey:'corrupt'};journal.start(tmp,spec);const count=starts(),key=require('node:crypto').createHash('sha256').update(spec.idempotencyKey).digest('hex');
-  fs.writeFileSync(path.join(tmp,'.history/start-requests',key+'.json'),'broken');assert.throws(()=>journal.start(tmp,spec));assert.equal(starts(),count);
+  fs.writeFileSync(path.join(tmp,'.history/start-requests',key+'.json'),'broken');assert.throws(()=>journal.start(tmp,spec),/Повреждена запись start по ключу/);assert.equal(starts(),count);
+ });
+ check('an unreadable foreign reservation record keeps the folder name reserved',()=>{
+  const {withOutput}=require('../../tools/lib/runtime/start-requests');
+  const probe=journal.start(tmp,{...base,idempotencyKey:'claim-name-probe'}),name=probe.output;
+  fs.renameSync(path.join(tmp,'outputs',name),path.join(tmp,'archived-claim-probe'));
+  const owner='c'.repeat(64);
+  fs.mkdirSync(path.join(tmp,'.history/start-requests/output-claims'),{recursive:true});
+  fs.writeFileSync(path.join(tmp,'.history/start-requests/output-claims',name+'.key'),owner);
+  fs.writeFileSync(path.join(tmp,'.history/start-requests',owner+'.json'),'broken');
+  const picked=withOutput(tmp,name,{},folder=>path.basename(folder));
+  assert.notEqual(picked,name);assert.ok(picked.startsWith(name+'-'));
+  fs.rmSync(path.join(tmp,'outputs',picked),{recursive:true,force:true});
+  const retry=withOutput(tmp,name,{},folder=>path.basename(folder));
+  assert.equal(retry,name+'-2');fs.rmSync(path.join(tmp,'outputs',retry),{recursive:true,force:true});
  });
  check('a previously created run is not recreated after its folder is removed',()=>{
   const spec={...base,idempotencyKey:'removed'},run=journal.start(tmp,spec),folder=path.join(tmp,'outputs',run.output);

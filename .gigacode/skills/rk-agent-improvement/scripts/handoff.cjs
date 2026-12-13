@@ -32,11 +32,11 @@ function stage(directory, mode, sample) {
   const root = folder(directory, handle);
   fs.mkdirSync(root, { recursive: true, mode: 0o700 });
   try {
-    const { batchId, partial, previous, conversations } = sample;
+    const { batchId, limited, errors, previous, conversations } = sample;
     writeJson(within(root, 'request.json'), { mode, batchId });
     const input = within(root, 'sample.jsonl');
     const rows = [
-      { batchId, partial, conversations: conversations.length },
+      { batchId, limited, errors, conversations: conversations.length },
       ...previous.map(proposal => ({ previous: proposal })),
       ...conversations.flatMap((group, i) => group.map(message => ({ conversation: i + 1, ...message })))
     ];

@@ -1,0 +1,44 @@
+{
+  "type": "object",
+  "required": ["встреча", "подтверждение", "основание"],
+  "additionalProperties": false,
+  "description": "Подтверждённый факт поставленной встречи. Успешным результат считает только перечитанный календарь.",
+  "properties": {
+    "встреча": {
+      "type": "object",
+      "required": ["тема", "дата", "начало", "конец", "участники"],
+      "additionalProperties": false,
+      "properties": {
+        "тема": { "type": "string", "minLength": 1 },
+        "дата": { "type": "string", "minLength": 10 },
+        "начало": { "type": "string", "minLength": 5 },
+        "конец": { "type": "string", "minLength": 5 },
+        "участники": {
+          "type": "array",
+          "minItems": 1,
+          "description": "SMTP-адреса, которым ушло приглашение; тот же порядок, что в списке людей",
+          "items": { "type": "string", "minLength": 3 }
+        }
+      }
+    },
+    "подтверждение": { "enum": ["прочитано в календаре", "не подтверждено"] },
+    "основание": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Что именно увидел перезапрос календаря: найденный блок или причину, по которой встреча не подтверждена"
+    },
+    "безПриглашения": {
+      "type": "array",
+      "description": "Люди без рабочего адреса: приглашение им не отправлено",
+      "items": {
+        "type": "object",
+        "required": ["имя", "причина"],
+        "additionalProperties": false,
+        "properties": {
+          "имя": { "type": "string", "minLength": 1 },
+          "причина": { "type": "string", "minLength": 1 }
+        }
+      }
+    }
+  }
+}

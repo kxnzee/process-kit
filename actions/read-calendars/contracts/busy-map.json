@@ -1,0 +1,55 @@
+{
+  "type": "object",
+  "required": ["окно", "люди"],
+  "additionalProperties": false,
+  "properties": {
+    "окно": {
+      "type": "object",
+      "required": ["from", "to"],
+      "additionalProperties": false,
+      "properties": {
+        "from": {"type": "string", "minLength": 10, "description": "Первый день окна YYYY-MM-DD, включается"},
+        "to": {"type": "string", "minLength": 10, "description": "Последний день окна YYYY-MM-DD, включается"}
+      }
+    },
+    "люди": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": ["имя", "доступ", "обрезан", "встречи"],
+        "additionalProperties": false,
+        "properties": {
+          "имя": {"type": "string", "minLength": 1},
+          "email": {"type": "string", "minLength": 3},
+          "доступ": {"type": "string", "enum": ["прочитано", "нет доступа", "не опознан", "не проверено"]},
+          "причина": {"type": "string"},
+          "обрезан": {"type": "boolean"},
+          "встречи": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["тема", "дата", "начало", "конец", "минуты", "встреча", "повтор", "отменена", "весьДень"],
+              "additionalProperties": false,
+              "properties": {
+                "тема": {"type": "string", "minLength": 1},
+                "дата": {"type": "string", "minLength": 10},
+                "начало": {"type": "string", "minLength": 5},
+                "конец": {"type": "string", "minLength": 5},
+                "минуты": {"type": "integer", "minimum": 0},
+                "встреча": {"type": "boolean"},
+                "повтор": {"type": "boolean"},
+                "отменена": {"type": "boolean"},
+                "весьДень": {"type": "boolean"},
+                "место": {"type": "string"},
+                "мягкий": {"type": "boolean", "description": "Блок «не подтверждено»: предварительная запись или неразобранное приглашение. Правило подбора не вычитает такой блок из времени, а окно с ним делает условным"},
+                "организатор": {"type": "string", "description": "Кто поставил встречу, имя из блока списка встреч; графика занятости поля нет"}
+              }
+            }
+          }
+        }
+      }
+    },
+    "demo": {"type": "string", "enum": ["ДАННЫЕ ДЕМО"]}
+  }
+}

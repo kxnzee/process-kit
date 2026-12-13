@@ -115,6 +115,12 @@ function secretHints(buffers) {
   return hints;
 }
 
+function assertNoBlockedSecrets(buffers) {
+  // Закрытый ключ останавливает отправку машиной, а не инструкцией агенту; остальные находки — предупреждения.
+  const blocked = secretHints(buffers).filter(hint => hint.kind === 'закрытый ключ');
+  if (blocked.length) fail('secret-blocked', { secretHints: blocked });
+}
+
 function readPayload(options) {
   const sessionId = process.env.QWEN_CODE_SESSION_ID;
   let source = options.file;
@@ -301,6 +307,7 @@ function ancestor(before, after) {
 }
 
 function send(destination, buffers) {
+  assertNoBlockedSecrets(buffers);
   // A relative local path may have the same name as a different Git remote.
   const endpoint = destination.includes(':') || path.isAbsolute(destination) ? destination : path.resolve(repo, destination);
   const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'rk-feedback-git-'));

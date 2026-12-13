@@ -1,0 +1,143 @@
+{
+  "type": "object",
+  "required": ["окно", "людей", "прочитано", "неПроверено", "приглашены", "рабочиеМинуты", "длительность", "окна", "блокиНаСнятии", "предварительныеБлоки", "принятость", "оговорки"],
+  "additionalProperties": false,
+  "properties": {
+    "окно": {
+      "type": "object",
+      "required": ["from", "to"],
+      "additionalProperties": false,
+      "properties": {
+        "from": {"type": "string", "minLength": 10},
+        "to": {"type": "string", "minLength": 10}
+      }
+    },
+    "людей": {"type": "integer", "minimum": 0},
+    "прочитано": {"type": "integer", "minimum": 0},
+    "неПроверено": {"type": "array", "items": {"type": "string", "minLength": 1}},
+    "приглашены": {
+      "type": "array",
+      "minItems": 1,
+      "description": "Полный список приглашённых: каждый человек с подтверждённым адресом или с явной пометой, что адрес не подтверждён",
+      "items": {"type": "string", "minLength": 1}
+    },
+    "рабочиеМинуты": {"type": "string", "minLength": 5},
+    "длительность": {"type": "integer", "minimum": 15},
+    "окна": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["дата", "день", "начало", "конец", "минуты", "свободны", "свободныПриСнятии", "заняты", "снятьОбщих", "мягкие", "статус"],
+        "additionalProperties": false,
+        "properties": {
+          "дата": {"type": "string", "minLength": 10},
+          "день": {"type": "string", "minLength": 2},
+          "начало": {"type": "string", "minLength": 5},
+          "конец": {"type": "string", "minLength": 5},
+          "минуты": {"type": "integer", "minimum": 15},
+          "свободны": {"type": "array", "items": {"type": "string", "minLength": 1}},
+          "свободныПриСнятии": {"type": "array", "items": {"type": "string", "minLength": 1}},
+          "заняты": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["кто", "блоки"],
+              "additionalProperties": false,
+              "properties": {
+                "кто": {"type": "string", "minLength": 1},
+                "блоки": {
+                  "type": "array",
+                  "minItems": 1,
+                  "items": {
+                    "type": "object",
+                    "required": ["тема", "дата", "начало", "конец", "снимается", "похожаНаОбщую"],
+                    "additionalProperties": false,
+                    "properties": {
+                      "тема": {"type": "string", "minLength": 1},
+                      "дата": {"type": "string", "minLength": 10},
+                      "начало": {"type": "string", "minLength": 5},
+                      "конец": {"type": "string", "minLength": 5},
+                      "снимается": {"type": "boolean"},
+                      "похожаНаОбщую": {"type": "boolean"},
+                      "почему": {"type": "string"}
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "снятьОбщих": {"type": "integer", "minimum": 0},
+          "мягкие": {
+            "type": "array",
+            "description": "Кто мешает окну предварительным блоком: время не вычтено, но окно условно, пока человек не подтвердит эти блоки",
+            "items": {
+              "type": "object",
+              "required": ["кто", "блоки"],
+              "additionalProperties": false,
+              "properties": {
+                "кто": {"type": "string", "minLength": 1},
+                "блоки": {
+                  "type": "array",
+                  "minItems": 1,
+                  "items": {
+                    "type": "object",
+                    "required": ["тема", "дата", "начало", "конец"],
+                    "additionalProperties": false,
+                    "properties": {
+                      "тема": {"type": "string", "minLength": 1},
+                      "дата": {"type": "string", "minLength": 10},
+                      "начало": {"type": "string", "minLength": 5},
+                      "конец": {"type": "string", "minLength": 5},
+                      "организатор": {"type": "string"}
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "статус": {
+            "type": "string",
+            "enum": ["все прочитанные свободны", "свободно, если снять общие блоки", "свободно, если участники подтвердят предварительные блоки", "остаются блоки, которые процесс не считает снимаемыми"]
+          }
+        }
+      }
+    },
+    "блокиНаСнятии": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["кто", "тема", "дата", "начало", "конец", "минуты", "почему"],
+        "additionalProperties": false,
+        "properties": {
+          "кто": {"type": "string", "minLength": 1},
+          "тема": {"type": "string", "minLength": 1},
+          "дата": {"type": "string", "minLength": 10},
+          "начало": {"type": "string", "minLength": 5},
+          "конец": {"type": "string", "minLength": 5},
+          "минуты": {"type": "integer", "minimum": 0},
+          "почему": {"type": "string", "minLength": 1}
+        }
+      }
+    },
+    "предварительныеБлоки": {
+      "type": "array",
+      "description": "Все блоки «не подтверждено», найденные в окне: по ним окна называются условными. Блок, где человек значится организатором, сюда не попадает — он считается занятым",
+      "items": {
+        "type": "object",
+        "required": ["кто", "тема", "дата", "начало", "конец", "минуты"],
+        "additionalProperties": false,
+        "properties": {
+          "кто": {"type": "string", "minLength": 1},
+          "тема": {"type": "string", "minLength": 1},
+          "дата": {"type": "string", "minLength": 10},
+          "начало": {"type": "string", "minLength": 5},
+          "конец": {"type": "string", "minLength": 5},
+          "минуты": {"type": "integer", "minimum": 0},
+          "организатор": {"type": "string"}
+        }
+      }
+    },
+    "принятость": {"type": "string", "minLength": 1},
+    "оговорки": {"type": "array", "items": {"type": "string", "minLength": 1}}
+  }
+}

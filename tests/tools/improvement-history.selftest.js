@@ -55,6 +55,8 @@ try {
     const result = sample(runtime);
     assert.equal(result.status, 'ready');
     assert.equal(result.partial, true);
+    assert.deepEqual(result.limited, { oversizeFiles: 1 });
+    assert.equal(result.errors, null);
     assert.deepEqual(result.conversations.flat().map(row => row.text), ['Подготовь отчёт.']);
   });
 
@@ -64,6 +66,49 @@ try {
     const result = sample(runtime);
     assert.deepEqual(result.conversations.flat().map(row => row.text), ['Короткая реплика']);
     assert.equal(result.partial, true);
+    assert.deepEqual(result.limited, { messagesTrimmed: true });
+    assert.equal(result.errors, null);
+  });
+
+  check('unreadable project chats are reported as read errors without blocking the rest', () => {
+    const runtime = path.join(tmp, 'unread');
+    transcript(runtime, 'alpha', 'good', ['Готовый отчёт готов.']);
+    fs.mkdirSync(path.join(runtime, 'projects', 'beta'), { recursive: true });
+    fs.symlinkSync(path.join(runtime, 'projects', 'nowhere'),
+      path.join(runtime, 'projects', 'beta', 'chats'), 'junction');
+    const result = sample(runtime);
+    assert.equal(result.status, 'ready');
+    assert.deepEqual(result.errors, { unreadFiles: 1 });
+    assert.equal(result.limited, null);
+    assert.deepEqual(result.conversations.flat().map(row => row.text), ['Готовый отчёт готов.']);
+  });
+
+  check('broken transcript rows are counted separately from volume limits', () => {
+    const runtime = path.join(tmp, 'malformed');
+    const dir = path.join(runtime, 'projects', 'alpha', 'chats');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'mixed.jsonl'),
+      '{"type":"user","timestamp":' + (now + 1000) + ',"message":{"parts":[{"text":"Целая реплика."}]}}\n{сломано}\n');
+    const result = sample(runtime);
+    assert.equal(result.status, 'ready');
+    assert.deepEqual(result.errors, { malformedRows: 1 });
+    assert.equal(result.limited, null);
+    assert.deepEqual(result.conversations.flat().map(row => row.text), ['Целая реплика.']);
+  });
+
+  check('extra files and extra conversations leave their own cap markers', () => {
+    const runtime = path.join(tmp, 'caps');
+    // Содержательные файлы заведомо новее пустых, чтобы лимит файлов не вытеснил ни один из 31 диалога.
+    for (let i = 0; i < 61; i++) {
+      transcript(runtime, i % 2 ? 'alpha' : 'beta', String(i), i < 31 ? ['Задача ' + i] : [],
+        i < 31 ? now + (i + 1) * 1000 : now - (61 - i) * 1000);
+    }
+    const result = sample(runtime);
+    assert.equal(result.status, 'ready');
+    assert.equal(result.conversations.length, 30);
+    assert.ok(result.limited.filesOverLimit);
+    assert.ok(result.limited.conversationsOverLimit);
+    assert.equal(result.errors, null);
   });
 } finally {
   fixture.close();

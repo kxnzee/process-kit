@@ -8,10 +8,13 @@ const fs=require('node:fs'),path=require('node:path'),{spawn}=require('node:chil
 const {inside}=require('../core/safe-path');
 const clientSecrets=require('./client-secrets');
 const mcpList=require('./mcp-list');
-function probe(cwd,file,timeout=5000){return new Promise(resolve=>{
+// Имя инструмента без параметров для tools/call probe (только read-операции).
+// Если сервер его не предоставляет — probe не падает, а отмечает как «tools/call не тестируется».
+const CALL_PROBE_NAME='bitbucket_get_me';
+function probe(cwd,file,timeout=8000){return new Promise(resolve=>{
  const inherited=Object.fromEntries(['PATH','Path','SystemRoot','COMSPEC','TEMP','TMP'].filter(key=>process.env[key]).map(key=>[key,process.env[key]]));
  const child=spawn(process.execPath,[file],{cwd,windowsHide:true,stdio:['pipe','pipe','ignore'],env:{...inherited,BITBUCKET_URL:'https://example.invalid',BITBUCKET_TOKEN:'probe',USER:'probe',PASSWORD:'probe',SMTP_FROM:'probe@example.invalid',LDAP_BIND_DN:'probe',LDAP_BIND_PASSWORD:'probe'}});
- let settled=false,buffer='',outcome;
+ let settled=false,buffer='',outcome,probeTools=null,nextId=3;
  // Windows keeps cwd/files busy until the child and its stdio handles are closed.
  const finish=result=>{if(settled)return;settled=true;outcome=result;clearTimeout(timer);child.kill();};
  child.once('close',()=>{if(!settled)finish({status:'failed',reason:'exited-before-tools'});resolve(outcome);});
@@ -22,7 +25,22 @@ function probe(cwd,file,timeout=5000){return new Promise(resolve=>{
   buffer+=chunk.toString();if(buffer.length>1024*1024)return finish({status:'failed',reason:'response-too-large'});
   let end;while((end=buffer.indexOf('\n'))>=0){const line=buffer.slice(0,end);buffer=buffer.slice(end+1);let message;try{message=JSON.parse(line);}catch{continue;}
    if(message.id===1){if(message.error||!message.result)return finish({status:'failed',reason:'initialize-failed'});send({jsonrpc:'2.0',method:'notifications/initialized'});send({jsonrpc:'2.0',id:2,method:'tools/list',params:{}});}
-   if(message.id===2){if(message.error||!Array.isArray(message.result?.tools))return finish({status:'failed',reason:'tools-list-failed'});finish({status:'ready',tools:message.result.tools.length});}
+   if(message.id===2){
+    if(message.error||!Array.isArray(message.result?.tools))return finish({status:'failed',reason:'tools-list-failed'});
+    probeTools=message.result.tools;
+    const found=probeTools.find(t=>t.name===CALL_PROBE_NAME);
+    if(found){
+     send({jsonrpc:'2.0',id:nextId++,method:'tools/call',params:{name:CALL_PROBE_NAME,arguments:{}}});
+    }else{
+     finish({status:'ready',tools:message.result.tools.length,callProbe:'not_available'});
+    }
+    return;
+   }
+   if(message.id===nextId-1){
+    // Ответ на tools/call — не ошибка и не пустой результат = инструмент исполняемый.
+    const callOk=!message.error&&message.result&&message.result.content&&message.result.content.length>0;
+    finish({status:'ready',tools:message.result?.tools?.length||probeTools?.length||0,callProbe:callOk?'ok':'skipped'});
+   }
   }
  });
  send({jsonrpc:'2.0',id:1,method:'initialize',params:{protocolVersion:'2024-11-05',capabilities:{},clientInfo:{name:'rockit-install-check',version:'1.0.0'}}});

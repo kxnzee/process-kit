@@ -58,6 +58,20 @@ try {
     assert.ok(fs.existsSync(path.join(tmp, 'demo.jsonl')));
     assert.ok(feedback('fresh', '--file', 'demo.jsonl', '--dry-run').ok);
   });
+  check('a private key sneaking into the comment after the review still blocks the upload', () => {
+    // Литерал маркера секрета в источнике держит защита сохранений; строку собираем при выполнении.
+    const keyBlock = ['-----BEGIN ' + 'RSA PRIVATE KEY-----', 'AA==', '-----END ' + 'RSA PRIVATE KEY-----'].join('\n');
+    const preview = feedback('request', '--file', 'demo.jsonl', '--dry-run', '--snapshot', '--note', 'old');
+    assert.ok(preview.ok);
+    assert.deepEqual(preview.secretHints, [], 'the reviewed snapshot itself stays clean');
+    const before = git('--git-dir', original, 'rev-list', '--count', 'feedback').trim();
+    // Согласован прежний текст комментария, а к отправке готовится заменённый — блокирует его.
+    const blocked = feedback('leak-send', '--file', preview.source, '--send', preview.review,
+      '--previous-note', 'old', '--note', 'секрет: ' + keyBlock);
+    assert.equal(blocked.reason, 'secret-blocked');
+    assert.ok(blocked.secretHints.some(hint => hint.kind === 'закрытый ключ'));
+    assert.equal(git('--git-dir', original, 'rev-list', '--count', 'feedback').trim(), before);
+  });
 } finally {
   if (snapshot) fs.rmSync(path.dirname(snapshot), { recursive: true, force: true });
   close();

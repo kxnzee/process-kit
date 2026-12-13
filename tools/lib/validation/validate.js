@@ -614,7 +614,6 @@ function ruleSources() {
   const selectedTeam=branchInfo().team;if(j.team&&selectedTeam&&j.team.id!==selectedTeam)E('настройки',file,0,'team.id не совпадает с командой ветки');
   const ids = new Set();
   const stores = storeEntries(j);
-  if (!stores.length) W('настройки команды', file, 0, 'нет ни одной записи taskStores/codeStores: подключений к системам нет');
   stores.forEach(([where, s], i) => {
     const at = `${where}[${i}]`;
     if (!s || typeof s !== 'object') { E('настройки команды', file, 0, `${at}: запись должна быть объектом`); return; }
@@ -717,15 +716,16 @@ function ruleServerNames() {
   const scan=['processes','actions','adapters','.gigacode/skills','.gigacode/references'];
   // Скилл установки — разрешённое место: он и называет секции, которые человек заводит сам.
   const allowed=['.gigacode/skills/rk-install-local-mcp'];
-  // Словарь правила — только переносимые имена: секции поставки из справочника и значения
-  // mcpNames. Имена секций этой машины в словарь не входят: проверка давала бы разные результаты
-  // на разных машинах (личная секция вида `jira` предупреждала бы на каждом упоминании слова в
-  // общих файлах), а литералы чужих личных серверов всё равно оставались бы невидимыми. Форма
-  // вызова `mcp__<имя>__` ловится и без словаря — она однозначна.
+  // Словарь правила — только переносимые имена: секции поставки из справочника. Имена этой машины
+  // в словарь не входят — ни секции клиента, ни значения mcpNames: проверка давала бы разные
+  // результаты на разных машинах (личная секция вида `jira` или поднятый сервер вида `meta`
+  // предупреждали бы на каждом упоминании слова в общих файлах), а литералы чужих личных серверов
+  // всё равно оставались бы невидимыми. Место, где машинное имя связано с вызовом, проверяется
+  // отдельно: форма `mcp__<имя>__` однозначна и ловится без словаря, а литерал в поле mcpServer
+  // записи подключения видит правило sources.
   const shared=new Set();
   const j=currentConfig();
   for(const entry of Object.values(j?.mcpServersAlias||{}))if(entry.defaultServer)shared.add(entry.defaultServer);
-  for(const binding of Object.values(j?.mcpNames||{}))if(binding.server)shared.add(binding.server);
   const pattern=shared.size?new RegExp('(?<![A-Za-z0-9._-])(?:'+[...shared].sort((a,b)=>b.length-a.length).map(name=>name.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')).join('|')+')(?![A-Za-z0-9._-])','g'):null;
   const literal=(row)=>{
     const tool=[...row.matchAll(/mcp__([A-Za-z0-9][A-Za-z0-9._-]*)__/g)].map(match=>match[1]);
@@ -742,16 +742,28 @@ function ruleServerNames() {
       if(allowed.some(folder=>rel===folder||rel.startsWith(folder+'/')))continue;
       const rowList=fileLines(full);
       if(rowList===null)continue;
+      // Одно предупреждение на файл и имя со счётчиком упоминаний: тот же литерал в десятке строк
+      // одного контракта не должен плодить однородных находок.
+      const hits=new Map();
       rowList.forEach((row,index)=>{
-        for(const server of literal(row))W('имена серверов',full,index+1,`имя поднятого сервера «${server}» (${rel}): ссылайтесь алиасом из mcpServersAlias, а имя сервера оставьте в mcpNames или параметре шага`);
+        for(const server of literal(row)){
+          const hit=hits.get(server);
+          if(hit)hit.mentions++;else hits.set(server,{line:index+1,mentions:1});
+        }
       });
+      for(const [server,hit] of hits)W('имена серверов',full,hit.line,`имя поднятого сервера «${server}» (${rel}${hit.mentions>1?`, упоминаний ${hit.mentions}`:''}): ссылайтесь алиасом из mcpServersAlias, а имя сервера оставьте в mcpNames или параметре шага`);
     }
   };
   for(const dir of scan)if(isDir(path.join(ROOT,dir)))walk(path.join(ROOT,dir));
   if(exists(path.join(ROOT,'GIGACODE.md'))){
+    const hits=new Map();
     (fileLines(path.join(ROOT,'GIGACODE.md'))||[]).forEach((row,index)=>{
-      for(const server of literal(row.replace(/`mcp__<имя>__[^`]*`/g,'')))W('имена серверов',path.join(ROOT,'GIGACODE.md'),index+1,`имя поднятого сервера «${server}»: в общих инструкциях — только алиас из mcpServersAlias`);
+      for(const server of literal(row.replace(/`mcp__<имя>__[^`]*`/g,''))){
+        const hit=hits.get(server);
+        if(hit)hit.mentions++;else hits.set(server,{line:index+1,mentions:1});
+      }
     });
+    for(const [server,hit] of hits)W('имена серверов',path.join(ROOT,'GIGACODE.md'),hit.line,`имя поднятого сервера «${server}»${hit.mentions>1?` (упоминаний ${hit.mentions})`:''}: в общих инструкциях — только алиас из mcpServersAlias`);
   }
 }
 

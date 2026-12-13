@@ -1,0 +1,16 @@
+{
+  "type": "object",
+  "required": ["дата", "начало", "конец", "минуты", "тема", "текст"],
+  "additionalProperties": false,
+  "description": "Выбранное человеком окно встречи: переносится дословно из ответа на развилке подбора и сверяется с посчитанными окнами.",
+  "properties": {
+    "дата": { "type": "string", "minLength": 10 },
+    "начало": { "type": "string", "minLength": 5 },
+    "конец": { "type": "string", "minLength": 5 },
+    "минуты": { "type": "integer", "minimum": 15, "description": "Считается по началу и концу, а не называется отдельно" },
+    "тема": { "type": "string", "minLength": 1 },
+    "текст": { "type": "string", "minLength": 1, "description": "Тело приглашения: его видят участники" },
+    "ссылка": { "type": "string", "description": "Ссылка на конференцию; пустая строка — участники договариваются сами" },
+    "demo": { "type": "string", "enum": ["ДАННЫЕ ДЕМО"] }
+  }
+}

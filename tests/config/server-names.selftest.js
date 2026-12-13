@@ -33,4 +33,26 @@ try{
   const call=JSON.parse(require('node:child_process').execFileSync(process.execPath,[path.join(c.source,'tools/lib/validation/validate.js'),'--root',tmp,'--json','--only','servers'],{encoding:'utf8'}));
   assert.ok(call.issues.some(item=>item.file==='adapters/edge/CALL.md'&&item.msg.includes('wiki')),JSON.stringify(call.issues));
  });
+ check('MCP-014: a personal binding value is not vocabulary either',()=>{
+  // Значение личной карты привязок — то же свойство машины, что и секция клиента: поднятый сервер
+  // вида `meta` предупреждал на каждом упоминании предметного слова в контрактах процессов, и
+  // одно определение шумело только у того, у кого сервер называется так же.
+  write('config/my/config.json',JSON.stringify({schemaVersion:2,teamId:null,profile:{name:'Fixture User',email:'fixture@example.invalid'},storage:{mode:'local'},taskStores:[],codeStores:[],defaults:{},preferences:{},mcpNames:{'jira-sigma-alias':'wiki'}}));
+  write('adapters/edge/WORD.md','# Адаптер: слово\n\nwiki — раздел отчёта, а не поднятый сервер.\n\n## Операции\n\nБез обращений к системам.\n');
+  const plain=JSON.parse(require('node:child_process').execFileSync(process.execPath,[path.join(c.source,'tools/lib/validation/validate.js'),'--root',tmp,'--json','--only','servers'],{encoding:'utf8'}));
+  assert.ok(!plain.issues.some(item=>item.file==='adapters/edge/WORD.md'),JSON.stringify(plain.issues));
+  // Связь с вызовом остаётся однозначной и ловится независимо от словаря и от уровня настроек.
+  write('adapters/edge/CALL2.md','Запрос: `mcp__wiki__read_page`');
+  const call=JSON.parse(require('node:child_process').execFileSync(process.execPath,[path.join(c.source,'tools/lib/validation/validate.js'),'--root',tmp,'--json','--only','servers'],{encoding:'utf8'}));
+  assert.ok(call.issues.some(item=>item.file==='adapters/edge/CALL2.md'&&item.msg.includes('wiki')),JSON.stringify(call.issues));
+ });
+ check('MCP-015: repeated mentions of one server name give one finding with a counter',()=>{
+  // Литерал одного сервера в десятке строк одного файла — одна находка со счётчиком: раньше он
+  // множил однородные предупреждения и прятал за собой прочие находки.
+  write('adapters/edge/MANY.md','# Адаптер: много\n\nmcpServer: rk-jira\n\n## Операции\n\n- rk-jira searchIssues\n- rk-jira getIssues\n');
+  const many=JSON.parse(require('node:child_process').execFileSync(process.execPath,[path.join(c.source,'tools/lib/validation/validate.js'),'--root',tmp,'--json','--only','servers'],{encoding:'utf8'}));
+  const found=many.issues.filter(item=>item.file==='adapters/edge/MANY.md');
+  assert.equal(found.length,1,JSON.stringify(found));
+  assert.ok(/упоминаний 3/.test(found[0].msg),found[0].msg);
+ });
 }finally{c.close();}

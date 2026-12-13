@@ -1,0 +1,55 @@
+{
+  "type": "object",
+  "required": ["встреча", "окноПоиска", "участники"],
+  "additionalProperties": false,
+  "properties": {
+    "встреча": {
+      "type": "object",
+      "required": ["тема", "дата"],
+      "additionalProperties": false,
+      "properties": {
+        "тема": {"type": "string", "minLength": 1},
+        "дата": {"type": "string", "minLength": 10}
+      }
+    },
+    "окноПоиска": {
+      "type": "object",
+      "required": ["from", "to"],
+      "additionalProperties": false,
+      "properties": {
+        "from": {"type": "string", "minLength": 10},
+        "to": {"type": "string", "minLength": 10}
+      }
+    },
+    "участники": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": ["имя", "ответ"],
+        "additionalProperties": false,
+        "properties": {
+          "имя": {"type": "string", "minLength": 1},
+          "email": {"type": "string", "minLength": 3},
+          "ответ": {
+            "type": "string",
+            "enum": ["принято", "отложено", "отказано", "отозвано", "ответа не видно", "не проверено"]
+          },
+          "причина": {"type": "string"},
+          "письмо": {
+            "type": "object",
+            "required": ["номер", "ящик", "дата", "тема"],
+            "additionalProperties": false,
+            "properties": {
+              "номер": {"type": "integer", "minimum": 1},
+              "ящик": {"type": "string", "minLength": 1},
+              "дата": {"type": "string", "minLength": 10},
+              "тема": {"type": "string", "minLength": 1}
+            }
+          }
+        }
+      }
+    },
+    "demo": {"type": "string", "enum": ["ДАННЫЕ ДЕМО"]}
+  }
+}

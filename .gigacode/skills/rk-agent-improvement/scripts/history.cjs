@@ -42,12 +42,13 @@ function messageTime(timestamp) {
   return timestamp < 1e12 ? timestamp * 1000 : timestamp;
 }
 
+// Ошибки чтения сообщаются через throw; штатные отсечения по объёму возвращаются в поле limited.
 function readConversation(file, sourceKey, since, now) {
   const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
   let contents;
   try {
     const stat = fs.fstatSync(fd);
-    if (!stat.isFile() || stat.size > MAX_FILE_BYTES) return { partial: true };
+    if (!stat.isFile() || stat.size > MAX_FILE_BYTES) return { limited: { oversizeFile: true } };
     const bytes = Buffer.alloc(stat.size);
     let count = 0;
     for (let read; count < bytes.length; count += read) {
@@ -59,15 +60,18 @@ function readConversation(file, sourceKey, since, now) {
     fs.closeSync(fd);
   }
 
-  let partial = false;
+  let malformed = 0;
+  let trimmed = false;
   let currentMessage = null;
   const messages = [];
   for (const line of contents.split('\n')) {
     if (!line.trim()) continue;
     let record;
-    try { record = JSON.parse(line); } catch { partial = true; continue; }
+    try { record = JSON.parse(line); } catch { malformed++; continue; }
     if (!record || typeof record !== 'object') continue;
-    if (record.forkedFrom || record.isSidechain || record.agentName) return { partial };
+    if (record.forkedFrom || record.isSidechain || record.agentName) {
+      return { limited: malformed ? { malformedRows: malformed } : null };
+    }
     const time = messageTime(record.timestamp);
     if (!(time >= since && time <= now)) continue;
     if (record.type === 'tool_result' && currentMessage && !record.backgroundTurn && !record.parentToolCallId &&
@@ -82,7 +86,7 @@ function readConversation(file, sourceKey, since, now) {
     const text = messageText(record);
     currentMessage = null;
     if (text === OVER_MESSAGE_LIMIT) {
-      partial = true;
+      trimmed = true;
       continue;
     }
     if (!text) continue;
@@ -91,7 +95,13 @@ function readConversation(file, sourceKey, since, now) {
     messages.push(currentMessage);
   }
   messages.sort((a, b) => b.time - a.time);
-  return { messages: messages.slice(0, MAX_PER_CONVERSATION), partial: partial || messages.length > MAX_PER_CONVERSATION };
+  const limited = {};
+  if (malformed) limited.malformedRows = malformed;
+  if (trimmed || messages.length > MAX_PER_CONVERSATION) limited.messagesTrimmed = true;
+  return {
+    messages: messages.slice(0, MAX_PER_CONVERSATION),
+    limited: Object.keys(limited).length ? limited : null
+  };
 }
 
 function recentConversations(workspace, runtime, reviewed, serviceSessions) {
@@ -99,7 +109,9 @@ function recentConversations(workspace, runtime, reviewed, serviceSessions) {
   const localProjects = new Set([workspace, fs.realpathSync(workspace)].map(projectDirectory));
   const now = Date.now();
   const since = now - PERIOD_DAYS * 86_400_000;
-  const result = { status: 'empty', periodDays: PERIOD_DAYS, partial: false, conversations: [] };
+  const result = { status: 'empty', periodDays: PERIOD_DAYS, conversations: [], limited: null, errors: null };
+  const limited = {};
+  const errors = {};
   const files = [];
   let foundStore = false;
 
@@ -107,7 +119,8 @@ function recentConversations(workspace, runtime, reviewed, serviceSessions) {
   try {
     projects = fs.readdirSync(within(runtime, 'projects'), { withFileTypes: true });
   } catch (error) {
-    return { ...result, status: error.code === 'ENOENT' ? 'missing' : 'unavailable' };
+    if (error.code === 'ENOENT') return { ...result, status: 'missing' };
+    return { ...result, status: 'unavailable', errors: { unreadFiles: 1 } };
   }
   for (const project of projects) {
     if (!project.isDirectory()) continue;
@@ -119,7 +132,7 @@ function recentConversations(workspace, runtime, reviewed, serviceSessions) {
         const stat = fs.lstatSync(file, { throwIfNoEntry: false });
         if (stat?.isFile() && stat.mtimeMs >= since) {
           if (stat.size > MAX_FILE_BYTES) {
-            result.partial = true;
+            limited.oversizeFiles = (limited.oversizeFiles ?? 0) + 1;
             continue;
           }
           const sourceKey = localProjects.has(project.name) ? entry.name : project.name + '/' + entry.name;
@@ -128,30 +141,34 @@ function recentConversations(workspace, runtime, reviewed, serviceSessions) {
       }
       foundStore = true;
     } catch (error) {
-      if (error.code !== 'ENOENT') result.partial = true;
+      if (error.code !== 'ENOENT') errors.unreadFiles = (errors.unreadFiles ?? 0) + 1;
     }
   }
 
   files.sort((a, b) => b.modified - a.modified || a.file.localeCompare(b.file));
-  result.partial ||= files.length > MAX_FILES;
+  if (files.length > MAX_FILES) limited.filesOverLimit = true;
   const withNewMessages = [];
   const alreadyReviewed = [];
   for (const { file, sourceKey } of files.slice(0, MAX_FILES)) {
     try {
-      const { messages, partial } = readConversation(file, sourceKey, since, now);
-      result.partial ||= partial;
-      if (messages?.length) {
-        const group = messages.some(message => !reviewed.has(message.id)) ? withNewMessages : alreadyReviewed;
-        group.push(messages);
+      const read = readConversation(file, sourceKey, since, now);
+      if (read.limited) {
+        if (read.limited.oversizeFile) limited.oversizeFiles = (limited.oversizeFiles ?? 0) + 1;
+        if (read.limited.malformedRows) errors.malformedRows = (errors.malformedRows ?? 0) + read.limited.malformedRows;
+        if (read.limited.messagesTrimmed) limited.messagesTrimmed = true;
+      }
+      if (read.messages?.length) {
+        const group = read.messages.some(message => !reviewed.has(message.id)) ? withNewMessages : alreadyReviewed;
+        group.push(read.messages);
       }
     } catch {
-      result.partial = true;
+      errors.unreadFiles = (errors.unreadFiles ?? 0) + 1;
     }
   }
 
   const candidates = withNewMessages.concat(alreadyReviewed);
   const conversations = candidates.slice(0, MAX_CONVERSATIONS);
-  result.partial ||= candidates.length > MAX_CONVERSATIONS;
+  if (candidates.length > MAX_CONVERSATIONS) limited.conversationsOverLimit = true;
 
   const fresh = conversations.map(group => group.filter(message => !reviewed.has(message.id)));
   const context = conversations.map(group => group.filter(message => reviewed.has(message.id)));
@@ -170,7 +187,9 @@ function recentConversations(workspace, runtime, reviewed, serviceSessions) {
       }
     }
   }
-  result.partial ||= selected.size > 0 && selected.size < conversations.reduce((sum, group) => sum + group.length, 0);
+  if (selected.size > 0 && selected.size < conversations.reduce((sum, group) => sum + group.length, 0)) {
+    limited.messagesTrimmed = true;
+  }
   for (const messages of conversations) {
     const included = messages.filter(message => selected.has(message)).reverse();
     if (included.length) result.conversations.push(included.map(({ id, time, text, toolResults }) => ({
@@ -178,6 +197,9 @@ function recentConversations(workspace, runtime, reviewed, serviceSessions) {
       ...(toolResults && { toolResults })
     })));
   }
+  if (Object.keys(limited).length) result.limited = limited;
+  if (Object.keys(errors).length) result.errors = errors;
+  result.partial = Boolean(result.limited || result.errors);
   if (result.conversations.length) result.status = 'ready';
   else if (conversations.length) result.status = 'up-to-date';
   else if (result.partial) result.status = 'unavailable';

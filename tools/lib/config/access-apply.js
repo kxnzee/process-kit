@@ -22,12 +22,26 @@ function currentList(cwd, cli) {
   } catch { return null; }
 }
 
+// A question left unanswered expires: the next survey drops the stale file and asks again,
+// so cleanup never leaves an old choice silently in force.
+function dropExpiredChoices(gitDir) {
+  let entries;
+  try { entries = fs.readdirSync(gitDir); } catch { return; }
+  for (const name of entries) {
+    if (!/^rockit-choice-[0-9a-f]{64}\.json$/.test(name)) continue;
+    const file = path.join(gitDir, name);
+    try { if (Date.now() - fs.statSync(file).mtimeMs > 86_400_000) fs.unlinkSync(file); }
+    catch { /* A busy or vanished file waits for the next survey. */ }
+  }
+}
+
 // A second tool call from the same model turn is not the person's answer.
 // Direct CLI callers already supply their choice explicitly through --select.
 function reviewChoice(cwd, service, select, choices, turn) {
   if (!turn) return { waiting: !select };
   const gitDir = execFileSync('git', ['rev-parse', '--absolute-git-dir'], { cwd, encoding: 'utf8' }).trim();
   const file = path.join(gitDir, 'rockit-choice-' + hash(JSON.stringify([turn.session, service])) + '.json');
+  dropExpiredChoices(gitDir);
   const previous = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : null;
   if (turn.explicitSelection || (previous?.choices.includes(select) && !sameTurn(previous.turn, turn))) {
     return { waiting: false, file: previous ? file : null };

@@ -21,8 +21,8 @@ function loadConfig(cwd,levels=['master','team','my']){
  if(my)validateValue(schemas.my,my);
  if(my){for(const key of Object.keys(my))if(!['schemaVersion','teamId','taskStores','codeStores','defaults','preferences','profile','storage','mcpNames'].includes(key))throw new Error('Неизвестное личное поле '+key);if(my.teamId!==null&&my.teamId!==undefined&&(typeof my.teamId!=='string'||!my.teamId.trim()||my.teamId==='TODO'))throw new Error('Неверный my.teamId');if(my.preferences!==undefined&&!object(my.preferences))throw new Error('preferences: нужен объект');}
  if(my&&[my.profile.name,my.profile.email].some(value=>/^TODO/.test(value)))throw new Error('profile: нужны подтверждённые имя и email');
- if(my?.storage?.mode==='repository'&&(!my.storage.repositoryUrl||/^TODO/.test(my.storage.repositoryUrl)))throw new Error('storage.repositoryUrl: отсутствует адрес в прежнем профиле. Для новой копии используйте storage.mode=local без адреса.');
- if(my?.storage?.mode==='local'&&my.storage.repositoryUrl)throw new Error('storage.repositoryUrl не задаётся для local');
+ if(my?.storage?.mode==='repository'&&(!my.storage.repositoryUrl||/^TODO/.test(my.storage.repositoryUrl)))throw new Error('В режиме repository не указан адрес личного репозитория (storage.repositoryUrl).');
+ if(my?.storage?.mode==='local'&&my.storage.repositoryUrl)throw new Error('В режиме local поле storage.repositoryUrl должно отсутствовать.');
  const team=!levels.includes('team')||my&&Object.hasOwn(my,'teamId')&&my.teamId===null?null:read(FILES.team);
  if(team){validateValue(schemas.team,team);for(const key of Object.keys(team))if(!['schemaVersion','team','taskStores','codeStores','defaults','mcpNames'].includes(key))throw new Error('Неизвестное командное поле '+key);if(!object(team.team)||typeof team.team.id!=='string'||!team.team.id.trim()||typeof team.team.name!=='string'||!Array.isArray(team.team.owners))throw new Error('team: нужны id, name, owners');}
  if(team&&!/^[a-z0-9]+$/.test(team.team.id))throw new Error('Неверный team.id');

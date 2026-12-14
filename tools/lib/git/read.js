@@ -25,6 +25,7 @@ function readGit(cwd, args, { absent = [], hook = false, maxBuffer = 1024 * 1024
     output = execFileSync('git', args, {
       cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], killSignal: 'SIGKILL', maxBuffer,
       timeout: hook ? HOOK_GIT_TIMEOUT_MS : GIT_TIMEOUT_MS,
+      // GIT_NO_LAZY_FETCH запрещает Git догружать недостающие объекты по сети в частичном клоне.
       env: { ...process.env, GIT_OPTIONAL_LOCKS: '0', GIT_NO_LAZY_FETCH: '1', GIT_TERMINAL_PROMPT: '0' }
     }).trim();
   } catch (error) {

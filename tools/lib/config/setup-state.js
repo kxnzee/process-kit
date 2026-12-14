@@ -32,10 +32,10 @@ function savedStorage(readGit,head){
   return mode==='local'||mode==='repository'?mode:'unknown';
  }catch{return 'unknown';}
 }
-// Ближайший шаг неготовой копии человек читает в summary, а не выводит из personal.state.
+// В summary описываем состояние копии без содержимого профиля и сырых ошибок.
 const UNFINISHED={
  missing:'Личная копия ещё не создана. Она будет храниться только на этом компьютере. Выберите команду или продолжите без команды.',
- invalid:'Личные настройки повреждены. Пересоздавать копию нельзя, нужна проверка конкретной причины.',
+ invalid:'Личные настройки не прошли проверку. До выяснения причины оставьте текущую копию без изменений.',
  incomplete:'Настройка личной копии не завершена. Ближайший шаг — устранить причину из issues.',
  'outside-personal':'Личная копия создана в другой ветке. Настройка продолжится после её открытия.'
 };
@@ -130,7 +130,7 @@ function inspectCopy(cwd,result){
     const saved=savedStorage((args,maxBuffer)=>readGit(cwd,args,{maxBuffer}),head);
     if(saved==='unknown'){
      result.issues.push('personal-storage-unavailable');
-     result.summary.push('Не удалось проверить сохранённые настройки личной копии. Проверьте конфигурацию в последнем коммите перед изменением хранения.');
+     result.summary.push('Не удалось определить способ хранения по ранее сохранённым личным настройкам.');
      return finish('unknown');
     }
     if(saved!=='repository'){

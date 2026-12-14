@@ -221,6 +221,24 @@ try{
   write('config/my/config.json',JSON.stringify(personal()));
   assert.equal(inspect(tmp).personalReady,true);
  });
+ function expectInvalidStorage(storage){
+  const working=JSON.stringify({...personal(),storage});
+  write('config/my/config.json',working);
+  const status=inspect(tmp);
+  assert.equal(status.personalReady,false);
+  assert.equal(status.personal.state,'invalid');
+  assert.deepEqual(status.issues,['personal-config-invalid']);
+  assert.equal(status.known.storage,storage.mode??'unknown');
+  assert.ok(!JSON.stringify(status).includes('PRIVATE_REMOTE'));
+  assert.equal(fs.readFileSync(myFile,'utf8'),working);
+ }
+ check('ambiguous storage fields do not imply a new local setup',()=>{
+  const repositoryUrl='https://private.invalid/PRIVATE_REMOTE';
+  expectInvalidStorage({mode:'local',repositoryUrl});
+  expectInvalidStorage({});
+  expectInvalidStorage({repositoryUrl});
+  write('config/my/config.json',JSON.stringify(personal()));
+ });
  check('new personal setup cannot enable repository storage even with an isolated remote',()=>{
   const url='https://private.invalid/PRIVATE_REMOTE';git('remote','add','mine',url);git('config','--local','branch.my.pushRemote','mine');
   write('config/my/config.json',JSON.stringify({...personal(),storage:{mode:'repository',repositoryUrl:url}}));
@@ -237,8 +255,10 @@ try{
   git('add','--','config/my/config.json');
   git('-c','commit.gpgsign=false','commit','--only','-m','Existing profile','--','config/my/config.json');
   assert.equal(inspect(tmp).personalReady,true);
-  write('config/my/config.json',JSON.stringify({...profile,storage:{mode:'repository'}}));
-  assert.deepEqual(inspect(tmp).issues,['personal-config-invalid']);
+  const {repositoryUrl}=profile.storage;
+  expectInvalidStorage({mode:'repository'});
+  expectInvalidStorage({repositoryUrl});
+  expectInvalidStorage({mode:'local',repositoryUrl});
   write('config/my/config.json',JSON.stringify(profile));
   const result=inspect(tmp);
   assert.equal(result.personalReady,true);
@@ -293,7 +313,13 @@ try{
   assert.deepEqual(status.issues,['personal-storage-unavailable']);
   assert.ok(!JSON.stringify(status).includes('PRIVATE_INVALID'));
  });
- ready();
+ check('valid local settings remain usable when the committed profile is unreadable',()=>{
+  ready();
+  const status=inspect(tmp);
+  assert.equal(status.personalReady,true);
+  assert.equal(status.known.storage,'local');
+  assert.deepEqual(status.issues,[]);
+ });
  check('custom hooks and profile mismatch require specific repair',()=>{
   git('config','--local','core.hooksPath','PRIVATE_CUSTOM_PATH');let result=inspect(tmp);assert.ok(result.issues.includes('custom-hooks-path'));assert.ok(!JSON.stringify(result).includes('PRIVATE_CUSTOM_PATH'));git('config','--local','--unset','core.hooksPath');
   git('config','--local','user.name','Different');result=inspect(tmp);assert.ok(result.issues.includes('local-profile-mismatch'));assert.equal(result.known.profile,'configured');

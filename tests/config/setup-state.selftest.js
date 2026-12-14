@@ -25,6 +25,8 @@ try{
   assert.equal(result.personal.configPresent,false);
   assert.ok(result.issues.includes('personal-copy-missing'));
   assert.ok(result.summary.some(row=>row.includes('Личная копия ещё не создана')));
+  assert.equal(result.known.storage,'unknown');
+  assert.match(result.summary.join(' '),/только на этом компьютере/);
   const cli=spawnSync(process.execPath,['tools/kit.js','setup-status'],{cwd:tmp,encoding:'utf8'});
   assert.equal(cli.status,1,cli.stderr);assert.deepEqual(JSON.parse(cli.stdout),result);
  });
@@ -135,29 +137,6 @@ try{
   write('config/my/config.json',JSON.stringify(personal()));write('config/team/config.json','PRIVATE_BROKEN_TEAM');
   assert.equal(inspect(tmp).personalReady,true);assert.equal(inspect(tmp).known.team,'without-team');
  });
- check('repository storage is reported without exporting its address',()=>{
-  const url='https://private.invalid/PRIVATE_REMOTE';git('remote','add','mine',url);git('config','--local','branch.my.pushRemote','mine');
-  write('config/my/config.json',JSON.stringify({...personal(),storage:{mode:'repository',repositoryUrl:url}}));
-  const result=inspect(tmp);assert.equal(result.personalReady,true);assert.equal(result.known.storage,'repository');assert.ok(!JSON.stringify(result).includes(url));assert.ok(!JSON.stringify(result).includes('PRIVATE_REMOTE'));
- });
- check('every effective push address must match storage and differ from origin',()=>{
-  const approved='https://private.invalid/PRIVATE_REMOTE',common='https://common.invalid/COMMON_REMOTE',other='https://other.invalid/UNAPPROVED_REMOTE';
-  git('remote','add','origin',common);
-  const rejected=()=>{const result=inspect(tmp);assert.equal(result.personalReady,false);assert.equal(result.protection.push,false);assert.ok(result.issues.includes('personal-push-mismatch'));assert.equal(result.known.storage,'repository');assert.ok(!JSON.stringify(result).includes('REMOTE'));};
-  try{
-   for(const address of [other,common]){git('config','--local','--replace-all','remote.mine.pushurl',address);rejected();}
-   git('config','--local','--replace-all','remote.mine.pushurl',approved);assert.equal(inspect(tmp).personalReady,true);
-   git('config','--local','--add','remote.mine.pushurl',other);rejected();
-   git('config','--local','--replace-all','remote.mine.pushurl',approved);
-   git('config','--local','remote.origin.pushurl',approved);rejected();
-   git('config','--local','--unset-all','remote.origin.pushurl');
-   git('remote','set-url','origin',approved);rejected();
-  }finally{
-   git('config','--local','--unset-all','remote.mine.pushurl');git('remote','remove','origin');
-  }
-  assert.equal(inspect(tmp).personalReady,true);
- });
- ready();
  check('unfinished team settings are distinguished from a ready personal copy without leaking values',()=>{
   write('config/team/config.json',JSON.stringify({schemaVersion:2,team:{id:'a',name:'TODO: PRIVATE_TEAM_NAME',owners:[]},taskStores:[{id:'PRIVATE_ID',adapter:'adapters/TODO/ADAPTER.md',mcpServer:'todo: PRIVATE_SERVER',baseUrl:'https://PRIVATE.invalid'}]}));
   write('config/my/config.json',JSON.stringify({...personal(),teamId:'a'}));
@@ -223,6 +202,77 @@ try{
    }
   }finally{fs.writeFileSync(myFile,before);}
  });
+ check('interrupted setup with an unfinished storage choice resumes locally without an address',()=>{
+  const choices=[
+   {mode:'TODO: local или repository',repositoryUrl:'TODO: адрес'},
+   {mode:'local',repositoryUrl:'TODO: адрес'},
+   {mode:'repository'},
+   {mode:'repository',repositoryUrl:''},
+   {mode:'repository',repositoryUrl:'TODO: адрес'}
+  ];
+  for(const storage of choices){
+   write('config/my/config.json',JSON.stringify({...personal(),storage}));
+   const status=inspect(tmp);
+   assert.equal(status.personal.state,'incomplete');
+   assert.deepEqual(status.issues,['personal-storage-local-only']);
+   assert.equal(status.known.profile,'configured');
+   assert.equal(status.known.team,'without-team');
+  }
+  write('config/my/config.json',JSON.stringify(personal()));
+  assert.equal(inspect(tmp).personalReady,true);
+ });
+ check('new personal setup cannot enable repository storage even with an isolated remote',()=>{
+  const url='https://private.invalid/PRIVATE_REMOTE';git('remote','add','mine',url);git('config','--local','branch.my.pushRemote','mine');
+  write('config/my/config.json',JSON.stringify({...personal(),storage:{mode:'repository',repositoryUrl:url}}));
+  const status=inspect(tmp);
+  assert.equal(status.personalReady,false);
+  assert.equal(status.personal.state,'incomplete');
+  assert.ok(status.issues.includes('personal-storage-local-only'));
+  assert.ok(!JSON.stringify(status).includes('PRIVATE_REMOTE'));
+ });
+ check('saved repository profiles larger than 1 MiB stay ready after local edits',()=>{
+  const profile=JSON.parse(fs.readFileSync(myFile,'utf8'));
+  const large={...profile,preferences:{note:'а'.repeat(600000)}};
+  write('config/my/config.json',JSON.stringify(large));
+  git('add','--','config/my/config.json');
+  git('-c','commit.gpgsign=false','commit','--only','-m','Existing profile','--','config/my/config.json');
+  assert.equal(inspect(tmp).personalReady,true);
+  write('config/my/config.json',JSON.stringify({...profile,storage:{mode:'repository'}}));
+  assert.deepEqual(inspect(tmp).issues,['personal-config-invalid']);
+  write('config/my/config.json',JSON.stringify(profile));
+  const result=inspect(tmp);
+  assert.equal(result.personalReady,true);
+  assert.equal(result.known.storage,'repository');
+  assert.ok(!JSON.stringify(result).includes('PRIVATE_REMOTE'));
+ });
+ check('every effective push address must match storage and differ from origin',()=>{
+  const approved='https://private.invalid/PRIVATE_REMOTE',common='https://common.invalid/COMMON_REMOTE',other='https://other.invalid/UNAPPROVED_REMOTE';
+  git('remote','add','origin',common);
+  const rejected=()=>{const result=inspect(tmp);assert.equal(result.personalReady,false);assert.equal(result.protection.push,false);assert.ok(result.issues.includes('personal-push-mismatch'));assert.equal(result.known.storage,'repository');assert.ok(!JSON.stringify(result).includes('REMOTE'));};
+  try{
+   for(const address of [other,common]){git('config','--local','--replace-all','remote.mine.pushurl',address);rejected();}
+   git('config','--local','--replace-all','remote.mine.pushurl',approved);assert.equal(inspect(tmp).personalReady,true);
+   git('config','--local','--add','remote.mine.pushurl',other);rejected();
+   git('config','--local','--replace-all','remote.mine.pushurl',approved);
+   git('config','--local','remote.origin.pushurl',approved);rejected();
+   git('config','--local','--unset-all','remote.origin.pushurl');
+   git('remote','set-url','origin',approved);rejected();
+  }finally{
+   git('config','--local','--unset-all','remote.mine.pushurl');git('remote','remove','origin');
+  }
+  assert.equal(inspect(tmp).personalReady,true);
+ });
+ check('an unreadable committed profile never prompts conversion to local storage',()=>{
+  const working=fs.readFileSync(myFile,'utf8');
+  write('config/my/config.json','{PRIVATE_INVALID');
+  git('-c','commit.gpgsign=false','commit','--only','-m','Broken profile','--','config/my/config.json');
+  write('config/my/config.json',working);
+  const status=inspect(tmp);
+  assert.equal(status.personal.state,'unknown');
+  assert.deepEqual(status.issues,['personal-storage-unavailable']);
+  assert.ok(!JSON.stringify(status).includes('PRIVATE_INVALID'));
+ });
+ ready();
  check('custom hooks and profile mismatch require specific repair',()=>{
   git('config','--local','core.hooksPath','PRIVATE_CUSTOM_PATH');let result=inspect(tmp);assert.ok(result.issues.includes('custom-hooks-path'));assert.ok(!JSON.stringify(result).includes('PRIVATE_CUSTOM_PATH'));git('config','--local','--unset','core.hooksPath');
   git('config','--local','user.name','Different');result=inspect(tmp);assert.ok(result.issues.includes('local-profile-mismatch'));assert.equal(result.known.profile,'configured');

@@ -69,7 +69,7 @@ defaultBranch и при необходимости url. Адаптер указ�
 |---|---|
 | schemaVersion | 2 |
 | profile | Подтверждённые name/email пользователя; заполняются при инициализации |
-| storage | Выбранное хранение local/repository и repositoryUrl только для repository |
+| storage | При создании личной копии — `{"mode":"local"}` |
 | teamId | Код выбранной команды, совпадает с team.id; null — работа без команды |
 | taskStores / codeStores | Только собственные подключения с уникальными id; не копии командных |
 | defaults | Личный выбор taskStore/codeStore и при необходимости project/repository |

@@ -6,8 +6,7 @@
   },
   "teamId": "TODO: выбранный team.id; заменить на null без команды",
   "storage": {
-    "mode": "TODO: local или repository",
-    "repositoryUrl": "TODO: адрес собственного репозитория; удалить при mode=local"
+    "mode": "local"
   },
   "taskStores": [
     {

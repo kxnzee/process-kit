@@ -1,6 +1,6 @@
 'use strict';
 
-const { execFileSync } = require('node:child_process');
+const { execFileSync, spawnSync } = require('node:child_process');
 const { tmp, fs, path, write, assert, check, close, source } = require('../fixture')();
 const alias = 'jira-sigma-alias';
 const url = 'https://jira.example.invalid';
@@ -105,6 +105,59 @@ try {
     assert.deepEqual(result.choices, []);
     assert.deepEqual([read(mine), read(project)], before);
   });
+  check('an unreadable profile only matters when an endpoint is still missing', () => {
+    const file = 'fictional-profile/settings.json', original = read(file);
+    reset();
+    try {
+      write(file, '{');
+      const status = value => {
+        write('mcp.txt', '✓ calendar: node calendar.js (stdio) - Connected\n' + value);
+        return call().nextAction;
+      };
+      assert.equal(status('● rk-jira: Pending approval'), 'request-approval');
+      assert.equal(status('✓ rk-jira: Unknown'), 'check-client');
+      assert.equal(status('✗ rk-jira: Failed'), 'check-profile');
+      assert.equal(status('✓ rk-jira: Connected'), 'finish-setup');
+      assert.equal(status('✓ alternative: ' + url + ' (http) - Connected'), 'check-profile');
+      assert.deepEqual(JSON.parse(read(mine)).mcpNames, {});
+    } finally { write(file, original); }
+  });
+  check('broken receipts protect only managed fields and recover on the next apply', () => {
+    reset(); list('rk-jira');
+    const session = env.QWEN_CODE_SESSION_ID = 'damaged-state';
+    env.QWEN_CODE_PROMPT_ID = 'prompt';
+    const receipt = '.git/rockit-access-' + require('../../tools/lib/runtime/run-storage').hash(session) + '.json';
+    const edit = (file, patch) => {
+      const content = JSON.stringify({ ...JSON.parse(read(file)), ...patch });
+      const input = JSON.stringify({ cwd: tmp, session_id: session, hook_event_name: 'PreToolUse', tool_input: { file_path: file, content } });
+      const out = execFileSync(process.execPath, [path.join(source, 'tools/lib/config/access-edits.js')],
+        { cwd: tmp, env, input, encoding: 'utf8' });
+      return out ? JSON.parse(out).hookSpecificOutput.permissionDecision : null;
+    };
+    try {
+      for (const invalid of ['{', '[null]', '{}']) {
+        write('.git/rockit-feedback-reviews.json', invalid);
+        assert.equal(edit(project, { permissions: {} }), 'deny');
+        write(receipt, invalid);
+        assert.equal(edit(mine, { preferences: {} }), null);
+        assert.equal(edit(mine, { mcpNames: { [alias]: 'two' } }), 'deny');
+        assert.equal(call().nextAction, 'finish-setup');
+        assert.ok(JSON.parse(read(receipt)).aliases.includes(alias));
+        env.QWEN_CODE_PROMPT_ID += 'x';
+      }
+    } finally { delete env.QWEN_CODE_SESSION_ID; delete env.QWEN_CODE_PROMPT_ID; }
+  });
+  check('bad --params returns a concise diagnostic without echoing input', () => {
+    for (const value of [null, '{PRIVATE_VALUE', '[]']) {
+      if (value) write('invalid.json', value);
+      const run = spawnSync(process.execPath,
+        [path.join(source, 'tools/kit.js'), 'access', 'plan', '--process', 'example', '--params', 'invalid.json'],
+        { cwd: tmp, env, encoding: 'utf8' });
+      assert.equal(run.status, 2);
+      assert.match(run.stderr, /--params/);
+      assert.doesNotMatch(run.stderr, /PRIVATE_VALUE|SyntaxError/);
+    }
+  });
   check('the edit hook protects the connection managed in the current turn', () => {
     reset(); list('one', 'two');
     const session = 'fictional-session';
@@ -163,7 +216,7 @@ try {
     reset(); list('two');
     const before = read(mine);
     write('cli.js', "const fs=require('node:fs');const file='.gigacode/settings.json';const value=JSON.parse(fs.readFileSync(file));value.permissions={allow:['changed']};fs.writeFileSync(file,JSON.stringify(value));process.stdout.write(fs.readFileSync('mcp.txt'));");
-    const run = require('node:child_process').spawnSync(process.execPath, [path.join(source, 'tools/kit.js'), 'access', 'apply',
+    const run = spawnSync(process.execPath, [path.join(source, 'tools/kit.js'), 'access', 'apply',
       '--service', alias, '--cli', path.join(tmp, 'cli.js')], { cwd: tmp, env, encoding: 'utf8' });
     assert.equal(run.status, 1);
     assert.match(run.stderr, /Настройки изменились/);

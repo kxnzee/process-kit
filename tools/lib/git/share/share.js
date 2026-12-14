@@ -131,15 +131,6 @@ function baseOf(cwd, git, commit) {
   return null;
 }
 
-// Разрешение файла на коммите; sha256 считается по байтам содержимого, как в publication.json.
-function version(git, commit, file) {
-  const listed = git('--literal-pathspecs', 'ls-tree', '-z', commit, '--', file).toString().split('\0').find(Boolean);
-  if (!listed) return null;
-  const match = listed.match(/^(\d+) blob ([0-9a-f]+)\t/);
-  if (!match) throw new Error('Неподдерживаемая запись дерева: ' + file);
-  return { mode: match[1], sha256: hash(git('cat-file', 'blob', match[2])) };
-}
-
 function topic(value) {
   if (value === undefined) return 'personal';
   if (typeof value !== 'string' || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(value)) throw new Error('Тема передачи: строчные латинские буквы, цифры и дефис');
@@ -147,48 +138,31 @@ function topic(value) {
 }
 
 // Набор из личной рабочей копии и набор из чужого коммита собираются одинаково.
-function expand(cwd, { commit, sources }) {
+function expand(cwd, { commit, sources, base }) {
   const git = repository(cwd);
   if (!commit) throw new Error('Нужен коммит с файлами передачи');
   const listed = new Map(git('ls-tree', '-r', '-z', commit).toString().split('\0').filter(Boolean).map(item => [item.slice(item.indexOf('\t') + 1), item]));
-  const files = sources ?? [...listed.keys()].map(file => ({ path: file, mode: listed.get(file).split(' ')[0] }));
+  if (base && listed.size !== sources.length) throw new Error('Дерево передачи не совпадает с манифестом');
   // Временный индекс в отдельном файле: рабочий индекс вызывающего остаётся нетронутым.
   const index = path.join(os.tmpdir(), `rockit-share-index-${crypto.randomUUID()}`);
   const staged = (...args) => execFileSync('git', args, {
     cwd, stdio: ['pipe', 'pipe', 'pipe'], maxBuffer: 512 * 1024 * 1024, env: { ...process.env, GIT_INDEX_FILE: index },
   });
   try {
-    staged('read-tree', '--empty');
-    for (const item of files) {
+    // При приёме изменяем только пути манифеста поверх зафиксированной основы получателя.
+    // Данные и права берём из дерева передачи, включая отсутствующие в рабочей папке файлы.
+    staged('read-tree', base || '--empty');
+    for (const item of sources) {
       const line = listed.get(item.path);
       if (!line) throw new Error('Файла нет в коммите: ' + item.path);
       const [mode, type, object] = line.slice(0, line.indexOf('\t')).split(' ');
-      if (type !== 'blob' || !['100644', '100755'].includes(mode) || !['100644', '100755'].includes(item.mode)) throw new Error('Неверный режим файла: ' + item.path);
-      if (item.sha256 && hash(git('cat-file', 'blob', object)) !== item.sha256) throw new Error('Содержимое файла не совпадает с манифестом: ' + item.path);
+      if (type !== 'blob' || !['100644', '100755'].includes(mode)) throw new Error('Неверный режим файла: ' + item.path);
+      if (hash(git('cat-file', 'blob', object)) !== item.sha256) throw new Error('Содержимое файла не совпадает с манифестом: ' + item.path);
       staged('update-index', '--add', '--cacheinfo', `${mode},${object},${item.path}`);
     }
     return staged('write-tree').toString().trim();
   } finally {
     for (const file of [index, `${index}.lock`]) fs.rmSync(file, { force: true });
-  }
-}
-
-// Дерево приёмной ветки: файлы набора с коммита передачи поверх текущего индекса получателя.
-// Временный индекс не трогает рабочий индекс; без замены весь остальной индекс сохраняется.
-function merge(cwd, { files }) {
-  const git = repository(cwd);
-  const index = path.join(os.tmpdir(), `rockit-share-in-index-${crypto.randomUUID()}`);
-  const staged = (...args) => execFileSync('git', args, {
-    cwd, stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 512 * 1024 * 1024, env: { ...process.env, GIT_INDEX_FILE: index },
-  });
-  try {
-    staged('read-tree', 'HEAD');
-    for (const file of files) {
-      staged('--literal-pathspecs', 'update-index', '--add', '--remove', '--', file);
-    }
-    return staged('write-tree').toString().trim();
-  } finally {
-    for (const leftover of [index, `${index}.lock`]) fs.rmSync(leftover, { force: true });
   }
 }
 
@@ -308,31 +282,24 @@ function review(cwd, { file, message, archive }) {
   try { git('cat-file', '-e', `${manifest.base}^{commit}`); }
   catch { baseReachable = false; }
   const name = manifest.processes[0];
+  if (manifest.processes.length !== 1 || manifest.branch !== 'share/' + name ||
+      !Object.hasOwn(manifest.files, 'processes/' + name + '/PROCESS.md')) {
+    throw new Error('В манифесте нужен один личный процесс и его ветка передачи');
+  }
   const target = 'share-in/' + name;
   if (git('for-each-ref', '--format=%(objectname)', 'refs/heads/' + target).toString().trim()) throw new Error(`Ветка ${target} уже существует: приём выполнен ранее; удалите её отдельным решением, если нужен повтор`);
-  const receiving = PREFIX + 'in/' + name;
-  git('update-ref', '-d', receiving);
-  git('fetch', '--quiet', file, `refs/heads/${manifest.branch}:${receiving}`);
-  const incoming = git('rev-parse', '--verify', receiving).toString().trim();
-  if (incoming !== manifest.head) { git('update-ref', '-d', receiving); throw new Error('Принят другой коммит, чем в манифесте'); }
-  const mismatched = [];
-  for (const [item, digest] of Object.entries(manifest.files)) {
-    const found = version(git, incoming, item);
-    if (!found || found.sha256 !== digest) mismatched.push(item);
-  }
-  if (mismatched.length) { git('update-ref', '-d', receiving); throw new Error('Содержимое не совпадает с манифестом: ' + mismatched.join(', ')); }
-  // Дерево собранного коммита: передача несёт только файлы набора. Лишние или недостающие
-  // пути отклоняются, иначе принятое дерево молча стёрло бы остальные файлы получателя.
-  const listed = new Set(git('ls-tree', '-r', '--name-only', '-z', incoming).toString().split('\0').filter(Boolean));
-  const extra = [...listed].filter(item => !(item in manifest.files));
-  const lacked = Object.keys(manifest.files).filter(item => !listed.has(item));
-  if (extra.length || lacked.length) {
+  const base = git('rev-parse', '--verify', 'HEAD').toString().trim();
+  const receiving = PREFIX + 'in/' + crypto.randomUUID();
+  const sources = Object.entries(manifest.files).map(([path, sha256]) => ({ path, sha256 }));
+  let tree;
+  try {
+    git('fetch', '--quiet', '--no-tags', '--no-write-fetch-head', file, `refs/heads/${manifest.branch}:${receiving}`);
+    const incoming = git('rev-parse', '--verify', receiving).toString().trim();
+    if (incoming !== manifest.head) throw new Error('Принят другой коммит, чем в манифесте');
+    tree = expand(cwd, { commit: incoming, sources, base });
+  } finally {
     git('update-ref', '-d', receiving);
-    throw new Error('Дерево передачи не совпадает с манифестом: ' + [...extra, ...lacked].join(', '));
   }
-  // У коммита передачи нет родителя, поэтому деревьев каталогов копии получателя в нём нет:
-  // дерево приёмной ветки собирается из проверенного набора поверх текущего индекса.
-  const tree = merge(cwd, { files: Object.keys(manifest.files) });
   const conflicts = [];
   for (const item of Object.keys(manifest.files)) {
     const full = inside(cwd, item);
@@ -341,10 +308,8 @@ function review(cwd, { file, message, archive }) {
     if (!stat.isFile()) { conflicts.push({ path: item, reason: 'на месте файла не обычный файл' }); continue; }
     if (hash(fs.readFileSync(full)) !== manifest.files[item]) conflicts.push({ path: item, reason: 'файл уже есть с другим содержимым' });
   }
-  const picked = git('commit-tree', tree, '-p', 'HEAD', '-m', message ?? `share-in: ${name}`).toString().trim();
-  git('update-ref', 'refs/heads/' + target, picked);
-  // Проверенная ветка приёма — и есть приём: временная ссылка больше не нужна.
-  git('update-ref', '-d', receiving);
+  const picked = git('commit-tree', tree, '-p', base, '-m', message ?? `share-in: ${name}`).toString().trim();
+  git('update-ref', 'refs/heads/' + target, picked, '');
   const files = Object.keys(manifest.files);
   return {
     processes: manifest.processes,
@@ -354,7 +319,7 @@ function review(cwd, { file, message, archive }) {
     files,
     conflicts,
     branch: target,
-    publishedTo: PREFIX + 'in/' + name,
+    publishedTo: 'refs/heads/' + target,
     summary: conflicts.length ? 'Есть совпадающие пути: разберите файлы вручную' : 'Набор принят в отдельную ветку',
     next: [
       'Пересмотрите файлы: git show --stat ' + target,

@@ -98,101 +98,44 @@ try{
   assert.deepEqual(state(output),before);assert.equal(trace(output),log);
  });
  const create=setupAct();
- check('effect confirmation reads the latest authored turn of the active client session',()=>{
-  const {confirmedReply}=require('../../tools/lib/integrations/gigacode-turn');
-  const session='retry-confirmation',runtime=path.join(tmp,'client-runtime'),cwd=fs.realpathSync(tmp);
-  const slug=(process.platform==='win32'?cwd.toLowerCase():cwd).replace(/[^a-zA-Z0-9]/g,'-');
-  const chats=path.join(runtime,'projects',slug,'chats');
-  fs.mkdirSync(chats,{recursive:true});
-  const file=path.join(chats,session+'.jsonl'),reply='Номер: DEMO-12';
-  const trust=require('../../tools/lib/runtime/trust'),request={id:'fixture-request',run:'fixture-run'};
-  const decision={question:trust.dialogueQuestion(request,'applied'),decision:'applied',reference:'DEMO-12'};
-  const prompt={type:'assistant',sessionId:session,uuid:'assistant-question',message:{role:'model',parts:[{text:decision.question}]}};
-  const row={sessionId:session,type:'user',uuid:'client-turn',parentUuid:prompt.uuid,message:{role:'user',parts:[{text:reply}]}};
-  const saved={GIGACODE_RUNTIME_DIR:process.env.GIGACODE_RUNTIME_DIR,QWEN_CODE_SESSION_ID:process.env.QWEN_CODE_SESSION_ID};
-  try{
-   process.env.GIGACODE_RUNTIME_DIR=runtime;process.env.QWEN_CODE_SESSION_ID=session;
-   fs.writeFileSync(file,JSON.stringify(prompt)+'\n'+JSON.stringify(row)+'\n');
-   assert.equal(confirmedReply(cwd,decision),null);
-   fs.appendFileSync(file,JSON.stringify({...row,provenance:'real_user'})+'\n');
-   assert.equal(confirmedReply(cwd,decision),row.uuid);
-   assert.equal(confirmedReply(cwd,{...decision,question:trust.dialogueQuestion({...request,id:'other'},'applied')}),null);
-   assert.equal(confirmedReply(cwd,{...decision,reference:'DEMO-21'}),null);
-   fs.appendFileSync(file,JSON.stringify({...row,uuid:'refused',provenance:'real_user',message:{role:'user',parts:[{text:'Номер отказа: DEMO-12'}]}})+'\n');
-   assert.equal(confirmedReply(cwd,decision),null);
-   const confirmation=trust.dialogueQuestion(request,'applied',decision.reference);
-   const ask={...prompt,uuid:'confirm-known',message:{role:'model',parts:[{text:confirmation}]}};
-   const yes={...row,uuid:'answer-known',parentUuid:ask.uuid,provenance:'real_user',message:{role:'user',parts:[{text:'Да.'}]}};
-   fs.appendFileSync(file,JSON.stringify(ask)+'\n'+JSON.stringify(yes)+'\n');
-   assert.equal(confirmedReply(cwd,{...decision,confirmation}),yes.uuid);
-   const ambiguous={...ask,uuid:'two-questions',message:{role:'model',parts:[{text:'Продолжить обсуждение? '+confirmation}]}};
-   fs.appendFileSync(file,JSON.stringify(ambiguous)+'\n'+JSON.stringify({...yes,parentUuid:ambiguous.uuid})+'\n');
-   assert.equal(confirmedReply(cwd,{...decision,confirmation}),null);
-   assert.equal(confirmedReply(cwd,{decision:'retry',question:trust.dialogueQuestion(request,'retry')}),null);
-   fs.appendFileSync(file,JSON.stringify({type:'system',data:'x'.repeat(2*1024*1024)})+'\n');
-   assert.equal(require('../../tools/lib/integrations/gigacode-turn').latestUserTurn(cwd),null);
-   fs.appendFileSync(file,JSON.stringify(ask)+'\n'+JSON.stringify(yes)+'\n');
-   assert.equal(confirmedReply(cwd,{...decision,confirmation}),yes.uuid);
-   fs.appendFileSync(file,JSON.stringify({...row,provenance:'real_user',uuid:'new-turn',message:{role:'user',parts:[{text:'Стоп'}]}})+'\n');
-   assert.equal(confirmedReply(cwd,decision),null);
-  }finally{for(const [key,value]of Object.entries(saved)){if(value===undefined)delete process.env[key];else process.env[key]=value;}}
- });
- check('dialogue consent permits one verified retry within its original deadline',()=>{
-  let reply,uuid,turn='original-turn';
-  const output=create(),host=trusted(),environment={conversationActs:true,...host.environment,currentUserTurn:()=>turn,confirmUserReply:({question})=>question===reply?uuid:null};
+ check('embedded evidence requirements survive recovery in a different host',()=>{
+  const output=create(),host=trusted(),environment={conversationActs:true,...host.environment};
   const run=(command,spec={})=>journal.operation(tmp,command,{output,...spec},environment);
   const first=run('next'),approval={source:'conversation',requestId:first.approvalRequest.id,outcome:'approved'};
   const begun=run('begin',{...first.spec,approval}),pending=run('recover');
-  const known=run('next',{effectReference:' CAL-23 '});
-  assert.deepEqual(known.userEffectQuestions,run('next',{effectReference:'CAL-23'}).userEffectQuestions);
-  assert.equal(known.effectRequest.id,pending.effectRequest.id);
-  assert.notEqual(known.userEffectQuestions.applied,pending.userEffectQuestions.applied);
-  const effect={source:'user',requestId:pending.effectRequest.id,outcome:'not-applied',reference:'fixture-final-rejection',receipt:host.receipt(pending.effectRequest,'not-applied')};
-  assert.equal(pending.operation,'reconcile');
-  assert.equal(pending.effectRequest.operationId,begun.pending.operationId);
+  const effect={source:'user',requestId:pending.effectRequest.id,outcome:'not-applied',reference:'fixture-final-rejection'};
+  const receipt=host.receipt(pending.effectRequest,'not-applied');
   for(const command of ['retry','fail']){
-   assert.throws(()=>run(command,{...pending.spec,effect:{...effect,source:'mcp'}}),/not-applied/);
-   assert.throws(()=>run(command,{...pending.spec,effect}),/ответ человека/);
+   for(const source of ['user','mcp']){
+    const spec={...pending.spec,effect:{...effect,source}};
+    assert.throws(()=>run(command,spec),/adapter receipt/);
+    assert.throws(()=>journal.operation(tmp,command,spec,{conversationActs:true}),/verifyEffect/);
+   }
   }
+  const wrong=host.receipt({...pending.effectRequest,operationId:'different'},'not-applied');
+  assert.throws(()=>run('retry',{...pending.spec,effect:{...effect,receipt:wrong}}),/operationId/);
   assert.equal(run('recover').attemptId,begun.pending.id);
-  assert.throws(()=>run('retry',{...pending.spec,effect:{...effect,receipt:undefined}}),/adapter receipt/);
-  run('retry',{...pending.spec,effect:effect.receipt});
-  const retry=run('recover');
-  assert.equal(retry.spec.approval.originalRequestId,approval.requestId);
-  assert.throws(()=>run('begin',{...retry.spec,output:create()}),/Сохранённое согласие/);
-  const clock=Date.now;
-  try{
-   Date.now=()=>begun.pending.approval.expiresAt;
-   assert.ok(run('next').userApprovalQuestion);
-   assert.throws(()=>run('begin',retry.spec),/Сохранённое согласие/);
-   assert.throws(()=>run('begin',{...retry.spec,approval:{...approval,requestId:retry.approvalRequest.id}}),/ответ человека/);
-  }finally{Date.now=clock;}
-  const changedTurn={...environment,currentUserTurn:()=>'later-turn'};
-  assert.throws(()=>journal.operation(tmp,'begin',retry.spec,changedTurn),/Сохранённое согласие/);
-  const again=run('begin',retry.spec),result=run('next');
+  run('retry',{...pending.spec,effect:{...effect,receipt}});
+  const next=run('recover');
+  assert.equal(next.operation,'approval-required');
+  assert.equal(next.spec.approval,undefined);
+  assert.equal(next.userApprovalQuestion,undefined);
+  assert.equal(state(output).pending,null);
+  assert.throws(()=>run('begin',{...next.spec,approval}),/согласие/);
+  assert.throws(()=>run('begin',{...next.spec,approval:{source:'recorded',requestId:next.approvalRequest.id,originalRequestId:approval.requestId}}),/согласие/);
+  const again=run('begin',{...next.spec,approval:{...approval,requestId:next.approvalRequest.id}});
   assert.equal(again.pending.operationId,begun.pending.operationId);
   assert.notEqual(again.pending.id,begun.pending.id);
-  assert.throws(()=>run('retry',{...result.spec,effect:host.receipt({...result.effectRequest,operationId:'different'},'not-applied')}),/operationId/);
-  reply=result.userEffectQuestions['not-applied'];
-  turn=uuid='user-effect-turn';
-  run('retry',{...result.spec,effect:{...effect,requestId:result.effectRequest.id,receipt:host.receipt(result.effectRequest,'not-applied')}});
-  const fresh=run('recover');
-  assert.equal(fresh.spec.approval,undefined);
-  const renewed={...fresh.spec,approval:{...approval,requestId:fresh.approvalRequest.id}};
-  assert.throws(()=>run('begin',renewed),/ответ человека/);
-  reply=fresh.userApprovalQuestion;turn=uuid='user-approval-turn';
-  const last=run('begin',renewed),final=run('next');
-  assert.equal(last.pending.approval.userTurnUuid,uuid);
-  assert.equal(last.pending.approval.remainingRetries,0);
+  const current=run('next');
+  const currentReceipt=host.receipt(current.effectRequest,'not-applied');
+  assert.throws(()=>run('retry',{...current.spec,effect:{...effect,receipt:currentReceipt}}),/текущей попытки/);
   const sharedLink='https://records.example.invalid/12?key=fixture-only';
-  run('save',{...last.save,content:{text:'receipt'},effect:{source:'mcp',requestId:final.effectRequest.id,outcome:'applied',reference:sharedLink}});
+  run('save',{...again.save,content:{text:'receipt'},effect:{source:'mcp',requestId:current.effectRequest.id,outcome:'applied',reference:sharedLink}});
   assert.equal(run('finish',{resultName:'receipt.json'}).status,'completed');
   const evidence=trace(output).trim().split('\n').map(JSON.parse).filter(event=>event.effect);
-  assert.deepEqual(evidence.map(event=>event.effect.verification),['adapter-verified','user-reported','agent-observed']);
-  assert.equal(evidence[0].type,'step_retry_authorized');
-  assert.equal(evidence[1].effect.userTurnUuid,'user-effect-turn');
-  assert.equal(evidence[0].effect.operationId,begun.pending.operationId);
-  assert.equal(evidence[2].effect.reference,'sha256:'+require('node:crypto').createHash('sha256').update(sharedLink).digest('hex'));
+  assert.deepEqual(evidence.map(event=>event.effect.verification),['user-reported','agent-observed']);
+  assert.equal(evidence[0].effect.provider.operationId,begun.pending.operationId);
+  assert.equal(evidence[1].effect.reference,'sha256:'+require('node:crypto').createHash('sha256').update(sharedLink).digest('hex'));
   assert.ok(!trace(output).includes('fixture-only'));
  });
  check('external begin needs trusted approval bound to this run and exact payload',()=>{
@@ -235,5 +178,59 @@ try{
   const second=journal.operation(tmp,'begin',{...next.spec,approval:host.receipt(next.approvalRequest)},host.environment);assert.notEqual(second.pending.id,first.pending.id);
   assert.throws(()=>journal.operation(tmp,'retry',{output,attemptId:second.pending.id,effect:notApplied},host.environment),/requestId/);
   assert.equal(journal.operation(tmp,'next',{output}).operation,'reconcile');
+ });
+ check('stock CLI recovers a pending write and saves a verified read without authorizing another send',()=>{
+  const {execFileSync}=require('node:child_process');
+  execFileSync('git',['init','-q','-b','my'],{cwd:tmp});
+  write('config/my/config.json',JSON.stringify({schemaVersion:2,teamId:null,profile:{name:'Test',email:'test@example.invalid'},storage:{mode:'local'},taskStores:[],codeStores:[],defaults:{},preferences:{}}));
+  write('.gigacode/settings.json','{}');
+  const env={...process.env,GIGACODE_RUNTIME_DIR:path.join(tmp,'absent-runtime')};
+  delete env.QWEN_CODE_SESSION_ID;
+  const cli=(command,spec)=>JSON.parse(execFileSync(process.execPath,['tools/kit.js','run',command,'--stdin'],{cwd:tmp,env,input:JSON.stringify(spec),encoding:'utf8',stdio:'pipe'}));
+  const {output}=cli('start',{process:'my-write',mode:'live'});
+  const first=cli('next',{output});
+  const begun=cli('begin',{...first.spec,approval:{source:'conversation',requestId:first.approvalRequest.id,outcome:'approved'}});
+  const lost=cli('recover',{output});
+  assert.equal(lost.operation,'reconcile');
+  assert.equal(lost.attemptId,begun.pending.id);
+  assert.equal(lost.operationId,begun.pending.operationId);
+  assert.equal(lost.userEffectQuestions,undefined);
+  const effect={source:'mcp',requestId:lost.effectRequest.id,outcome:'unknown',reference:'fixture'};
+  for(const command of ['retry','fail']){
+   for(const invalid of [undefined,effect,{...effect,outcome:'applied'},{...effect,outcome:'not-applied',requestId:'old'},{...effect,outcome:'not-applied',source:'unknown'}])
+    assert.throws(()=>cli(command,{...lost.spec,effect:invalid}),/not-applied/);
+  }
+  assert.throws(()=>cli('begin',first.spec),/текущего шага/);
+  assert.equal(cli('next',{output}).attemptId,lost.attemptId);
+  cli('save',{...lost.save,content:{text:'receipt'},effect:{...effect,outcome:'applied'}});
+  assert.equal(cli('next',{output}).operation,'finish');
+  assert.equal(trace(output).trim().split('\n').map(JSON.parse).filter(row=>row.type==='step_started').length,1);
+  // The CLI records a structured result even if the client keeps no chat transcript.
+  for(const source of ['mcp','user']){
+   const second=cli('start',{process:'my-write',mode:'live'}).output;
+   const card=cli('next',{output:second});
+   cli('begin',{...card.spec,approval:{source:'conversation',requestId:card.approvalRequest.id,outcome:'approved'}});
+   const pending=cli('recover',{output:second});
+   const refusal={source,requestId:pending.effectRequest.id,outcome:'not-applied'};
+   cli('retry',{...pending.spec,effect:refusal});
+   const next=cli('recover',{output:second});
+   assert.equal(next.operation,'approval-required');
+   assert.equal(next.spec.approval,undefined);
+   const events=trace(second).trim().split('\n').map(JSON.parse);
+   assert.equal(events.filter(row=>row.type==='step_started').length,1);
+   const fact=events.find(row=>row.type==='step_retry_authorized').effect;
+   assert.deepEqual(fact,{verification:source==='user'?'user-reported':'agent-observed',requestId:refusal.requestId,outcome:'not-applied'});
+   if(source==='user'){
+    assert.equal(cli('fail',{output:second,reason:'Отмена'}).status,'failed');
+    continue;
+   }
+   const again=cli('begin',{...next.spec,approval:{source:'conversation',requestId:next.approvalRequest.id,outcome:'approved'}});
+   assert.equal(again.pending.operationId,pending.operationId);
+   assert.notEqual(again.pending.id,pending.attemptId);
+   const current=cli('next',{output:second});
+   assert.throws(()=>cli('fail',{...current.spec,effect:refusal}),/текущей попытки/);
+   const final=cli('fail',{...current.spec,effect:{...refusal,requestId:current.effectRequest.id}});
+   assert.equal(final.status,'failed');
+  }
  });
 }finally{ctx.close();}

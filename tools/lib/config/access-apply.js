@@ -75,7 +75,9 @@ async function apply(cwd, { service, select, cli }, survey) {
     result.decision = item.decision;
     result.configuredServer = item.server;
     result.server = item.inSession ? item.server : null;
-    if (!item.inSession && !inventory.clientSettings.readable &&
+    // Без адресов из профиля нельзя доказать, что кандидат для автопривязки единственный.
+    const needsProfile = item.decision === 'проверить подключение' || item.decision === 'автопривязка';
+    if (needsProfile && item.reference && !inventory.clientSettings.readable &&
         liveList.servers.some(row => row.state === 'ready' && !row.url && !item.candidates.some(candidate => candidate.server === row.name))) {
       return { ...result, decision: 'проверить профиль клиента', nextAction: 'check-profile',
         clientSettings: inventory.clientSettings, summary: 'Не удалось прочитать профиль клиента и сопоставить работающие подключения.' };
@@ -103,6 +105,8 @@ async function apply(cwd, { service, select, cli }, survey) {
     }
     const choosing = item.decision === 'вопрос человеку' || item.decision === 'перепривязка: подтвердить замену';
     if (choosing) result.choices = item.choices;
+    // Ответ человека получает агент. Здесь проверяем допустимость --select даже без журнала.
+    // ADR-0001: docs/adr/0001-access-apply-selection.md
     if (select && !(choosing && item.choices.includes(select)) &&
         select !== item.target && !(item.inSession && item.server === select)) {
       return { ...result, decision: 'выбор устарел', nextAction: 'refresh' };

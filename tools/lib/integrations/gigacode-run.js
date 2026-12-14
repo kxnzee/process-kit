@@ -4,11 +4,9 @@
 const fs=require('node:fs'),crypto=require('node:crypto');
 const controller=require('../runtime/run-journal'),{root}=require('../core/paths');
 const commands=['start','next','choose','recover','retry','execute','enter','leave','begin','save','finish','fail','publish','diagnose'];
-function environment(cwd,mode){
+function environment(mode){
  return {
   conversationActs:true,
-  currentUserTurn:()=>require('./gigacode-turn').latestUserTurn(cwd),
-  confirmUserReply:reply=>require('./gigacode-turn').confirmedReply(cwd,reply),
   files:['tools/lib/integrations/gigacode-run.js',...(mode==='live'?['.gigacode/settings.json']:[])],
   fingerprint(file,body){
    // Permissions may grow after user consent; connection/server settings must stay unchanged.
@@ -40,7 +38,7 @@ function run(cwd,command,spec){
   // Admission is pure. The existing Controller alone validates/restores the transaction.
   if(command==='recover'&&fs.existsSync(transaction))access(JSON.parse(JSON.parse(fs.readFileSync(transaction,'utf8')).state));
  }
- const options=environment(cwd,spec.mode);
+ const options=environment(spec.mode);
  if(command==='start')return controller.start(cwd,spec,options);
  if(command==='execute')return controller.execute(cwd,spec,options);
  return controller.operation(cwd,command,spec,options);

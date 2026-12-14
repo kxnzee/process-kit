@@ -233,7 +233,17 @@ if(require.main===module){
   if(arg==='--json')options.json=true;
   else if(arg==='--reply'&&mode==='apply')options.reply=true;
   else if(Object.hasOwn(flags,arg)&&args[i+1]&&!args[i+1].startsWith('--')){
-   const value=args[++i];options[flags[arg]]=arg==='--params'?JSON.parse(fs.readFileSync(value,'utf8')):value;
+   const value=args[++i];
+   if(arg==='--params'){
+    try{options.params=JSON.parse(fs.readFileSync(value,'utf8'));}
+    catch(error){
+     console.error(error instanceof SyntaxError?'Проверьте формат JSON в файле --params':'Не удалось прочитать файл --params');
+     process.exitCode=2;return;
+    }
+    if(!options.params||typeof options.params!=='object'||Array.isArray(options.params)){
+     console.error('В файле --params нужен объект JSON');process.exitCode=2;return;
+    }
+   }else options[flags[arg]]=value;
   }else{console.error(USAGE);process.exitCode=2;return;}
  }
  if(mode==='apply'){

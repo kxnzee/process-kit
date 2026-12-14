@@ -56,6 +56,7 @@ try {
     const result = init();
     assert.equal(read('calls.txt'), 'mcp list\n');
     assert.deepEqual(result.bindingsWritten, { [alias]: 'one', 'confluence-sigma-alias': 'wiki', 'mail-alias': 'mail' });
+    assert.equal(result.services.find(item => item.service === alias).inSession, true);
     assert.deepEqual(JSON.parse(read(mine)).mcpNames, result.bindingsWritten);
     assert.deepEqual(JSON.parse(read(result.backup)), { mcpServers: extra });
     assert.deepEqual(JSON.parse(read(project)), settings);
@@ -64,9 +65,36 @@ try {
     assert.deepEqual(again.removedSections, []);
     assert.deepEqual([read(mine), read(project)], before);
   });
+  check('init binds a unique personal server before startup without inheriting the default status', () => {
+    initClient({ one: { httpUrl: url } });
+    for (const output of ['✓ rk-jira: Connected\n✗ one: Disconnected', '● rk-jira: Pending approval', '']) {
+      reset();
+      write('mcp.txt', output);
+      write('calls.txt', '');
+      const result = init();
+      assert.equal(read('calls.txt'), 'mcp list\n');
+      assert.equal(result.nextAction, 'finish-setup');
+      assert.deepEqual(result.bindingsWritten, { [alias]: 'one' });
+      assert.deepEqual(JSON.parse(read(mine)).mcpNames, result.bindingsWritten);
+      const jira = result.services.find(item => item.service === alias);
+      assert.equal(jira.server, 'one');
+      assert.equal(jira.inSession, false);
+      assert.deepEqual(result.removedSections, ['rk-jira']);
+      assert.deepEqual(JSON.parse(read(result.backup)), { mcpServers: { 'rk-jira': settings.mcpServers['rk-jira'] } });
+      assert.deepEqual(JSON.parse(read(project)), { permissions: settings.permissions, mcpServers: { unrelated: settings.mcpServers.unrelated } });
+    }
+  });
+  check('init stops on an unrecognized client response even with one declared match', () => {
+    reset();
+    initClient({ one: { httpUrl: url } });
+    write('mcp.txt', 'status unavailable');
+    const prior = [read(mine), read(project)];
+    assert.equal(init().nextAction, 'check-client');
+    assert.deepEqual([read(mine), read(project)], prior);
+  });
   check('init leaves ambiguous and previously selected connections unchanged', () => {
     initClient({ one: { httpUrl: url }, two: { httpUrl: url } });
-    for (const [names, ready] of [[{}, ['one', 'two']], [{ [alias]: 'three' }, ['one']]]) {
+    for (const [names, ready] of [[{}, ['one', 'two']], [{}, ['one']], [{}, []], [{ [alias]: 'three' }, ['one']]]) {
       reset(names); list('rk-jira', ...ready);
       const prior = [read(mine), read(project)];
       assert.deepEqual(init().bindingsWritten, {});

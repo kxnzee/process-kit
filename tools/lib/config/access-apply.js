@@ -121,7 +121,8 @@ async function configure(cwd, { service, select, cli, init, listFile }, survey, 
     }
     const listing = { file: listFile || 'живой ответ клиента',
       ...mcpList.parse(live ? live.output : fs.readFileSync(path.resolve(cwd, listFile), 'utf8')) };
-    if (!listing.servers.length) return { ...result, server: null, nextAction: 'check-client',
+    // Успешный пустой ответ допускает настройку по профилю до запуска серверов.
+    if (!listing.servers.length && (!init || listing.unknown.length)) return { ...result, server: null, nextAction: 'check-client',
       decision: 'проверить статус клиента', listReason: 'unrecognized-list',
       summary: 'Не удалось распознать список серверов. Настройки остались прежними.' };
     const inspect = () => survey(cwd, { liveList: live ? listing : null, savedList: live ? null : listing,
@@ -147,9 +148,10 @@ async function configure(cwd, { service, select, cli, init, listFile }, survey, 
         }
         removeSections([...sections]);
       }
-      result.services = inventory.services.map(({ service, decision, server, inSession, source }) => {
+      result.services = inventory.services.map(({ service, decision, server, inSession, source, candidates }) => {
         const target = result.bindingsWritten[service];
-        return { service, decision, server: target || server, inSession: Boolean(target) || inSession,
+        return { service, decision, server: target || server,
+          inSession: target ? candidates.some(item => item.server === target && item.inSession) : inSession,
           source: target ? 'my/mcpNames' : source };
       });
       return { ...result, nextAction: 'finish-setup' };

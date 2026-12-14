@@ -57,19 +57,21 @@ function survey(cwd,{listFile=null,liveList=null,service:scope=null,plan:process
    if(!known||preferCandidate(item,known,bound?.server))byAccess.set(key,item);
   }
   const unique=Array.from(byAccess.values(),item=>({server:item.server,level:item.level,...pick(item),declared:item.declared,inSession:item.inSession}));
-  // При установке используем только работающие личные серверы. Для отдельной
-  // системы можно сохранить объявленное имя и до первого запуска клиента.
+  // При установке учитываем все совпадения из профиля. Запуск одного из двух
+  // серверов не делает его однозначным выбором.
   const ready=unique.filter(item=>item.inSession);
   const declared=unique.filter(item=>item.declared);
   const inSession=lifted.get(server)?.state==='ready';
   const approval=client.approvalOf(server,settings.servers.has(server));
-  const usable=savedList?declared:(init||ready.length?ready:declared);
+  const usable=init||savedList||!ready.length?declared:ready;
   const boundCandidate=bound&&usable.find(item=>item.server===bound.server);
   const state=lifted.get(server)?.state;
   let decision='нет дубля';
   if(!matched)decision='сопоставление пропущено';
   else if(!personal)decision=bound&&bindingKnown?'привязка сохранена':usable.length?'найдено совпадение':'нет дубля';
-  else if(liveList&&inSession&&!(init&&!bound&&ready.length))decision=bound?'привязка сохранена':'оставить сервер поставки';
+  else if(init&&bound)decision=bindingKnown?'привязка сохранена':'привязка ведёт на неизвестное имя';
+  else if(init&&usable.length)decision=usable.length===1?'автопривязка':'вопрос человеку';
+  else if(liveList&&inSession)decision=bound?'привязка сохранена':'оставить сервер поставки';
   else if(liveList&&lifted.has(server)&&!state)decision='проверить статус клиента';
   else if(liveList&&state==='pending-approval'&&!ready.length)decision='ожидает подтверждения';
   else if(bound&&bindingKnown&&(!liveList||!ready.length))decision='привязка сохранена';

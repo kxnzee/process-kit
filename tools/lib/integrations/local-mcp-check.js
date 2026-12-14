@@ -1,12 +1,16 @@
 #!/usr/bin/env node
 'use strict';
 // Local installation/stdio check only. Never sends working credentials or invokes business tools.
-// Evidence about the client (lifted servers, key names) is read from saved command output the
-// caller passes in — this check never starts the client itself, so a second instance of it cannot
-// fail on the protected storage (see .gigacode/references/mcp-approval.md).
+// Поднятые серверы и имена заведённых ключей берутся живым вызовом интерфейса клиента (`mcp list`,
+// `mcp list-secrets`); интерфейс ищется по месту установки, а не по имени из PATH (client-cli.js).
+// Сохранённые снимки (--list, --secrets) перебивают живой вызов там, где интерфейс поднимать нельзя.
+// Состояние подтверждений берётся из сохранённых настроек клиента (client-servers.js), подъём
+// локального сервера — из --probe.
 const fs=require('node:fs'),path=require('node:path'),{spawn}=require('node:child_process');
 const {inside}=require('../core/safe-path');
+const clientCli=require('./client-cli');
 const clientSecrets=require('./client-secrets');
+const clientServers=require('./client-servers');
 const mcpList=require('./mcp-list');
 // Имя инструмента без параметров для tools/call probe (только read-операции).
 // Если сервер его не предоставляет — probe не падает, а отмечает как «tools/call не тестируется».
@@ -45,11 +49,15 @@ function probe(cwd,file,timeout=8000){return new Promise(resolve=>{
  });
  send({jsonrpc:'2.0',id:1,method:'initialize',params:{protocolVersion:'2024-11-05',capabilities:{},clientInfo:{name:'rockit-install-check',version:'1.0.0'}}});
 });}
-async function check(cwd,{probe:withProbe=false,listFile=null,secretFile=null}={}){
- const data=JSON.parse(fs.readFileSync(inside(cwd,'.gigacode/settings.json'),'utf8')),servers=[],refs=new Map();
+async function check(cwd,{probe:withProbe=false,listFile=null,secretFile=null,cli=null}={}){
+ const servers=[],refs=new Map(),hints=[];
  const catalog=require('../config/config');
- const project=data.mcpServers||{},names=new Set(Object.keys(project)),external=new Set();
- const hints=[];
+ // Нечитаемый файл настроек копии — не «серверов нет», а «секции неизвестны»: иначе отказ выглядел
+ // бы как необъяснимая ошибка проверки, а не как повреждённая копия.
+ let data=null;
+ try{data=JSON.parse(fs.readFileSync(inside(cwd,'.gigacode/settings.json'),'utf8'));}
+ catch{hints.push('Не читается файл настроек копии (.gigacode/settings.json): секции подключения неизвестны, проверка не выполнена — восстановите его из поставки.');}
+ const project=data&&data.mcpServers&&typeof data.mcpServers==='object'?data.mcpServers:{},names=new Set(Object.keys(project)),external=new Set();
  let settings;
  if(fs.existsSync(inside(cwd,catalog.FILES.master))){
   try{settings=catalog.loadConfig(cwd);}
@@ -69,8 +77,18 @@ async function check(cwd,{probe:withProbe=false,listFile=null,secretFile=null}={
   }
  }
  const configReady=!hints.length,file=listFile?path.resolve(cwd,listFile):null;
- const text=file?read(file,hints):null;
- const listing=text!==null?mcpList.parse(text):null,lifted=listing?mcpList.byName(listing):new Map();
+ const saved=file?read(file,hints):null;
+ // Поднятые серверы берутся живым вызовом интерфейса клиента; сохранённый вывод (--list) перебивает
+ // его там, где интерфейс поднимать нельзя. Отказ вызова — «состояние неизвестно», а не «серверы не
+ // подняты»: имена и адреса секций при этом по-прежнему разобраны из настроек самой копии.
+ const live=file?null:clientCli.list(cwd,{cli});
+ const listing=saved!==null?{file:listFile,...mcpList.parse(saved)}
+  :live&&live.ok?{file:'живой ответ клиента',...mcpList.parse(live.output)}:null;
+ const lifted=listing?mcpList.byName(listing):new Map();
+ const listOrigin=listing&&(listing.file==='живой ответ клиента'?'признак взят из живого ответа клиента и описывает момент запроса':
+  'признак взят из сохранённого вывода "mcp list" и живую сессию не описывает');
+ if(!listing&&live&&!live.ok)hints.push('Список серверов клиента не получен: '+(clientCli.REASONS[live.reason]||live.reason)+
+  ' — поднятые подключения не проверены. Передайте сохранённый вывод (--list <файл>) или задайте вход интерфейса (--cli <файл>, переменная '+clientCli.ENV+').');
  for(const name of [...names].sort()){
   const config=project[name],args=config?.args;
   const arg=Array.isArray(args)&&typeof args[0]==='string'?args[0].replace(/\\/g,'/'):null;
@@ -92,9 +110,16 @@ async function check(cwd,{probe:withProbe=false,listFile=null,secretFile=null}={
  }
  // The installation status (including "remote" and "unconfirmed") is separate
  // from the connection reported by the client and from reading business data.
- for(const server of servers)server.clientState=listing?(lifted.get(server.name)?.state||'unknown'):'not-checked';
+ const machine=clientServers.inventory(cwd);
+ for(const server of servers){
+  server.clientState=listing?(lifted.get(server.name)?.state||'unknown'):'not-checked';
+  // Подтверждение спрашивается только у секций, объявленных в этой копии: записи клиента для них
+  // ищем по пути копии. Для выбранного внешнего сервера поле остаётся 'not-gated'.
+  server.approval=machine.approvalOf(server.name,!!project[server.name]);
+ }
  const result={status:configReady&&servers.every(server=>['installed','ready','remote','external'].includes(server.status))?'completed':'blocked',probe:withProbe,dataAccess:'not-checked',servers};
- result.counts={total:servers.length,remote:servers.filter(server=>server.status==='remote').length,lifted:null};
+ result.counts={total:servers.length,remote:servers.filter(server=>server.status==='remote').length,lifted:null,
+  awaitingApproval:servers.filter(server=>server.approval==='no-record').length};
  // «blocked» без ближайшего шага в пилоте читалось как тупик: назвать операцию, а не только статус.
  const files=servers.filter(server=>server.reason==='server-files').map(server=>server.name);
  const absent=servers.filter(server=>server.reason==='configuration').map(server=>server.name);
@@ -103,19 +128,18 @@ async function check(cwd,{probe:withProbe=false,listFile=null,secretFile=null}={
  if(absent.length)hints.push('Ближайший шаг: вернуть секции '+absent.join(', ')+' в .gigacode/settings.json — имена берёт справочник поставки этого уровня.');
  if(broken.length)hints.push('Ближайший шаг: сверить форму секций '+broken.join(', ')+' — проверка понимает локальный запуск node <путь>/dist/index.js и удалённый адрес httpUrl/url.');
  const unconfirmed=servers.filter(server=>server.status==='unconfirmed');
- if(unconfirmed.length)hints.push('Сверьте выбранные внешние серверы по свежему выводу mcp list (--list): '+unconfirmed.map(server=>server.name).join(', ')+'.');
- if(files.length||absent.length||broken.length){result.hints=hints;return result;}
- // Целые файлы — не доступ. Здесь остаётся то, что проверка сама не видит: поднятые серверы,
- // заведённые ключи, согласие человека; поэтому же признаки берутся из сохранённого вывода клиента.
- if(listing){
-  const ready=[],notListed=[];
-  for(const server of servers){const entry=lifted.get(server.name);if(entry&&entry.state==='ready')ready.push(server.name);else notListed.push(server.name);}
-  result.counts.lifted=ready.length;
-  result.lifted={file,ready:ready.length,total:servers.length,notReady:notListed,unknownLines:listing.unknown.length};
-  hints.push('Поднято '+ready.length+' из '+servers.length+(notListed.length?', не подняты: '+notListed.join(', '):'')+' — признак взят из сохранённого вывода "mcp list" и живую сессию не описывает.');
-  if(listing.unknown.length)hints.push('Строк вывода клиента, не разобранных как серверы: '+listing.unknown.length+' — их содержимое здесь не печатается.');
- }
- else if(!listFile)hints.push('Сколько серверов поднято — здесь не проверяется: сохранить вывод "gigacode mcp list" во временный файл вне копии и выполнить node tools/kit.js mcp-check --list <файл>.');
+ if(unconfirmed.length)hints.push('Выбранные внешние серверы эта проверка не видит (их файлов нет в копии): '+unconfirmed.map(server=>server.name).join(', ')+'. Проверяют их живым чтением системы, реже — сохранённым ответом клиента (--list).');
+ // Подтверждения и имена ключей относятся к секциям этой копии и берутся из её настроек, поэтому
+ // разбираются до остальных выводов: в копии с нераспакованными файлами серверов человеку всё равно
+ // нужно знать, под какими именами заводить доступы и какие секции ещё не подтверждены.
+ result.approvals={file:machine.approvals.file,readable:machine.approvals.readable};
+ if(!machine.approvals.readable)hints.push('Файл подтверждений клиента не читается ('+machine.approvals.file+'), ожидает ли сервер подтверждения — не видно.');
+ const pending=servers.filter(server=>project[server.name]&&(server.approval==='no-record'||server.clientState==='pending-approval'));
+ if(pending.length)hints.push('Клиент не подтверждал запуск проектных серверов: '+pending.map(server=>server.name).join(', ')+'. Порядок согласования — .gigacode/references/mcp-approval.md, подтверждение спрашивается у человека.');
+ const rejected=servers.filter(server=>server.approval==='rejected');
+ if(rejected.length)hints.push('Запуск этих серверов отклонён в клиенте: '+rejected.map(server=>server.name).join(', ')+' — требуется решение человека, а не повторная настройка.');
+ // Имена ключей объявляет сама копия ссылками `$secret:` в своих секциях, поэтому список всегда
+ // проектный: личные подключения человека сюда не попадают. Значения не читаются нигде.
  if(secretFile){
   const file=path.resolve(cwd,secretFile),text=read(file,hints);
   if(text!==null){
@@ -129,9 +153,34 @@ async function check(cwd,{probe:withProbe=false,listFile=null,secretFile=null}={
    else hints.push('Все '+verdict.declared+' объявленных ссылок $secret: найдены в списке ключей клиента; заведены ли значения — сверка не проверяет.');
   }
  }
- else if(refs.size)hints.push('Сверку ключей доступа выполняют так: сохранить вывод "gigacode mcp list-secrets" во временный файл вне копии и выполнить node tools/kit.js mcp-check --secrets <файл>.');
- const pending=servers.filter(server=>project[server.name]&&server.clientState==='pending-approval');
- if(pending.length)hints.push('Клиент ожидает подтверждения проектных серверов: '+pending.map(server=>server.name).join(', ')+'. Порядок согласования — .gigacode/references/mcp-approval.md.');
+ else if(refs.size){
+  const declared=[...new Set([...refs.values()].flat())];
+  // Имена ключей объявляет сама копия ссылками `$secret:`, заведены ли они под этими именами —
+  // отвечает живой список клиента. При уже известном отказе интерфейса второй вызов не делается.
+  const liveSecrets=live&&!live.ok?{ok:false,reason:live.reason,source:live.source}:clientCli.secrets(cwd,{cli});
+  const verdict=liveSecrets.ok?clientSecrets.compare(declared,clientSecrets.parse(liveSecrets.output)):null;
+  result.secrets={source:liveSecrets.ok?'живой ответ клиента':'не получен',declared:declared.length,names:declared,
+   valuesChecked:!!(verdict&&verdict.usable),...(verdict&&verdict.usable?{found:verdict.found,missing:verdict.missing}:{})};
+  if(!verdict)hints.push('Список ключей клиента не получен: '+(clientCli.REASONS[liveSecrets.reason]||liveSecrets.reason)+
+   ' — заведённость значений не сверена. Передайте сохранённый вывод (--secrets <файл>) или задайте вход интерфейса (--cli <файл>, переменная '+clientCli.ENV+').');
+  else if(!verdict.usable)hints.push(verdict.unnamed?'Сверка ключей не выполнена: клиент скрыл имена ключей в списке ('+verdict.unnamed+' строк), отсутствие ключа ничего не доказывает — проверять живым чтением системы.':
+   'Сверка ключей не выполнена: список пуст или его форма не распознана, пар вида "<имя>/<ключ>" не найдено.');
+  else if(verdict.missing.length)hints.push('Нет заведённых ключей: '+verdict.missing.join(', ')+' — значения вводит хранилище GigaCode под этими именами.');
+  else hints.push('Все '+verdict.declared+' объявленных ссылок $secret: найдены в списке ключей клиента; заведены ли значения — сверка не проверяет.');
+ }
+ if(files.length||absent.length||broken.length){result.hints=hints;return result;}
+ // Целые файлы — не доступ. Здесь остаётся то, что проверка сама не видит: поднятые серверы,
+ // заведённые значения доступов, согласие человека. Подъём сервера даёт живой список клиента,
+ // подъём локального сервера без клиента — --probe, доступность данных — живое чтение системы.
+ if(listing){
+  const ready=[],notListed=[];
+  for(const server of servers){const entry=lifted.get(server.name);if(entry&&entry.state==='ready')ready.push(server.name);else notListed.push(server.name);}
+  result.counts.lifted=ready.length;
+  result.lifted={file:listing.file,ready:ready.length,total:servers.length,notReady:notListed,unknownLines:listing.unknown.length};
+  hints.push('Поднято '+ready.length+' из '+servers.length+(notListed.length?', не подняты: '+notListed.join(', '):'')+' — '+listOrigin+'.');
+  if(listing.unknown.length)hints.push('Строк вывода клиента, не разобранных как серверы: '+listing.unknown.length+' — их содержимое здесь не печатается.');
+ }
+ else hints.push('Поднято ли подключение — не видно: подъём локального сервера даёт --probe, доступность данных — живое чтение системы.');
  result.hints=hints;
  return result;
 }
@@ -139,7 +188,7 @@ async function check(cwd,{probe:withProbe=false,listFile=null,secretFile=null}={
 // команды access, а отсутствующий файл — отдельная строка отчёта, а не молчаливая «пустая сверка».
 function read(file,hints){try{return fs.readFileSync(file,'utf8');}catch{hints.push('Файл не читается: '+file+' — соответствующая сверка не выполнена.');return null;}}
 module.exports={check};
-const USAGE='node tools/kit.js mcp-check [--probe] [--list <файл вывода mcp list>] [--secrets <файл вывода mcp list-secrets>]';
+const USAGE='node tools/kit.js mcp-check [--probe] [--list <файл вывода mcp list>] [--secrets <файл вывода mcp list-secrets>] [--cli <файл интерфейса клиента>]';
 if(require.main===module){(async()=>{
  const args=process.argv.slice(2),options={probe:false};
  for(let i=0;i<args.length;i++){
@@ -147,6 +196,7 @@ if(require.main===module){(async()=>{
   if(arg==='--probe')options.probe=true;
   else if(arg==='--list')options.listFile=args[++i];
   else if(arg==='--secrets')options.secretFile=args[++i];
+  else if(arg==='--cli')options.cli=args[++i];
   else{console.error(USAGE);process.exitCode=2;return;}
  }
  if(process.exitCode)return;

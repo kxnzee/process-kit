@@ -41,3 +41,7 @@ Thumbs.db
 !.gigacode/mcp/localmcp.bundle
 # Опись архива — текст без значений доступов, ведётся вместе с репозиторием
 !.gigacode/mcp/BUNDLE.md
+# Сборщик нативных записей поставки и эталон патченного загрузчика kerberos — тексты, ведущиеся
+# вместе с репозиторием. Сами записи (.node) едут внутри localmcp.bundle, отдельных архивов нет.
+!.gigacode/mcp/native-overlay.js
+!.gigacode/mcp/kerberos-loader.js

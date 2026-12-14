@@ -9,17 +9,13 @@ const { atomic, lock } = require('../runtime/run-storage');
 const { SETTINGS_FILE } = require('./gigacode-settings');
 const { loadConfig } = require('./config');
 const mcpList = require('../integrations/mcp-list');
+const clientCli = require('../integrations/client-cli');
 
-function currentList(cwd, cli) {
-  const options = { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 30000 };
-  try {
-    const output = cli ? execFileSync(process.execPath, [path.resolve(cwd, cli), 'mcp', 'list'], options)
-      : process.platform === 'win32' ? execFileSync('cmd.exe', ['/d', '/c', 'gigacode mcp list'], options)
-      : execFileSync('gigacode', ['mcp', 'list'], options);
-    const parsed = mcpList.parse(output);
-    return parsed.servers.length ? parsed : null;
-  } catch { return null; }
-}
+// Поднятие серверов подтверждает живой ответ клиента (`mcp list`), имена и точки доступа берутся из
+// сохранённых настроек копии и профиля. Сохранённый снимок ответа (--list) остаётся обходным путём
+// для контура GigaCode Desktop, где подъём клиента перезаливает сессию. Сам интерфейс ищется по месту
+// установки (integrations/client-cli.js): имя из PATH может вести к сборке, которая поднимает рабочий
+// стол вместо командного режима.
 
 function choicePrompt(cwd, item, system) {
   if (item.choices.length === 1) {
@@ -44,7 +40,7 @@ function choicePrompt(cwd, item, system) {
   return { summary: `Доступно несколько подключений к ${system}. По настройкам не видно, какое вам подходит. ${question}` };
 }
 
-async function apply(cwd, { service, select, cli }, survey) {
+async function apply(cwd, { service, select, listFile, cli }, survey) {
   const result = { service, dataAccess: 'not-checked', bindingWritten: null, removedSections: [], choices: [] };
   const branch = () => execFileSync('git', ['symbolic-ref', '--short', 'HEAD'],
     { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
@@ -64,9 +60,23 @@ async function apply(cwd, { service, select, cli }, survey) {
         throw new Error('Настройки изменились во время сверки. Повторите access apply');
       }
     }
-    const liveList = currentList(cwd, cli);
-    if (!liveList) return { ...result, server: null, nextAction: 'check-client', decision: 'проверить статус клиента' };
-    const inspect = () => survey(cwd, { liveList, service });
+    // Живой ответ клиента — основное подтверждение подъёма; снимок файла перебивает его там, где
+    // интерфейс поднимать нельзя. Отказ живого списка различим: неотвечавший интерфейс отличается от
+    // неустановленного, и оба отличаются от «поднятых серверов нет».
+    const snapshot = listFile ? { file: listFile } : null;
+    const live = snapshot ? null : clientCli.list(cwd, { cli });
+    if (!snapshot && !live.ok) {
+      return { ...result, server: null, decision: 'проверить статус клиента', nextAction: 'check-client',
+        listSource: live.source || null, listReason: live.reason,
+        summary: `Не удалось получить список серверов клиента: ${clientCli.REASONS[live.reason] || live.reason}` +
+          (live.source ? ` (интерфейс взят из «${live.source}»)` : '') +
+          // На другой машине интерфейс может лежать в непривычном месте: назвать то, что уже не
+          // подошло, дешевле, чем оставлять человеку угадывать.
+          (live.skipped && live.skipped.length ? ` Не подошли варианты: ${[...new Set(live.skipped)].join(', ')}.` : '') +
+          '. Привязка не выполнена, настройки остались прежними.' };
+    }
+    const listing = snapshot ? null : { file: 'живой ответ клиента', ...mcpList.parse(live.output) };
+    const inspect = () => survey(cwd, snapshot ? { listFile: listFile, service } : { liveList: listing, service });
     const inventory = inspect();
     const item = inventory.services.find(row => row.service === service);
     if (!item) throw new Error('Алиас отсутствует в справочнике');
@@ -74,37 +84,35 @@ async function apply(cwd, { service, select, cli }, survey) {
     require('./access-edits').remember(cwd, item);
     result.decision = item.decision;
     result.configuredServer = item.server;
+    result.evidence = item.evidence;
+    result.approval = item.approval;
+    // Поднятым сервер считается только по ответу клиента: настройки подъёма не доказывают.
     result.server = item.inSession ? item.server : null;
-    if (!item.inSession && !inventory.clientSettings.readable &&
-        liveList.servers.some(row => row.state === 'ready' && !row.url && !item.candidates.some(candidate => candidate.server === row.name))) {
-      return { ...result, decision: 'проверить профиль клиента', nextAction: 'check-profile',
-        clientSettings: inventory.clientSettings, summary: 'Не удалось прочитать профиль клиента и сопоставить работающие подключения.' };
-    }
-    if (item.decision === 'ожидает подтверждения') {
-      return { ...result, nextAction: 'request-approval', approvalNeeded: true, diagnostic: { server: item.server, serverState: 'pending-approval' },
-        summary: `GigaCode ожидает подтверждения подключения к ${system}.` };
-    }
-    if (item.decision === 'проверить статус клиента') return { ...result, nextAction: 'check-client' };
-    if (item.decision === 'проверить подключение') {
-      const local = await require('../integrations/local-mcp-check').check(cwd, { probe: false });
+    // Сопоставление здесь пропускается только в сверке: привязка всегда держит ответ клиента — живой
+    // или снимок, — поэтому «сверяли было не с чем» в этом пути невозможна.
+    // Эффективное имя не объявлено ни в одной настройке и не поднято: план прогона выдал бы вызов
+    // несуществующего сервера, поэтому привязка здесь не пишется, а называется причина. Совпадение,
+    // для которого есть чем заменить такую привязку, идёт своим путём: сверка уже предложила выбор.
+    if (!item.declared && !item.inSession && !item.choices.length) {
+      const local = await require('../integrations/local-mcp-check').check(cwd, { probe: false, cli });
       const entry = local.servers.find(row => row.name === item.server);
       result.decision = 'подключение недоступно';
       result.userAction = null;
-      result.diagnostic = {
-        server: item.server, serverState: liveList.servers.find(row => row.name === item.server)?.state || 'unknown',
-        configuration: entry?.status || 'unknown', reason: entry?.reason || null
-      };
-      result.summary = result.diagnostic.serverState === 'failed'
-        ? `Подключение к ${system} сейчас недоступно. Ваши настройки остались прежними.`
-        : 'GigaCode ответил, но не подтвердил подключение сервера. Настройки сохранены без изменений.';
+      result.diagnostic = { server: item.server, evidence: item.evidence, configuration: entry?.status || 'unknown',
+        reason: entry?.reason || null };
+      result.summary = item.server
+        ? `Подключение к ${system} не объявлено ни в настройках этой копии, ни в настройках клиента` +
+          (entry?.reason === 'server-files' ? ': не распакованы файлы сервера поставки' : '') +
+          '. Ваши настройки остались прежними.'
+        : `Для ${system} нет ни привязки, ни сервера поставки в этой копии. Настройки остались прежними.`;
       return { ok: true, nextAction: 'unavailable', endTurn: true,
         instruction: 'Проверка завершена. Ответь человеку сообщением из summary; дальнейшая диагностика нужна только по новому поручению.',
         ...result };
     }
     const choosing = item.decision === 'вопрос человеку' || item.decision === 'перепривязка: подтвердить замену';
     if (choosing) result.choices = item.choices;
-    if (select && !(choosing && item.choices.includes(select)) &&
-        select !== item.target && !(item.inSession && item.server === select)) {
+    if (select && !item.choices.includes(select) && select !== item.target &&
+        !(item.bindingKnown && item.server === select)) {
       return { ...result, decision: 'выбор устарел', nextAction: 'refresh' };
     }
     if (choosing && !select) {
@@ -113,9 +121,13 @@ async function apply(cwd, { service, select, cli }, survey) {
         ...choicePrompt(cwd, item, system),
         ...result, awaitingUserChoice: true };
     }
-    result.nextAction = item.inSession || item.target || select ? 'finish-setup' : 'unavailable';
-    if (result.nextAction === 'finish-setup') result.approvalNeeded = false;
     const target = choosing ? select : item.target;
+    // Привязка возможна и до подтверждения, и до подъёма сервера: она выбирает имя, а поднимет его
+    // клиент в следующей сессии. Поэтому отсутствие подтверждения здесь — отдельный признак.
+    result.nextAction = 'finish-setup';
+    const pendingApproval = item.approval === 'no-record' || item.approval === 'rejected';
+    if (pendingApproval) result.approvalNeeded = true;
+    else if (!target) result.approvalNeeded = false;
     if (target) {
       const selectedLabel = choosing && choicePrompt(cwd, item, system).choiceOptions?.find(option => option.server === target)?.label;
       unchanged();
@@ -127,21 +139,26 @@ async function apply(cwd, { service, select, cli }, survey) {
       result.bindingWritten = target;
       result.configuredServer = target;
       result.bindingFile = 'config/my/config.json';
-      result.server = target;
+      result.server = item.inSession && item.server === target ? target : null;
       result.decision = 'привязка сохранена';
       result.choices = [];
       result.summary = selectedLabel ? `Подключение к ${system} настроено. Выбрано «${selectedLabel}».` :
         `Подключение к ${system} настроено.`;
+    } else if (item.binding) {
+      result.summary = `Подключение к ${system} уже настроено.`;
+    } else {
+      result.summary = `Своего подключения к ${system} в настройках этой машины нет — остаётся сервер поставки.`;
     }
-    // Binding first: an interrupted operation leaves both servers available. A retry can finish cleanup.
-    if (!target && !item.replacedDelivery) {
-      if (item.inSession) result.summary = `Подключение к ${system} уже настроено.`;
-      return result;
-    }
+    // Привязка идёт до очистки: прерванная операция оставляет оба подключения рабочими, а повтор
+    // может закончить чистку.
+    if (!target && !item.replacedDelivery) return result;
     unchanged();
     const effective = inspect().services.find(row => row.service === service);
     const section = effective.replacedDelivery?.section;
-    if (!section || !effective.inSession || effective.server !== result.server) return result;
+    if (!section || effective.server !== result.configuredServer) return result;
+    // Секция поставки вырезается вместе с привязкой: маршрутизация идёт по mcpNames, и замещённая
+    // секция не участвует ни в одном прогоне, пока клиент продолжает поднимать её сервер со своим
+    // набором инструментов. Ответ клиента (--list) остаётся признаком подъёма, но чистку не ждёт.
     const settings = JSON.parse(texts.get(SETTINGS_FILE));
     const backup = '.gigacode/state/settings-removed-' + randomUUID() + '.json';
     const backupFile = inside(cwd, backup);
@@ -152,7 +169,13 @@ async function apply(cwd, { service, select, cli }, survey) {
     atomic(inside(cwd, SETTINGS_FILE), settings);
     result.removedSections.push(section);
     result.backup = backup;
+    if (effective.inSession) result.server = effective.server;
     if (!result.bindingWritten) result.summary = `Прежнее подключение к ${system} сохранено.`;
+    result.summary += ` Секция поставки ${section} вырезана, её копия — ${backup}.`;
+    // Поднятие замены из настроек не следует: без ответа клиента оно остаётся неизвестным, поэтому
+    // путь возврата называется сразу, а не после первого отказа.
+    if (!effective.inSession) result.summary +=
+      ' Поднятие выбранного подключения ещё не подтверждено: если оно не поднимется, секцию возвращают из этой копии.';
     return result;
   } finally { release(); }
 }

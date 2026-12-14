@@ -2,7 +2,7 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
-const { execFileSync } = require('node:child_process');
+const clientCli = require('../integrations/client-cli');
 const { randomUUID } = require('node:crypto');
 const { isDeepStrictEqual } = require('node:util');
 const { inside } = require('../core/safe-path');
@@ -12,17 +12,6 @@ const { loadConfig } = require('./config');
 const { workspaceRoot, currentBranch, GitReadError } = require('../git/read');
 const mcpList = require('../integrations/mcp-list');
 const clientSettings = require('../integrations/client-settings');
-
-function currentList(cwd, cli) {
-  const options = { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 30000 };
-  try {
-    const output = cli ? execFileSync(process.execPath, [path.resolve(cwd, cli), 'mcp', 'list'], options)
-      : process.platform === 'win32' ? execFileSync('cmd.exe', ['/d', '/c', 'gigacode mcp list'], options)
-      : execFileSync('gigacode', ['mcp', 'list'], options);
-    const parsed = mcpList.parse(output);
-    return parsed.servers.length ? parsed : null;
-  } catch { return null; }
-}
 
 function choicePrompt(cwd, item, system) {
   if (item.choices.length === 1) {
@@ -76,7 +65,7 @@ async function apply(cwd, options, survey) {
   }
 }
 
-async function configure(cwd, { service, select, cli, init }, survey, result) {
+async function configure(cwd, { service, select, cli, init, listFile }, survey, result) {
   if (currentBranch(cwd) !== 'my') throw new SetupError('outside-personal', 'Сейчас открыта другая копия. Личные подключения можно настроить только в своей копии.');
   const personal = inside(cwd, 'config/my/config.json');
   if (!fs.existsSync(personal)) throw new SetupError('personal-config-missing', 'Настройка личного профиля не завершена.');
@@ -93,10 +82,10 @@ async function configure(cwd, { service, select, cli, init }, survey, result) {
       return fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : null;
     };
     const texts = new Map(inputs.map(name => [name, read(name)]));
-    const initProfile = init ? clientSettings.endpoints() : null;
+    const profile = clientSettings.endpoints();
     function unchanged() {
       if (currentBranch(cwd) !== 'my' || inputs.some(name => texts.get(name) !== read(name)) ||
-          (initProfile && !isDeepStrictEqual(initProfile, clientSettings.endpoints()))) {
+          !isDeepStrictEqual(profile, clientSettings.endpoints())) {
         throw new SetupError('settings-changed', 'Настройки изменились во время сверки.');
       }
     }
@@ -123,13 +112,24 @@ async function configure(cwd, { service, select, cli, init }, survey, result) {
       atomic(inside(cwd, SETTINGS_FILE), settings);
       result.removedSections = sections;
     }
-    const liveList = currentList(cwd, cli);
-    if (!liveList) return { ...result, server: null, nextAction: 'check-client', decision: 'проверить статус клиента' };
-    const inspect = () => survey(cwd, { liveList, service, initProfile }, 'my');
+    const live = listFile ? null : clientCli.list(cwd, { cli });
+    if (live && !live.ok) {
+      return { ...result, server: null, decision: 'проверить статус клиента', nextAction: 'check-client',
+        listSource: live.source || null, listReason: live.reason,
+        summary: 'Не удалось получить список серверов клиента. Причина — ' +
+          (clientCli.REASONS[live.reason] || live.reason) + '. Настройки остались прежними.' };
+    }
+    const listing = { file: listFile || 'живой ответ клиента',
+      ...mcpList.parse(live ? live.output : fs.readFileSync(path.resolve(cwd, listFile), 'utf8')) };
+    if (!listing.servers.length) return { ...result, server: null, nextAction: 'check-client',
+      decision: 'проверить статус клиента', listReason: 'unrecognized-list',
+      summary: 'Не удалось распознать список серверов. Настройки остались прежними.' };
+    const inspect = () => survey(cwd, { liveList: live ? listing : null, savedList: live ? null : listing,
+      service, profile, init }, 'my');
     const inventory = inspect();
+    if (inventory.settingsNote) throw new SetupError('invalid-json', 'Не удалось прочитать настройки проекта.');
     if (init) {
       require('./access-edits').remember(cwd, ...inventory.services);
-      if (inventory.settingsNote) throw new SetupError('invalid-json', 'Не удалось прочитать настройки проекта.');
       if (!inventory.clientSettings.readable) return { ...result, nextAction: 'check-profile', clientSettings: inventory.clientSettings };
       const automatic = inventory.services.filter(item => item.decision === 'автопривязка');
       const bindings = Object.fromEntries(automatic.map(item => [item.service, item.target]));
@@ -160,6 +160,9 @@ async function configure(cwd, { service, select, cli, init }, survey, result) {
     require('./access-edits').remember(cwd, item);
     result.decision = item.decision;
     result.configuredServer = item.server;
+    result.evidence = item.evidence;
+    result.approval = item.approval;
+    result.listSource = live ? live.source : 'snapshot';
     result.server = item.inSession ? item.server : null;
     if (item.unresolvedServers.length) {
       return { ...result, nextAction: 'check-profile',
@@ -172,16 +175,18 @@ async function configure(cwd, { service, select, cli, init }, survey, result) {
         summary: `GigaCode ожидает подтверждения подключения к ${system}.` };
     }
     if (item.decision === 'проверить статус клиента') return { ...result, nextAction: 'check-client' };
-    if (item.decision === 'проверить подключение') {
-      const local = await require('../integrations/local-mcp-check').check(cwd, { probe: false });
+    if (item.decision === 'проверить подключение' || (!item.declared && !item.inSession && !item.choices.length)) {
+      const local = await require('../integrations/local-mcp-check').check(cwd, { listing, cli });
       const entry = local.servers.find(row => row.name === item.server);
       result.decision = 'подключение недоступно';
       result.userAction = null;
       result.diagnostic = {
-        server: item.server, serverState: liveList.servers.find(row => row.name === item.server)?.state || 'unknown',
+        server: item.server, serverState: listing.servers.find(row => row.name === item.server)?.state || 'unknown',
         configuration: entry?.status || 'unknown', reason: entry?.reason || null
       };
-      result.summary = result.diagnostic.serverState === 'failed'
+      result.summary = !item.declared && !item.inSession
+        ? `Подключение к ${system} не объявлено ни в настройках этой копии, ни в настройках клиента. Настройки остались прежними.`
+        : result.diagnostic.serverState === 'failed'
         ? `Подключение к ${system} сейчас недоступно. Ваши настройки остались прежними.`
         : 'GigaCode ответил, но не подтвердил подключение сервера. Настройки сохранены без изменений.';
       return { ok: true, nextAction: 'unavailable', endTurn: true,
@@ -192,8 +197,9 @@ async function configure(cwd, { service, select, cli, init }, survey, result) {
     if (choosing) result.choices = item.choices;
     // Ответ человека получает агент. Здесь проверяем допустимость --select даже без журнала.
     // ADR-0008: docs/adr/0008-responsibility-boundaries.md#выбор-подключения
-    if (select && !(choosing && item.choices.includes(select)) &&
-        select !== item.target && !(item.inSession && item.server === select)) {
+    const selected = choosing ? item.choices.includes(select)
+      : select === item.target || (item.binding && item.bindingKnown && item.server === select);
+    if (select && !selected) {
       return { ...result, decision: 'выбор устарел', nextAction: 'refresh' };
     }
     if (choosing && !select) {
@@ -202,30 +208,39 @@ async function configure(cwd, { service, select, cli, init }, survey, result) {
         ...choicePrompt(cwd, item, system),
         ...result, awaitingUserChoice: true };
     }
-    result.nextAction = item.inSession || item.target || select ? 'finish-setup' : 'unavailable';
-    if (result.nextAction === 'finish-setup') result.approvalNeeded = false;
+    result.nextAction = 'finish-setup';
+    if (item.approval !== 'unreadable' || item.inSession) {
+      result.approvalNeeded = !item.inSession && ['no-record', 'rejected'].includes(item.approval);
+    }
     const target = choosing ? select : item.target;
     if (target) {
       const selectedLabel = choosing && choicePrompt(cwd, item, system).choiceOptions?.find(option => option.server === target)?.label;
       saveBindings({ [service]: target });
       result.bindingWritten = target;
       result.configuredServer = target;
-      result.server = target;
+      result.server = item.candidates.some(candidate => candidate.server === target && candidate.inSession) ? target : null;
       result.decision = 'привязка сохранена';
       result.choices = [];
       result.summary = selectedLabel ? `Подключение к ${system} настроено. Выбрано «${selectedLabel}».` :
         `Подключение к ${system} настроено.`;
     }
     if (!target && !item.replacedDelivery) {
-      if (item.inSession) result.summary = `Подключение к ${system} уже настроено.`;
+      result.summary = item.inSession ? `Подключение к ${system} уже настроено.`
+        : item.binding ? `Привязка к ${system} сохранена. Запуск сервера пока не подтверждён.`
+        : `Для ${system} остаётся сервер поставки. Запуск пока не подтверждён.`;
       return result;
     }
     unchanged();
     const effective = inspect().services.find(row => row.service === service);
     const section = effective.replacedDelivery?.section;
-    if (!section || !effective.inSession || effective.server !== result.server) return result;
+    if (!section || effective.server !== result.configuredServer) {
+      if (!effective.inSession) result.summary += ' Запуск выбранного сервера пока не подтверждён.';
+      return result;
+    }
     removeSections([section]);
     if (!result.bindingWritten) result.summary = `Прежнее подключение к ${system} сохранено.`;
+    result.summary += ` Секция поставки ${section} удалена. Резервная копия — ${result.backup}.`;
+    if (!effective.inSession) result.summary += ' Подключение ещё не подтверждено. При необходимости восстановите секцию из резервной копии.';
     return result;
   } finally { release(); }
 }

@@ -3,6 +3,7 @@ const c=require('../fixture')(),{tmp,write,fs,path,assert,check}=c;
 const {execFileSync}=require('node:child_process');
 const {survey}=require('../../tools/lib/config/access');
 const mcpList=require('../../tools/lib/integrations/mcp-list');
+const {projectKey}=require('../../tools/lib/integrations/client-servers');
 const settings={local:'local'};
 function sections(map){write('.gigacode/settings.json',JSON.stringify({mcpServers:map},null,2));}
 // Файл настроек клиента в прогоне задаётся явно: иначе сверка читала бы настоящий файл машины
@@ -10,6 +11,14 @@ function sections(map){write('.gigacode/settings.json',JSON.stringify({mcpServer
 const CLIENT='client-settings.json';
 function clientSettings(map){write(CLIENT,JSON.stringify({mcpServers:map},null,2));}
 clientSettings({});
+// Записи о подтверждении запуска читаются из файла клиента по пути копии, поэтому прогон подсовывает
+// свой файл той же переменной, какой его подсовывает клиент. Пустой список — ожидающий запуск.
+process.env.QWEN_CODE_MCP_APPROVALS_PATH=path.join(tmp,'approvals.json');
+function approvals(entries){
+ const records=Object.fromEntries(Object.entries(entries||{}).map(([name,state])=>[name,typeof state==='string'?{hash:'fixture',status:state}:{hash:'fixture',...state}]));
+ write('approvals.json',JSON.stringify({[projectKey(tmp)]:records},null,2));
+}
+approvals();
 function service(result,name){return result.services.find(item=>item.service===name);}
 try{
  execFileSync('git',['init','--initial-branch=my'],{cwd:tmp,stdio:'ignore'});
@@ -39,23 +48,33 @@ try{
   assert.equal(service(result,'jira-sigma-alias').server,'rk-jira');
  });
 
- check('MCP-003: without session status the same address only triggers a client check',()=>{
+ // Состояние подъёма из настроек не читается и не нужно: сервер выбирается по совпавшей точке
+ // доступа, а поднимет его клиент в следующей сессии.
+ check('MCP-003: a declared candidate on the same access point binds without a live client',()=>{
   sections({'rk-jira':{httpUrl:'https://api.example.invalid/jira/mcp'},'rk-jira-2':{httpUrl:'https://api.example.invalid/jira/mcp'},'rk-bitbucket':{args:['.gigacode/mcp/bitbucket-mcp/dist/index.js']},'rk-email':{args:['.gigacode/mcp/mcp-email/dist/index.js']}});
   const result=survey(tmp,{clientFile:CLIENT});
-  assert.deepEqual(service(result,'jira-sigma-alias').candidates.map(item=>item.server),['rk-jira-2']);
-  assert.equal(service(result,'jira-sigma-alias').candidates[0].level,'проектный файл');
-  assert.equal(service(result,'jira-sigma-alias').decision,'проверить статус клиента');
+  const jira=service(result,'jira-sigma-alias');
+  assert.deepEqual(jira.candidates.map(item=>item.server),['rk-jira-2']);
+  assert.equal(jira.candidates[0].level,'проектный файл');
+  assert.equal(jira.decision,'автопривязка');
+  assert.equal(jira.target,'rk-jira-2');
+  // Чем подтверждено состояние — настройки: поднятие здесь не заявляется.
+  assert.equal(jira.evidence,'config');
+  assert.equal(jira.inSession,false);
+  assert.equal(jira.verified,true);
   assert.equal(service(result,'bitbucket-ci-alias').decision,'нет дубля');
  });
 
- check('disconnected duplicate remains visible without replacing the selected server',()=>{
-  sections({'rk-jira':{httpUrl:'https://demo.invalid/jira'}});
+ check('a server named only in the saved client output does not become a binding',()=>{
+  sections({'rk-jira':{httpUrl:'https://demo.invalid/jira'},'rk-bitbucket':{args:['.gigacode/mcp/bitbucket-mcp/dist/index.js']},'rk-email':{args:['.gigacode/mcp/mcp-email/dist/index.js']}});
   write('mcp-list.txt','✗ alternate: https://demo.invalid/jira (http) - Disconnected');
   const result=survey(tmp,{listFile:'mcp-list.txt',clientFile:CLIENT});
   const jira=service(result,'jira-sigma-alias');
   assert.equal(jira.candidates[0].state,'failed');
   assert.equal(jira.candidates[0].inSession,false);
-  assert.equal(jira.decision,'проверить подключение');
+  // Совпадение есть, имени нет ни в одной настройке: это отдельный вердикт, а не «нет дубля».
+  assert.equal(jira.decision,'кандидат не объявлен в настройках');
+  assert.deepEqual(jira.choices,[]);
   assert.equal(jira.replacedDelivery,null);
  });
 
@@ -70,18 +89,19 @@ try{
   const different=candidates(section(shared,'https://third.invalid/jira'));
   assert.deepEqual(different.candidates.map(item=>item.server),['one','two']);
   assert.equal(different.decision,'вопрос человеку');
+  // Поднято ли что-то из этого — решение человека, а не признак: одинаковый вопрос задаётся и когда
+  // сервер поставки поднят, и когда он лежит. Раньше поднятый сервер поставки оставлял сверку без
+  // вердикта, а единственный поднятый кандидат привязывался сам.
   for(const listing of ['✓ rk-jira: Connected\n✗ one: Disconnected\n✗ two: Disconnected',
-                         '✓ rk-jira: Connected\n✓ one: Connected\n✓ two: Connected']){
+                        '✗ rk-jira: Disconnected\n✓ one: Connected\n✓ two: Connected']){
    write('mcp-list.txt',listing);
-   const activeDefault=service(survey(tmp,{listFile:'mcp-list.txt',clientFile:CLIENT}),'jira-sigma-alias');
-   assert.equal(activeDefault.decision,'оставить сервер поставки');
-   assert.equal(activeDefault.server,'rk-jira');
-   assert.equal(activeDefault.replacedDelivery,null);
+   const asked=service(survey(tmp,{listFile:'mcp-list.txt',clientFile:CLIENT}),'jira-sigma-alias');
+   assert.equal(asked.decision,'вопрос человеку');
+   assert.deepEqual(asked.choices,['one','two']);
+   // Пока выбора нет, работает сервер поставки, и его секция не предлагается к вырезке.
+   assert.equal(asked.server,'rk-jira');
+   assert.equal(asked.replacedDelivery,null);
   }
-  write('mcp-list.txt','✓ two: Connected');
-  const soleReady=service(survey(tmp,{listFile:'mcp-list.txt',clientFile:CLIENT}),'jira-sigma-alias');
-  assert.equal(soleReady.decision,'автопривязка');
-  assert.equal(soleReady.target,'two');
   write('config/my/config.json',JSON.stringify({schemaVersion:2,teamId:null,profile:{name:'Test',email:'test@example.invalid'},storage:{mode:'local'},mcpNames:{'jira-sigma-alias':'two'}}));
   try{
    write('mcp-list.txt','✓ one: Connected\n✓ two: Connected');
@@ -232,7 +252,7 @@ try{
    mine({'jira-sigma-alias':'rk-jira1'});
    const typo=survey(tmp,{clientFile:CLIENT});
    assert.equal(service(typo,'jira-sigma-alias').bindingKnown,false);
-   assert.equal(service(typo,'jira-sigma-alias').decision,'проверить статус клиента');
+   assert.equal(service(typo,'jira-sigma-alias').decision,'привязка ведёт на неизвестное имя');
    // Опечатка в привязке не вытесняет секцию поставки и не проходит как здоровая.
    assert.deepEqual(typo.displacedSections,[]);
    mine({'jira-sigma-alias':'rk-jira'});
@@ -254,7 +274,10 @@ try{
    const jira=service(result,'jira-sigma-alias');
    assert.equal(jira.bindingKnown,true);
    assert.deepEqual(jira.candidates.map(item=>item.server),['rk-jira-2']);
-   assert.equal(jira.decision,'перепривязка: подтвердить замену');
+   // Выбор человека остаётся действующим: кандидат сверки не превращает его в перепривязку, а
+   // остаётся рядом в choices — записать его можно только явным --select.
+   assert.equal(jira.decision,'привязка сохранена');
+   assert.deepEqual(jira.choices,['rk-jira-2']);
    // Разрешение остаётся на выборе человека, а не уезжает на кандидата сверки.
    assert.equal(jira.server,'my-jira');
    assert.equal(jira.source,'my/mcpNames');
@@ -263,7 +286,9 @@ try{
    // Подсказка под таблицей — что берёт на себя агент: она не должна звать перезаписывать карту.
    const out=execFileSync('node',[path.join(__dirname,'..','..','tools','lib','config','access.js'),'--client',CLIENT,'--list','mcp-list.txt'],{cwd:tmp,encoding:'utf8'});
    assert.ok(!/Привязки для access apply:.*jira-sigma-alias/.test(out),'сверка предложила записать привязку поверх существующей: '+out);
-   assert.ok(/Перепривязка требует ответа человека:.*jira-sigma-alias.*кандидат rk-jira-2/.test(out),'расхождение привязки не названо отдельным решением: '+out);
+   // Строка таблицы остаётся спокойной: действующая привязка названа сохранённой, а не расхождением.
+   assert.ok(!/перепривязк/i.test(out),'сверка всё ещё зовёт менять привязку человека: '+out);
+   assert.ok(/jira-sigma-alias\s+my-jira\s+my\/mcpNames/.test(out),'строка таблицы потеряла привязку человека: '+out);
    // Действующая привязка не требует повторной записи.
    write('config/my/config.json',JSON.stringify({schemaVersion:2,teamId:null,profile:{name:'Test',email:'test@example.invalid'},storage:{mode:'local'},taskStores:[],codeStores:[],defaults:{},preferences:{},mcpNames:{'jira-sigma-alias':'rk-jira-2'}}));
    assert.equal(service(survey(tmp,{clientFile:CLIENT,listFile:'mcp-list.txt'}),'jira-sigma-alias').decision,'привязка сохранена');
@@ -280,10 +305,16 @@ try{
   assert.ok(broken.settingsNote&&/не читается/.test(broken.settingsNote),'сверка молчит о неразобранном файле проектных настроек');
   assert.equal(service(broken,'jira-sigma-alias').verified,false,'вердикт назван подтверждённым без эталона сверки');
   const plain=execFileSync('node',[ACCESS,'--client',CLIENT],{cwd:tmp,encoding:'utf8'});
-  assert.ok(/Файл проектных настроек не читается/.test(plain),'обычный вывод survey потерял отметку о файле настроек: '+plain);
+  assert.ok(/Файл настроек копии не читается/.test(plain),'обычный вывод survey потерял отметку о файле настроек: '+plain);
   const status=execFileSync('node',[ACCESS,'status','--client',CLIENT],{cwd:tmp,encoding:'utf8'});
-  assert.ok(/Файл проектных настроек не читается/.test(status),'режим status потерял отметку о файле настроек: '+status);
+  assert.ok(/Файл настроек копии не читается/.test(status),'режим status потерял отметку о файле настроек: '+status);
   assert.ok(/"settingsNote"/.test(execFileSync('node',[ACCESS,'status','--json','--client',CLIENT],{cwd:tmp,encoding:'utf8'})),'--json status потерял отметку о файле настроек');
+  // Отсутствующий файл — та же ситуация: секции поставки приходят вместе с копией, и их отсутствие
+  // означает повреждённую копию, а не отказ от серверов поставки.
+  fs.rmSync(path.join(tmp,'.gigacode/settings.json'),{force:true});
+  const absent=survey(tmp,{clientFile:CLIENT});
+  assert.ok(absent.settingsNote&&/не читается/.test(absent.settingsNote),'сверка молчит об отсутствующем файле настроек копии');
+  write('.gigacode/settings.json','{}');
   // Строки вывода клиента, которые разбор не признал сервером: их счётчик жил только в --json.
   sections({'rk-jira':{httpUrl:'https://api.example.invalid/jira/mcp'},'rk-bitbucket':{args:['.gigacode/mcp/bitbucket-mcp/dist/index.js']},'rk-email':{args:['.gigacode/mcp/mcp-email/dist/index.js']}});
   write('mcp-list.txt',['✓ rk-jira: https://api.example.invalid/jira/mcp (http) - Connected','мусор без имени'].join('\n'));
@@ -314,5 +345,84 @@ try{
   const parsed=mcpList.parse(`✓ rk-jira: https://ou:${MARKER}@api.example.invalid/jira/mcp?token=${MARKER} (http) - Connected`);
   assert.equal(parsed.servers[0].url,'https://api.example.invalid/jira/mcp');
   assert.ok(!JSON.stringify(parsed).includes(MARKER),'сохранённая строка клиента содержит значение из адреса');
+ });
+
+ // Личные серверы объявлены в файле настроек клиента, и у локальной секции поставки своего адреса
+ // нет: без этого файла сверка видит только имена копии.
+ check('MCP-016: a server declared only in the client settings file takes part in matching',()=>{
+  sections({'rk-bitbucket':{command:'node',args:['.gigacode/mcp/bitbucket-mcp/dist/index.js'],env:{BITBUCKET_URL:'https://bitbucket.example.invalid'}},'rk-email':{args:['.gigacode/mcp/mcp-email/dist/index.js']}});
+  clientSettings({'my-bitbucket':{command:'node',args:['C:/Work/personal/bitbucket-mcp/dist/index.js'],env:{BITBUCKET_URL:'https://bitbucket.example.invalid'}}});
+  const result=survey(tmp,{clientFile:CLIENT});
+  const bitbucket=service(result,'bitbucket-ci-alias');
+  assert.deepEqual(bitbucket.candidates.map(item=>item.server),['my-bitbucket']);
+  assert.equal(bitbucket.candidates[0].level,'файл клиента');
+  assert.equal(bitbucket.decision,'автопривязка');
+  assert.equal(bitbucket.target,'my-bitbucket');
+  assert.deepEqual(service(result,'mail-alias').candidates,[],'сервер без точки доступа подставлен дублем');
+ });
+
+ // Недоступный источник сведений — не «дублей нет»: сравнивать было не с чем, и прежнюю привязку
+ // нельзя назвать битой только потому, что имя прочесть не удалось.
+ check('MCP-017: an unreadable source skips matching openly and keeps a saved binding unjudged',()=>{
+  const ACCESS=path.join(__dirname,'..','..','tools','lib','config','access.js');
+  sections({'rk-jira':{httpUrl:'https://api.example.invalid/jira/mcp'},'rk-bitbucket':{args:['.gigacode/mcp/bitbucket-mcp/dist/index.js']},'rk-email':{args:['.gigacode/mcp/mcp-email/dist/index.js']}});
+  write('config/my/config.json',JSON.stringify({schemaVersion:2,teamId:null,profile:{name:'Test',email:'test@example.invalid'},storage:{mode:'local'},taskStores:[],codeStores:[],defaults:{},preferences:{},mcpNames:{'meta-alias':'meta'}}));
+  try{
+   clientSettings({meta:{url:'https://mapp.sberbank.ru/api/edge/mcps/virtual-mcps/119/mcp'}});
+   const known=survey(tmp,{clientFile:CLIENT});
+   assert.equal(service(known,'meta-alias').decision,'привязка сохранена');
+   assert.equal(service(known,'meta-alias').bindingKnown,true,'имя из файла настроек клиента осталось неизвестным машине');
+   assert.equal(service(known,'meta-alias').declared,true);
+   assert.ok(!known.clientNote&&!known.settingsNote&&!known.approvalsNote,'сверка пожаловалась на читаные файлы: '+JSON.stringify({c:known.clientNote,s:known.settingsNote,a:known.approvalsNote}));
+   write(CLIENT,'{ тут не JSON');
+   const blind=survey(tmp,{clientFile:CLIENT});
+   assert.equal(blind.clientSettings.readable,false);
+   assert.equal(blind.matched,false,'сопоставление названо выполненным без файла настроек клиента');
+   assert.ok(blind.services.every(item=>item.decision==='сопоставление пропущено'),'без файла клиента сверка вынесла вердикты: '+JSON.stringify(blind.services.map(item=>[item.service,item.decision])));
+   assert.ok(blind.services.every(item=>!item.verified),'вердикт назван подтверждённым без сведений о серверах машины');
+   assert.match(blind.clientNote,/не читается/);
+   assert.match(blind.clientNote,/сопоставление/);
+   const plain=execFileSync('node',[ACCESS,'--client',CLIENT],{cwd:tmp,encoding:'utf8'});
+   assert.match(plain,/Файл настроек клиента не читается/);
+   assert.doesNotMatch(plain,/Привязки ведут на неизвестное машине имя/,'прежняя привязка обвинена из-за недоступного файла: '+plain);
+   assert.match(plain,/имя не объявлено/,'привязка из mcpNames выдана известное машине подключение: '+plain);
+   assert.match(execFileSync('node',[ACCESS,'status','--json','--client',CLIENT],{cwd:tmp,encoding:'utf8'}),/"clientNote"/);
+   // Сохранённый ответ человека дополняет настройки: сопоставление возвращается, а предупреждение остаётся.
+   write('mcp-list.txt','✓ meta: https://mapp.sberbank.ru/api/edge/mcps/virtual-mcps/119/mcp (http) - Connected');
+   const listed=survey(tmp,{clientFile:CLIENT,listFile:'mcp-list.txt'});
+   assert.equal(listed.matched,true,'сохранённый ответ клиента не вернул сопоставление');
+   assert.equal(service(listed,'meta-alias').decision,'привязка сохранена');
+   assert.equal(service(listed,'meta-alias').inSession,true,'поднятие из ответа клиента не дошло до сверки');
+   assert.match(execFileSync('node',[ACCESS,'--client',CLIENT,'--list','mcp-list.txt'],{cwd:tmp,encoding:'utf8'}),/Файл настроек клиента не читается/);
+  }finally{fs.rmSync(path.join(tmp,'config/my/config.json'),{force:true});clientSettings({});}
+ });
+
+ // Исход подтверждения запуска ведёт клиент: сверка читает его файл по пути копии и сама ничего
+ // не подтверждает, а прочесть файл — отдельный исход, не «всё подтверждено».
+ check('MCP-018: the client approval file tells waiting from rejected and never an approval',()=>{
+  const ACCESS=path.join(__dirname,'..','..','tools','lib','config','access.js');
+  sections({'rk-jira':{httpUrl:'https://api.example.invalid/jira/mcp'},'rk-confluence':{httpUrl:'https://api.example.invalid/wiki/mcp'},'rk-bitbucket':{args:['.gigacode/mcp/bitbucket-mcp/dist/index.js']},'rk-email':{args:['.gigacode/mcp/mcp-email/dist/index.js']}});
+  clientSettings({});
+  approvals({'rk-jira':'approved','rk-confluence':'rejected'});
+  const result=survey(tmp,{clientFile:CLIENT});
+  assert.equal(result.approvals.readable,true);
+  assert.equal(service(result,'jira-sigma-alias').approval,'recorded','запись клиента о подтверждении не дошла до сверки');
+  assert.equal(service(result,'confluence-sigma-alias').approval,'rejected');
+  // Клиент спрашивает подтверждение только для секций, объявленных в этой копии.
+  assert.equal(service(result,'onework-alias').approval,'not-gated');
+  const plain=execFileSync('node',[ACCESS,'--client',CLIENT],{cwd:tmp,encoding:'utf8'});
+  const row=(name)=>plain.split('\n').find(line=>line.trim().startsWith(name))||'';
+  assert.match(row('jira-sigma-alias'),/объявлен/,'подтверждённую секцию сверка не назвала поднятой: '+plain);
+  assert.match(row('confluence-sigma-alias'),/отклонён/);
+  assert.match(row('bitbucket-ci-alias'),/ожидает подтверждения/);
+  assert.match(row('onework-alias'),/имя не объявлено/);
+  fs.rmSync(process.env.QWEN_CODE_MCP_APPROVALS_PATH,{force:true});
+  const blind=survey(tmp,{clientFile:CLIENT});
+  assert.equal(blind.approvals.readable,false);
+  assert.match(blind.approvalsNote,/не читается/);
+  assert.ok(blind.services.filter(item=>item.declared).every(item=>item.approval==='unreadable'));
+  assert.equal(service(blind,'onework-alias').approval,'not-gated');
+  assert.match(execFileSync('node',[ACCESS,'--client',CLIENT],{cwd:tmp,encoding:'utf8'}),/Файл подтверждений клиента не читается/);
+  approvals({'rk-jira':'approved','rk-confluence':'rejected'});
  });
 }finally{c.close();}

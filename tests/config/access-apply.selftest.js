@@ -2,6 +2,7 @@
 
 const { execFileSync, spawnSync } = require('node:child_process');
 const { tmp, fs, path, write, assert, check, close, source } = require('../fixture')();
+const { projectKey } = require('../../tools/lib/integrations/client-servers');
 const alias = 'jira-sigma-alias';
 const url = 'https://jira.example.invalid';
 const profile = { schemaVersion: 2, teamId: null, profile: { name: 'Test', email: 'test@example.invalid' },
@@ -12,7 +13,7 @@ const settings = { permissions: { allow: ['read'] }, mcpServers: {
 const mine = 'config/my/config.json';
 const project = '.gigacode/settings.json';
 const read = file => fs.readFileSync(path.join(tmp, file), 'utf8');
-const env = { ...process.env, GIGACODE_HOME: path.join(tmp, 'fictional-profile') };
+const env = { ...process.env, QWEN_CODE_MCP_APPROVALS_PATH: path.join(tmp, 'approvals.json'), GIGACODE_HOME: path.join(tmp, 'fictional-profile') };
 delete env.QWEN_CODE_SESSION_ID;
 delete env.QWEN_CODE_PROMPT_ID;
 function call(...extra) {
@@ -30,8 +31,9 @@ function list(...ready) {
 try {
   execFileSync('git', ['init', '-q', '-b', 'my'], { cwd: tmp });
   write('cli.js', "if(process.argv.slice(2).join(' ')!=='mcp list')process.exit(2);process.stdout.write(require('node:fs').readFileSync('mcp.txt'));");
-  write('fictional-profile/settings.json', JSON.stringify({ mcpServers: Object.fromEntries(
-    ['one', 'two', 'three'].map(name => [name, { env: { JIRA_URL: url, AUX_URL: 'https://' + name + '.invalid' } }])) }));
+  const announced = (...names) => write('fictional-profile/settings.json', JSON.stringify({ mcpServers: Object.fromEntries(
+    names.map(name => [name, { env: { JIRA_URL: url, AUX_URL: 'https://' + name + '.invalid' } }])) }));
+  announced('one', 'two', 'three');
   check('a working default wins even with a single ready alternative; no file changes', () => {
     reset(); list('rk-jira', 'one');
     const before = [read(mine), read(project)];
@@ -87,6 +89,49 @@ try {
       assert.deepEqual([read(mine), read(project)], prior);
     }
   });
+  check('a declared replacement can be saved before startup and approval without claiming a live connection', () => {
+    reset(); announced('one'); list();
+    write('approvals.json', JSON.stringify({ [projectKey(tmp)]: {} }));
+    const result = call();
+    assert.equal(result.approval, 'no-record');
+    assert.equal(result.approvalNeeded, true);
+    assert.equal(result.bindingWritten, 'one');
+    assert.equal(result.server, null);
+    assert.equal(result.evidence, 'client');
+    assert.deepEqual(result.removedSections, ['rk-jira']);
+    assert.match(result.summary, /ещё не подтверждено/);
+    assert.deepEqual(JSON.parse(read(result.backup)).mcpServers, { 'rk-jira': settings.mcpServers['rk-jira'] });
+    assert.equal(call().bindingWritten, null);
+    list('one');
+    assert.equal(call().server, 'one');
+  });
+  check('a saved list overrides the client, but cannot create a binding to a vanished name', () => {
+    reset(); announced('one', 'two', 'three'); list('one');
+    const before = [read(mine), read(project)];
+    const snapshot = (...args) => call('--list', 'mcp.txt', '--cli', 'missing.js', ...args);
+    assert.deepEqual(snapshot().choices, ['one', 'two', 'three']);
+    announced('two');
+    assert.equal(snapshot('--select', 'one').nextAction, 'refresh');
+    assert.deepEqual([read(mine), read(project)], before);
+    const chosen = snapshot('--select', 'two');
+    assert.equal(chosen.bindingWritten, 'two');
+    assert.equal(chosen.server, null);
+    assert.equal(chosen.listSource, 'snapshot');
+  });
+  check('an unavailable explicit interface stops setup and the client launcher takes precedence over PATH', () => {
+    reset(); announced('one'); list('one');
+    const before = [read(mine), read(project)];
+    const failed = call('--cli', 'missing.js');
+    assert.equal(failed.nextAction, 'check-client');
+    assert.equal(failed.listReason, 'entry-missing');
+    assert.deepEqual([read(mine), read(project)], before);
+    const clientEnv = { ...env, QWEN_CODE_CLI: path.join(tmp, 'cli.js') };
+    delete clientEnv.GIGACODE_CLI;
+    const run = execFileSync(process.execPath, [path.join(source, 'tools/kit.js'), 'access', 'apply',
+      '--service', alias], { cwd: tmp, env: clientEnv, encoding: 'utf8' });
+    assert.equal(JSON.parse(run).bindingWritten, 'one');
+  });
+  announced();
   check('a missing client status and an offline inventory never change the configuration', () => {
     reset(); write('mcp.txt', 'status unavailable');
     const before = [read(mine), read(project)];
@@ -100,6 +145,7 @@ try {
     assert.deepEqual(result.choices, []);
     assert.deepEqual([read(mine), read(project)], before);
   });
+  announced('one', 'two', 'three');
   check('only live choices are offered and a formerly ready choice cannot be applied', () => {
     reset(); list('one', 'two');
     const before = [read(mine), read(project)];

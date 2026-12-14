@@ -1,6 +1,18 @@
 'use strict';
 const ctx=require('../fixture')({copy:false,prefix:'pk MCP пробелы '}),{tmp,write,assert,check}=ctx;
 const {check:inspect}=require('../../tools/lib/integrations/local-mcp-check');
+const {projectKey}=require('../../tools/lib/integrations/client-servers');
+// Записи о подтверждении запуска клиент держит в своём файле по пути копии, и проверка читает его
+// той же переменной, что и клиент: иначе исход зависел бы от настроек машины, запустившей прогон.
+process.env.QWEN_CODE_MCP_APPROVALS_PATH=ctx.path.join(tmp,'.gigacode','tmp','approvals.json');
+// Проверка спрашивает у клиента поднятые серверы и имена заведённых ключей живым вызовом, поэтому
+// прогон задаёт свой интерфейс: сначала несуществующий — это различимый отказ «клиент не ответил»,
+// заготовленный отвечает ниже, отдельным сценарием.
+write('client-cli.js','const fs=require("node:fs");process.stdout.write(fs.readFileSync(process.argv.includes("list-secrets")?"client-keys.txt":"client-lift.txt","utf8"));');
+process.env.GIGACODE_CLI=ctx.path.join(tmp,'client-missing-cli.js');
+const approve=(...names)=>write('.gigacode/tmp/approvals.json',
+ JSON.stringify({[projectKey(tmp)]:Object.fromEntries(names.map(name=>[name,{hash:'fixture',status:'approved'}]))}));
+approve('rk-bitbucket','rk-email','rk-jira','rk-onework','alternate');
 (async()=>{try{
  const servers=Object.fromEntries(['rk-bitbucket','rk-email'].map((name,i)=>[name,{command:'node',args:[`.\\.gigacode\\mcp\\server-${i}\\dist\\index.js`],env:{PASSWORD:'DO_NOT_FORWARD'}}]));
  write('.gigacode/settings.json',JSON.stringify({mcpServers:servers}));
@@ -52,18 +64,70 @@ const {check:inspect}=require('../../tools/lib/integrations/local-mcp-check');
  result=await inspect(tmp);
  check('completed files are reported without pretending that access is ready',()=>{
   assert.equal(result.status,'completed',JSON.stringify(result));
-  assert.ok(!result.lifted&&!result.secrets);
+  assert.ok(!result.lifted);
+  // Имена ключей объявляет сама копия ссылками $secret:, а заведены ли значения — не проверялось.
+  assert.equal(result.secrets.valuesChecked,false,'проверка объявила заведённость значений без проверки');
+  assert.deepEqual(result.secrets.names,['rk-jira/x-jira-token','rk-onework/Authorization']);
+  assert.equal(result.secrets.declared,2);
   assert.match(result.hints.join(' '),/--list <файл>/);
   assert.match(result.hints.join(' '),/--secrets <файл>/);
   assert.equal(result.dataAccess,'not-checked');
   assert.ok(result.servers.every(server=>server.clientState==='not-checked'));
   assert.doesNotMatch(result.hints.join(' '),/mcp-approval\.md/);
+  // Подтверждение спрашивается только у секций этой копии: для всех четырёх есть запись по пути копии.
+  assert.equal(result.servers.filter(server=>server.approval==='recorded').length,4);
  });
+ // Что делает недоступный файл подтверждений и чего он не позволяет утверждать.
+ write('.gigacode/tmp/approvals.json','{ тут не JSON');
+ result=await inspect(tmp);
+ check('an unreadable approvals file is named instead of reporting everything approved',()=>{
+  assert.equal(result.status,'completed',JSON.stringify(result));
+  assert.equal(result.approvals.readable,false);
+  assert.ok(result.servers.every(server=>server.approval==='unreadable'));
+  assert.equal(result.counts.awaitingApproval,0,'отсутствие записей не выдано за ожидающие подтверждения');
+  assert.match(result.hints.join(' '),/Файл подтверждений клиента не читается/);
+ });
+ // Запись другой копии не подтверждает эту: ключом служит путь копии.
+ write('.gigacode/tmp/approvals.json',JSON.stringify({[projectKey(tmp)+ctx.path.sep+'чужая-копия']:
+  {'rk-jira':{hash:'fixture',status:'approved'}}}));
+ result=await inspect(tmp);
+ check('records of another copy leave this copy waiting',()=>{
+  assert.equal(result.approvals.readable,true);
+  assert.equal(result.servers.find(server=>server.name==='rk-jira').approval,'no-record',
+   'запись чужой копии подтвердила эту');
+  assert.equal(result.counts.awaitingApproval,4);
+  assert.match(result.hints.join(' '),/Клиент не подтверждал запуск проектных серверов:.*rk-jira/);
+ });
+ write('.gigacode/tmp/approvals.json',JSON.stringify({[projectKey(tmp)]:{'rk-jira':{hash:'fixture',status:'rejected'}}}));
+ result=await inspect(tmp);
+ check('a rejected server is named as the owner decision it is',()=>{
+  assert.equal(result.servers.find(server=>server.name==='rk-jira').approval,'rejected');
+  assert.match(result.hints.join(' '),/Запуск этих серверов отклонён в клиенте: rk-jira/);
+ });
+ approve('rk-bitbucket','rk-email','rk-jira','rk-onework','alternate');
  write('pending.txt','● rk-jira: https://jira.invalid/mcp (http) - Pending approval');
  result=await inspect(tmp,{listFile:'pending.txt'});
  check('only a pending project server needs client approval',()=>{
   assert.equal(result.servers.find(server=>server.name==='rk-jira').clientState,'pending-approval');
   assert.match(result.hints.find(hint=>hint.includes('mcp-approval.md')),/rk-jira/);
+ });
+ // Живой ответ клиента разбирается тем же разбором, что и сохранённый снимок: прогон поднимает свой
+ // интерфейс, а не настоящий клиент машины.
+ write('client-lift.txt',['✓ rk-jira: https://jira.invalid/mcp (http) - connected','✗ rk-bitbucket: node .gigacode/mcp/server-0/dist/index.js (stdio) - failed'].join('\n'));
+ write('client-keys.txt','rk-jira/x-jira-token\nmcp-email/PASSWORD\n');
+ process.env.GIGACODE_CLI=ctx.path.join(tmp,'client-cli.js');
+ result=await inspect(tmp);
+ process.env.GIGACODE_CLI=ctx.path.join(tmp,'client-missing-cli.js');
+ check('a live client answer names lifted servers and compares key names without a saved file',()=>{
+  assert.equal(result.lifted.file,'живой ответ клиента');
+  assert.equal(result.counts.lifted,1);
+  assert.deepEqual(result.lifted.notReady,['rk-bitbucket','rk-email','rk-onework']);
+  assert.match(result.hints.join(' '),/из живого ответа клиента/);
+  assert.equal(result.secrets.source,'живой ответ клиента');
+  assert.equal(result.secrets.valuesChecked,true);
+  assert.deepEqual(result.secrets.found,['rk-jira/x-jira-token']);
+  assert.deepEqual(result.secrets.missing,['rk-onework/Authorization']);
+  assert.ok(!JSON.stringify(result).includes('mcp-email/PASSWORD'),'ключ человека попал в отчёт проверки');
  });
  const catalog=JSON.parse(ctx.fs.readFileSync(ctx.path.join(ctx.source,'config/master/config.json'),'utf8'));
  const settings=Object.fromEntries(Object.values(catalog.mcpServersAlias).map(({defaultServer})=>[defaultServer,{httpUrl:'https://demo.invalid/'+defaultServer}]));

@@ -64,13 +64,16 @@ function survey(cwd,{listFile=null,liveList=null,service:scope=null,plan:process
   const inSession=lifted.get(server)?.state==='ready';
   const approval=client.approvalOf(server,settings.servers.has(server));
   const usable=init||savedList||!ready.length?declared:ready;
-  const boundCandidate=bound&&usable.find(item=>item.server===bound.server);
+  // При повторной очистке сохранённая привязка сама по себе не подтверждает запуск.
+  const canReplaceDefault=item=>item.inSession||lifted.get(fallback)?.state!=='ready';
+  const boundCandidate=bound&&usable.find(item=>item.server===bound.server&&canReplaceDefault(item));
   const state=lifted.get(server)?.state;
   let decision='нет дубля';
   if(!matched)decision='сопоставление пропущено';
   else if(!personal)decision=bound&&bindingKnown?'привязка сохранена':usable.length?'найдено совпадение':'нет дубля';
   else if(init&&bound)decision=bindingKnown?'привязка сохранена':'привязка ведёт на неизвестное имя';
-  else if(init&&usable.length)decision=usable.length===1?'автопривязка':'вопрос человеку';
+  else if(init&&usable.length>1)decision='вопрос человеку';
+  else if(init&&usable.length===1)decision=canReplaceDefault(usable[0])?'автопривязка':'оставить сервер поставки';
   else if(liveList&&inSession)decision=bound?'привязка сохранена':'оставить сервер поставки';
   else if(liveList&&lifted.has(server)&&!state)decision='проверить статус клиента';
   else if(liveList&&state==='pending-approval'&&!ready.length)decision='ожидает подтверждения';

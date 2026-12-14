@@ -65,9 +65,43 @@ try {
     assert.deepEqual(again.removedSections, []);
     assert.deepEqual([read(mine), read(project)], before);
   });
-  check('init binds a unique personal server before startup without inheriting the default status', () => {
+  check('init keeps a working default until the personal server is ready', () => {
     initClient({ one: { httpUrl: url } });
-    for (const output of ['✓ rk-jira: Connected\n✗ one: Disconnected', '● rk-jira: Pending approval', '']) {
+    for (const output of ['✓ rk-jira: Connected\n✗ one: Disconnected', '✓ rk-jira: Connected']) {
+      reset();
+      write('mcp.txt', output);
+      write('calls.txt', '');
+      const before = [read(mine), read(project)];
+      const result = init();
+      assert.equal(read('calls.txt'), 'mcp list\n');
+      assert.equal(result.nextAction, 'finish-setup');
+      assert.deepEqual(result.bindingsWritten, {});
+      assert.deepEqual(result.removedSections, []);
+      assert.equal(result.backup, undefined);
+      const jira = result.services.find(item => item.service === alias);
+      assert.equal(jira.server, 'rk-jira');
+      assert.equal(jira.inSession, true);
+      assert.deepEqual([read(mine), read(project)], before);
+    }
+    list('rk-jira', 'one');
+    const retry = init();
+    assert.deepEqual(retry.bindingsWritten, { [alias]: 'one' });
+    assert.deepEqual(retry.removedSections, ['rk-jira']);
+  });
+  check('init preserves an existing binding and defers cleanup while only the default is ready', () => {
+    initClient({ one: { httpUrl: url } });
+    reset({ [alias]: 'one' });
+    list('rk-jira');
+    const before = [read(mine), read(project)];
+    assert.deepEqual(init().removedSections, []);
+    assert.deepEqual([read(mine), read(project)], before);
+    list('rk-jira', 'one');
+    assert.deepEqual(init().removedSections, ['rk-jira']);
+    assert.equal(read(mine), before[0]);
+  });
+  check('init binds a unique personal server before startup when the default is not ready', () => {
+    initClient({ one: { httpUrl: url } });
+    for (const output of ['✗ rk-jira: Disconnected\n✗ one: Disconnected', '● rk-jira: Pending approval', '']) {
       reset();
       write('mcp.txt', output);
       write('calls.txt', '');
@@ -132,6 +166,22 @@ try {
     assert.equal(call().bindingWritten, null);
     list('one');
     assert.equal(call().server, 'one');
+  });
+  check('service keeps a working default until the bound personal server is ready', () => {
+    reset({ [alias]: 'one' }); announced('one'); list('rk-jira');
+    const before = [read(mine), read(project)];
+    const result = call();
+    assert.deepEqual(result.removedSections, []);
+    assert.equal(result.backup, undefined);
+    assert.equal(result.configuredServer, 'one');
+    assert.equal(result.server, null);
+    assert.deepEqual([read(mine), read(project)], before);
+    list('rk-jira', 'one');
+    const retry = call();
+    assert.equal(retry.server, 'one');
+    assert.deepEqual(retry.removedSections, ['rk-jira']);
+    assert.deepEqual(JSON.parse(read(retry.backup)).mcpServers, { 'rk-jira': settings.mcpServers['rk-jira'] });
+    assert.equal(read(mine), before[0]);
   });
   check('a saved list overrides the client, but cannot create a binding to a vanished name', () => {
     reset(); announced('one', 'two', 'three'); list('one');

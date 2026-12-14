@@ -4,6 +4,11 @@ const { execFileSync } = require('node:child_process');
 const { fs, path, tmp, source, check, assert, write, close } = require('../fixture')({ copy: false });
 const sender = path.join(tmp, 'sender'), receiver = path.join(tmp, 'receiver');
 const route = 'processes/my-review/PROCESS.md', topic = 'context/my/review/CONTEXT.md';
+const rules = 'processes/my-review/rules/';
+const script = rules + 'branches.js', resource = 'actions/my-check/templates/Мой пример.md';
+const forbidden = ['.env', '.envrc', '.ENV.test', 'outputs/sample.txt', '.History/log', 'worktrees/test',
+  '.run/state.json', '.runs/old', '.gigacode/settings.json', 'config/my/config.json'].map(name => rules + name);
+forbidden.push('actions/my-check/outputs/log', 'context/my/review/.env.local');
 const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8' });
 const kit = (cwd, ...args) => JSON.parse(execFileSync(process.execPath, [path.join(source, 'tools/kit.js'), ...args],
   { cwd, encoding: 'utf8', stdio: 'pipe', env: { ...process.env,
@@ -23,26 +28,104 @@ try {
     git(cwd, 'config', 'commit.gpgSign', 'false');
   }
   write('sender/config/master/config.json', fs.readFileSync(path.join(source, 'config/master/config.json')));
-  write('sender/' + route, '---\nname: my-review\ntitle: Проверка\nentry: end\n---\n## Шаги\n### end\n');
+  write('sender/' + route, '---\nname: my-review\ntitle: Проверка\nentry: end\nbranchRule: rules/branches.js\nrequires:\n  actions: [my-check]\n---\n## Шаги\n### end\n');
   write('sender/' + topic, 'От автора\n');
-  git(sender, 'add', '--', 'config', 'context', 'processes');
-  git(sender, 'update-index', '--chmod=+x', '--', topic);
+  for (const file of [script, resource]) {
+    write('sender/' + file, 'same\n');
+    write('receiver/' + file, 'same\n');
+  }
+  for (const file of forbidden) write('sender/' + file, 'private\n');
+  git(sender, 'add', '-f', '--', 'config', 'context', 'processes', 'actions');
+  git(sender, 'update-index', '--chmod=+x', '--', topic, script, resource);
   git(sender, 'commit', '-qm', 'sender');
   write('receiver/keep.txt', 'base\n');
   write('receiver/' + topic, 'Местная версия\n');
-  git(receiver, 'add', '--', 'keep.txt', 'context');
+  git(receiver, 'add', '--', 'keep.txt', 'context', 'actions', 'processes');
+  git(receiver, 'update-index', '--chmod=+x', '--', resource);
   git(receiver, 'commit', '-qm', 'receiver');
   write('receiver/keep.txt', 'staged\n');
   git(receiver, 'add', '--', 'keep.txt');
   write('receiver/' + topic, 'Личная правка\n');
   const before = work(receiver);
+  const allowed = [route, topic, script, resource].sort();
+  check('share-plan filters tracked private paths even inside rules, actions and context', () => {
+    const plan = kit(sender, 'share-plan', '--process', 'my-review');
+    assert.deepEqual(plan.files.map(row => row.path).sort(), allowed);
+    assert.deepEqual(plan.excluded.map(row => row.path).sort(), forbidden.slice().sort());
+    assert.equal(plan.files.find(row => row.path === script).mode, '100755');
+    assert.equal(plan.ready, true);
+  });
   const { archive } = kit(sender, 'share-pack', '--process', 'my-review', '--output', tmp);
+  const unpacked = path.join(tmp, 'unpacked');
+  fs.mkdirSync(unpacked);
+  const entries = require('../../tools/lib/core/unzip').unpack(archive, unpacked);
+  const standalone = path.join(unpacked, 'my-share-my-review.bundle');
+  check('a valid transfer with an additional private ZIP entry is rejected before creating a branch', () => {
+    const invalid = path.join(tmp, 'extra.zip');
+    require('../../tools/lib/core/zip').archive(invalid, [
+      ...entries.map(name => ({ name, file: path.join(unpacked, name) })),
+      { name: rules + '.env', file: path.join(sender, forbidden[0]) }
+    ]);
+    assert.throws(() => kit(receiver, 'share-apply', invalid), /состав архива/);
+    assert.equal(git(receiver, 'for-each-ref', '--format=%(refname)', 'refs/heads/'), 'refs/heads/my\n');
+    assert.deepEqual(work(receiver), before);
+  });
+  check('a mode change staged only in the recipient index is reported without touching the index', () => {
+    const cwd = path.join(tmp, 'staged-mode');
+    git(tmp, 'clone', '-q', '--no-local', receiver, cwd);
+    git(cwd, 'config', 'core.filemode', 'false');
+    git(cwd, 'update-index', '--chmod=-x', '--', resource);
+    const index = path.join(cwd, '.git/index'), bytes = fs.readFileSync(index);
+    const result = kit(cwd, 'share-apply', archive);
+    const conflict = result.conflicts.find(row => row.path === resource);
+    assert.match(conflict.reason, /100644.*100755/);
+    assert.deepEqual(fs.readFileSync(index), bytes);
+    assert.equal(git(cwd, 'branch', '--show-current').trim(), 'my');
+  });
+  if (process.platform !== 'win32') check('a standalone bundle reports an unstaged executable bit only when Git tracks it', () => {
+    for (const track of [false, true]) {
+      const cwd = path.join(tmp, 'mode-' + track);
+      write('mode-' + track + '/' + resource, 'same\n');
+      git(cwd, 'init', '-q', '-b', 'my');
+      git(cwd, 'config', 'core.filemode', String(track));
+      git(cwd, 'config', 'core.autocrlf', 'false');
+      git(cwd, 'add', '--', resource);
+      git(cwd, 'update-index', '--chmod=+x', '--', resource);
+      git(cwd, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgSign=false', 'commit', '-qm', 'mode');
+      fs.chmodSync(path.join(cwd, resource), 0o644);
+      const initial = work(cwd);
+      const result = kit(cwd, 'share-apply', standalone);
+      assert.deepEqual(result.conflicts.map(row => row.path), track ? [resource] : []);
+      assert.deepEqual(work(cwd), initial);
+    }
+  });
+  check('a valid foreign bundle with matching hashes cannot introduce a private file', () => {
+    const cwd = path.join(tmp, 'foreign'), branch = 'share/my-review', bundle = 'my-share-my-review.bundle';
+    const digest = data => require('node:crypto').createHash('sha256').update(data).digest('hex');
+    const privateFile = 'processes/my-review/config/my.json';
+    write('foreign/' + privateFile, '{}');
+    write('foreign/' + route, fs.readFileSync(path.join(sender, route), 'utf8'));
+    git(cwd, 'init', '-q', '-b', branch);
+    git(cwd, 'config', 'core.autocrlf', 'false');
+    git(cwd, 'add', '-f', '--', 'processes');
+    git(cwd, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgSign=false', 'commit', '-qm', 'foreign');
+    git(cwd, 'bundle', 'create', '-q', bundle, branch);
+    const head = git(cwd, 'rev-parse', 'HEAD').trim();
+    const manifest = { schemaVersion: 1, kind: 'rockit-share', processes: ['my-review'], head, base: head,
+      branch, bundle, bundleSha256: digest(fs.readFileSync(path.join(cwd, bundle))),
+      files: { [route]: digest(fs.readFileSync(path.join(cwd, route))) } };
+    for (const file of [privateFile, rules + '.env', rules + 'OUTPUTS\\sample.txt', rules + 'outputs. /log',
+      rules + '../../other/file', rules + '.git/config', 'processes/my-review/CONFIG/TEAM.JSON']) {
+      write('foreign/my-share-my-review.json', JSON.stringify({ ...manifest, files: { ...manifest.files, [file]: digest('{}') } }));
+      assert.throws(() => kit(receiver, 'share-apply', path.join(cwd, bundle)), /вне личного слоя/);
+    }
+    assert.equal(git(receiver, 'for-each-ref', '--format=%(refname)', 'refs/heads/'), 'refs/heads/my\n');
+    assert.deepEqual(work(receiver), before);
+  });
   check('a mismatched file hash leaves no receiving branch or temporary ref', () => {
-    const unpacked = path.join(tmp, 'unpacked');
-    fs.mkdirSync(unpacked);
-    require('../../tools/lib/core/unzip').unpack(archive, unpacked);
     const file = path.join(unpacked, 'my-share-my-review.json');
     const manifest = JSON.parse(fs.readFileSync(file, 'utf8'));
+    assert.deepEqual(Object.keys(manifest.files).sort(), allowed);
     manifest.files[route] = '0'.repeat(64);
     fs.writeFileSync(file, JSON.stringify(manifest));
     assert.throws(() => kit(receiver, 'share-apply', path.join(unpacked, manifest.bundle)), /не совпадает с манифестом/);
@@ -51,8 +134,9 @@ try {
   });
   check('share-apply takes new and conflicting files from the bundle over the recipient HEAD', () => {
     const result = kit(receiver, 'share-apply', archive);
-    assert.deepEqual(result.conflicts.map(row => row.path), [topic]);
-    assert.deepEqual(result.files.sort(), [topic, route]);
+    assert.deepEqual(result.conflicts.map(row => row.path).sort(), [topic, script].sort());
+    assert.match(result.conflicts.find(row => row.path === script).reason, /100644.*100755/);
+    assert.deepEqual(result.files.sort(), allowed);
     for (const file of result.files) {
       assert.equal(git(receiver, 'ls-tree', result.branch, '--', file), git(sender, 'ls-tree', 'HEAD', '--', file));
     }

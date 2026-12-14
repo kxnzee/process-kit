@@ -8,6 +8,7 @@ const { inside } = require('../core/safe-path');
 const { atomic, lock } = require('../runtime/run-storage');
 const { SETTINGS_FILE } = require('./gigacode-settings');
 const { loadConfig } = require('./config');
+const { workspaceRoot, currentBranch, GitReadError } = require('../git/read');
 const mcpList = require('../integrations/mcp-list');
 
 function currentList(cwd, cli) {
@@ -44,14 +45,43 @@ function choicePrompt(cwd, item, system) {
   return { summary: `Доступно несколько подключений к ${system}. По настройкам не видно, какое вам подходит. ${question}` };
 }
 
-async function apply(cwd, { service, select, cli }, survey) {
-  const result = { service, dataAccess: 'not-checked', bindingWritten: null, removedSections: [], choices: [] };
-  const branch = () => execFileSync('git', ['symbolic-ref', '--short', 'HEAD'],
-    { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
-  if (branch() !== 'my') throw new Error('Настройка подключений выполняется в личной ветке my');
+class SetupError extends Error {
+  constructor(issue, message) {
+    super(message);
+    this.issue = issue;
+  }
+}
+
+async function apply(cwd, options, survey) {
+  const result = { service: options.service, dataAccess: 'not-checked', bindingWritten: null, removedSections: [], choices: [] };
+  try {
+    return await configure(workspaceRoot(cwd), options, survey, result);
+  } catch (error) {
+    // Возвращаем фактические записи даже при сбое между привязкой и очисткой.
+    // Не выдаём промежуточный finish-setup или текст системной ошибки за итог.
+    const known = error instanceof GitReadError || error instanceof SetupError;
+    const reason = known ? error.issue : error instanceof SyntaxError ? 'invalid-json' :
+      ['EACCES', 'EPERM'].includes(error.code) ? 'access-denied' : 'setup-failed';
+    return {
+      ok: false, nextAction: 'check-setup', reason, operation: error instanceof GitReadError ? error.operation : 'access-apply',
+      service: result.service, dataAccess: result.dataAccess, server: null, choices: [],
+      bindingWritten: result.bindingWritten, bindingFile: result.bindingFile,
+      removedSections: result.removedSections, backup: result.backup,
+      summary: known ? error.message : 'Не удалось завершить настройку подключения.'
+    };
+  }
+}
+
+async function configure(cwd, { service, select, cli }, survey, result) {
+  if (currentBranch(cwd) !== 'my') throw new SetupError('outside-personal', 'Сейчас открыта другая копия. Личные подключения можно настроить только в своей копии.');
   const personal = inside(cwd, 'config/my/config.json');
-  if (!fs.existsSync(personal)) throw new Error('Сначала завершите настройку личного профиля');
-  const release = lock(path.dirname(personal), true, '.access.lock');
+  if (!fs.existsSync(personal)) throw new SetupError('personal-config-missing', 'Настройка личного профиля не завершена.');
+  let release;
+  try { release = lock(path.dirname(personal), true, '.access.lock'); }
+  catch (error) {
+    if (error.code === 'EBUSY') throw new SetupError('setup-busy', 'Настройка подключений уже выполняется.');
+    throw error;
+  }
   try {
     const inputs = ['config/master/config.json', 'config/team/config.json', 'config/my/config.json', SETTINGS_FILE];
     const read = name => {
@@ -60,27 +90,26 @@ async function apply(cwd, { service, select, cli }, survey) {
     };
     const texts = new Map(inputs.map(name => [name, read(name)]));
     function unchanged() {
-      if (branch() !== 'my' || inputs.some(name => texts.get(name) !== read(name))) {
-        throw new Error('Настройки изменились во время сверки. Повторите access apply');
+      if (currentBranch(cwd) !== 'my' || inputs.some(name => texts.get(name) !== read(name))) {
+        throw new SetupError('settings-changed', 'Настройки изменились во время сверки.');
       }
     }
     const liveList = currentList(cwd, cli);
     if (!liveList) return { ...result, server: null, nextAction: 'check-client', decision: 'проверить статус клиента' };
-    const inspect = () => survey(cwd, { liveList, service });
+    const inspect = () => survey(cwd, { liveList, service }, 'my');
     const inventory = inspect();
     const item = inventory.services.find(row => row.service === service);
-    if (!item) throw new Error('Алиас отсутствует в справочнике');
+    if (!item) throw new SetupError('unknown-service', 'Системы нет в справочнике подключений.');
     const system = item.displayName && item.displayName !== item.service ? `«${item.displayName}»` : 'системе';
     require('./access-edits').remember(cwd, item);
     result.decision = item.decision;
     result.configuredServer = item.server;
     result.server = item.inSession ? item.server : null;
-    // Без адресов из профиля нельзя доказать, что кандидат для автопривязки единственный.
-    const needsProfile = item.decision === 'проверить подключение' || item.decision === 'автопривязка';
-    if (needsProfile && item.reference && !inventory.clientSettings.readable &&
-        liveList.servers.some(row => row.state === 'ready' && !row.url && !item.candidates.some(candidate => candidate.server === row.name))) {
-      return { ...result, decision: 'проверить профиль клиента', nextAction: 'check-profile',
-        clientSettings: inventory.clientSettings, summary: 'Не удалось прочитать профиль клиента и сопоставить работающие подключения.' };
+    if (item.unresolvedServers.length) {
+      return { ...result, nextAction: 'check-profile',
+        diagnostic: { profileReadable: inventory.clientSettings.readable,
+          matchingServers: item.choices, unresolvedServers: item.unresolvedServers },
+        clientSettings: inventory.clientSettings, summary: 'Недостаточно данных, чтобы однозначно определить подключение.' };
     }
     if (item.decision === 'ожидает подтверждения') {
       return { ...result, nextAction: 'request-approval', approvalNeeded: true, diagnostic: { server: item.server, serverState: 'pending-approval' },
@@ -106,7 +135,7 @@ async function apply(cwd, { service, select, cli }, survey) {
     const choosing = item.decision === 'вопрос человеку' || item.decision === 'перепривязка: подтвердить замену';
     if (choosing) result.choices = item.choices;
     // Ответ человека получает агент. Здесь проверяем допустимость --select даже без журнала.
-    // ADR-0001: docs/adr/0001-access-apply-selection.md
+    // ADR-0008: docs/adr/0008-responsibility-boundaries.md#выбор-подключения
     if (select && !(choosing && item.choices.includes(select)) &&
         select !== item.target && !(item.inSession && item.server === select)) {
       return { ...result, decision: 'выбор устарел', nextAction: 'refresh' };
@@ -151,11 +180,11 @@ async function apply(cwd, { service, select, cli }, survey) {
     const backupFile = inside(cwd, backup);
     fs.mkdirSync(path.dirname(backupFile), { recursive: true, mode: 0o700 });
     atomic(backupFile, { mcpServers: { [section]: settings.mcpServers[section] } });
+    result.backup = backup;
     delete settings.mcpServers[section];
     unchanged();
     atomic(inside(cwd, SETTINGS_FILE), settings);
     result.removedSections.push(section);
-    result.backup = backup;
     if (!result.bindingWritten) result.summary = `Прежнее подключение к ${system} сохранено.`;
     return result;
   } finally { release(); }

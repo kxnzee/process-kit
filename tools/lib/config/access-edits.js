@@ -2,14 +2,13 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
-const { execFileSync } = require('node:child_process');
+const { readGit } = require('../git/read');
 const { isDeepStrictEqual } = require('node:util');
 const { atomic, hash } = require('../runtime/run-storage');
 const { currentTurn, sameTurn } = require('../integrations/gigacode-turn');
 
-function stateFile(cwd, session) {
-  const dir = execFileSync('git', ['rev-parse', '--absolute-git-dir'],
-    { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+function stateFile(cwd, session, hook = false) {
+  const dir = readGit(cwd, ['rev-parse', '--absolute-git-dir'], { hook, required: true, operation: 'locate-edit-protection' });
   return path.join(dir, 'rockit-access-' + hash(session) + '.json');
 }
 
@@ -73,7 +72,7 @@ function editDenial(event) {
   const key = personal ? 'mcpNames' : 'mcpServers';
   if (!permissionsChanged && isDeepStrictEqual(before?.[key], after?.[key])) return false;
   let file;
-  try { file = stateFile(cwd, event.session_id); } catch { return false; }
+  try { file = stateFile(cwd, event.session_id, true); } catch (error) { return error.message; }
   let state;
   try { state = readState(file, validAccess); } catch (error) { return error.message; }
   if (state === INVALID) return 'Повреждена запись защиты подключений. Повторите сверку через access apply.';

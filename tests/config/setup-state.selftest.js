@@ -262,6 +262,27 @@ try{
   }
   assert.equal(inspect(tmp).personalReady,true);
  });
+ check('a timeout resolving a local repository is unknown, not a request to change push settings',()=>{
+  const working=fs.readFileSync(myFile,'utf8'),profile=JSON.parse(working);
+  const local=path.join(tmp,'local-repository');
+  git('init','--bare',local);
+  git('remote','set-url','mine',local);
+  write('config/my/config.json',JSON.stringify({...profile,storage:{mode:'repository',repositoryUrl:local}}));
+  write('git-timeout.cjs',`
+    const cp=require('node:child_process'),run=cp.execFileSync;
+    cp.execFileSync=(command,args,options)=>{
+      if(command==='git'&&args.includes('--git-common-dir'))throw Object.assign(new Error('PRIVATE_LOCAL'),{code:'ETIMEDOUT'});
+      return run(command,args,options);
+    };`);
+  try{
+   assert.equal(inspect(tmp).personalReady,true);
+   const run=spawnSync(process.execPath,['--require',path.join(tmp,'git-timeout.cjs'),'tools/lib/config/setup-state.js'],{cwd:tmp,encoding:'utf8'});
+   assert.equal(run.status,1);
+   assert.deepEqual(JSON.parse(run.stdout).issues,['git-timeout']);
+   assert.equal(JSON.parse(run.stdout).personal.state,'unknown');
+   assert.doesNotMatch(run.stdout+run.stderr,/PRIVATE_LOCAL/);
+  }finally{git('remote','set-url','mine',profile.storage.repositoryUrl);write('config/my/config.json',working);}
+ });
  check('an unreadable committed profile never prompts conversion to local storage',()=>{
   const working=fs.readFileSync(myFile,'utf8');
   write('config/my/config.json','{PRIVATE_INVALID');

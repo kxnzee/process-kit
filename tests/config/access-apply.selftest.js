@@ -122,6 +122,182 @@ try {
       assert.deepEqual(JSON.parse(read(mine)).mcpNames, {});
     } finally { write(file, original); }
   });
+  check('a known unrelated endpoint does not block Jira, but an unknown one still does', () => {
+    const file = 'fictional-profile/settings.json', original = read(file);
+    try {
+      write(file, '{');
+      reset();
+      write('mcp.txt', `✗ rk-jira: Failed\n✓ alternative: ${url} (http) - Connected\n✓ calendar: Connected`);
+      const before = [read(mine), read(project)];
+      const blocked = call('--reply');
+      assert.equal(blocked.nextAction, 'check-profile');
+      assert.deepEqual(blocked.diagnostic, { profileReadable: false, matchingServers: ['alternative'], unresolvedServers: ['calendar'] });
+      assert.equal(blocked.bindingWritten, null);
+      assert.equal(blocked.endTurn, undefined);
+      assert.equal(call('--select', 'alternative').nextAction, 'check-profile');
+      assert.deepEqual([read(mine), read(project)], before);
+      write(project, JSON.stringify({ ...settings, mcpServers: { ...settings.mcpServers,
+        calendar: { env: { CALENDAR_URL: 'https://calendar.example.invalid' } } } }));
+      const result = call();
+      assert.equal(result.nextAction, 'finish-setup');
+      assert.equal(result.bindingWritten, 'alternative');
+      assert.deepEqual(result.removedSections, ['rk-jira']);
+      assert.ok(JSON.parse(read(project)).mcpServers.calendar);
+      reset({ [alias]: 'old' });
+      assert.equal(call().nextAction, 'ask-user');
+      reset({ [alias]: 'alternative' });
+      assert.equal(call().nextAction, 'finish-setup');
+    } finally { write(file, original); }
+  });
+  check('only my offers personal binding and cleanup, including in machine-readable output', () => {
+    const run = (...args) => spawnSync(process.execPath, [path.join(source, 'tools/kit.js'), 'access', ...args],
+      { cwd: tmp, env, encoding: 'utf8' });
+    const change = name => execFileSync('git', ['symbolic-ref', 'HEAD', 'refs/heads/' + name], { cwd: tmp });
+    reset(); list('one');
+    const team = 'config/team/config.json';
+    const personal = read(mine), original = read(project);
+    fs.unlinkSync(path.join(tmp, mine));
+    try {
+      for (const name of ['master', 'team-example', 'my']) {
+        change(name);
+        if (name === 'my') write(mine, personal);
+        const shared = { schemaVersion: 2, team: { id: 'example', name: 'Example', owners: [] }, mcpNames: {} };
+        if (name === 'team-example') write(team, JSON.stringify(shared));
+        const survey = (...args) => run('survey', '--list', 'mcp.txt', ...args).stdout;
+        const output = survey(), data = JSON.parse(survey('--json'));
+        const jira = data.services.find(row => row.service === alias);
+        assert.equal(jira.candidates.find(row => row.inSession).server, 'one');
+        if (name === 'my') {
+          assert.match(output, /Привязки для access apply/);
+          assert.equal(jira.target, 'one');
+          assert.equal(data.displacedSections.length, 1);
+        } else {
+          assert.doesNotMatch(output, /access apply|автопривязка/);
+          assert.match(output, name === 'master' ? /личн/ : /config\/team\/config.json/);
+          assert.match(output, /jira-sigma-alias.*\bone\b/);
+          assert.equal(jira.target, null);
+          assert.equal(jira.replacedDelivery, null);
+          assert.deepEqual(data.displacedSections, []);
+          if (name === 'team-example') {
+            shared.mcpNames[alias] = 'one';
+            write(team, JSON.stringify(shared));
+            const bound = JSON.parse(survey('--json')).services.find(row => row.service === alias);
+            assert.equal(bound.source, 'team/mcpNames');
+            assert.equal(bound.inSession, true);
+            assert.equal(bound.replacedDelivery, null);
+            const status = JSON.parse(run('status', '--list', 'mcp.txt', '--json').stdout);
+            assert.deepEqual(status.displacedSections, []);
+          }
+          const denied = run('apply', '--service', alias, '--reply');
+          assert.equal(denied.status, 1);
+          assert.equal(JSON.parse(denied.stdout).reason, 'outside-personal');
+          assert.equal(denied.stderr, '');
+          assert.equal(fs.existsSync(path.join(tmp, mine)), false);
+          if (name === 'team-example') assert.equal(read(team), JSON.stringify(shared));
+          assert.equal(read(project), original);
+        }
+      }
+    } finally { change('my'); write(mine, personal); fs.rmSync(path.join(tmp, team), { force: true }); }
+  });
+  check('Git failures are bounded and safe for access, setup-status and the edit hook', () => {
+    reset(); list('one');
+    const before = [read(mine), read(project)];
+    // Подменяем только выбранное чтение в дочернем Node. Не зависим от PATH,
+    // оболочки и точности измерения времени на загруженной машине.
+    write('git-failure.cjs', `
+      const cp = require('node:child_process'), exec = cp.execFileSync;
+      let matches = 0;
+      cp.execFileSync = function (file, args, options) {
+        if (file !== 'git' || !args.includes(process.env.FAIL_GIT) || ++matches < Number(process.env.FAIL_AT))
+          return exec(file, args, options);
+        const valid = process.env.HOOK ? options.timeout > 0 && options.timeout < 2000 : options.timeout === 30000;
+        if (!valid || !(options.maxBuffer > 0)) process.exit(77);
+        throw Object.assign(new Error('PRIVATE_TOKEN ' + args.join(' ')), { code: process.env.FAIL_CODE, status: 128 });
+      };`);
+    const run = (script, args, match, code, at = 1, input) => spawnSync(process.execPath,
+      ['--require', path.join(tmp, 'git-failure.cjs'), path.join(source, 'tools/lib/config', script + '.js'), ...args],
+      { cwd: tmp, encoding: 'utf8', input, env: { ...env, FAIL_GIT: match, FAIL_CODE: code, FAIL_AT: String(at), HOOK: input ? '1' : '' } });
+    const args = ['apply', '--service', alias, '--cli', path.join(tmp, 'cli.js')];
+    for (const [result, reason, operation] of [
+      [run('access', ['survey', '--json'], '--show-toplevel', 'ENOENT'), 'git-unavailable', 'locate-workspace'],
+      [run('access', [...args, '--reply'], '--show-toplevel', 'ENOENT'), 'git-unavailable', 'locate-workspace'],
+      [run('access', args, 'symbolic-ref', 'ENOBUFS'), 'git-unavailable', 'read-current-branch'],
+      [run('access', [...args, '--reply'], 'symbolic-ref', 'ETIMEDOUT', 2), 'git-timeout', 'read-current-branch']
+    ]) {
+      assert.equal(result.status, 1);
+      const failure = JSON.parse(result.stdout);
+      assert.equal(result.stderr, '');
+      assert.equal(failure.ok, false);
+      assert.equal(failure.nextAction, 'check-setup');
+      assert.equal(failure.reason, reason);
+      assert.equal(failure.operation, operation);
+      assert.equal(failure.endTurn, undefined);
+      assert.doesNotMatch(failure.summary, /Git|проверьте|повторите/i);
+      assert.doesNotMatch(result.stderr + result.stdout, /PRIVATE_TOKEN|symbolic-ref|show-toplevel|Error:|\bat /);
+      assert.deepEqual([read(mine), read(project)], before);
+    }
+    const status = run('setup-state', [], 'symbolic-ref', 'ETIMEDOUT');
+    assert.equal(status.status, 1);
+    assert.equal(JSON.parse(status.stdout).personal.state, 'unknown');
+    assert.deepEqual(JSON.parse(status.stdout).issues, ['git-timeout']);
+    assert.doesNotMatch(status.stdout + status.stderr, /PRIVATE_TOKEN/);
+    const edit = changes => run('access-edits', [], '--absolute-git-dir', 'ETIMEDOUT', 1,
+      JSON.stringify({ cwd: tmp, session_id: 'test', hook_event_name: 'PreToolUse',
+        tool_input: { file_path: mine, content: JSON.stringify({ ...JSON.parse(read(mine)), ...changes }) } }));
+    const hook = JSON.parse(edit({ mcpNames: { [alias]: 'one' } }).stdout).hookSpecificOutput;
+    assert.equal(hook.permissionDecision, 'deny');
+    assert.match(hook.permissionDecisionReason, /не завершилась вовремя/);
+    assert.equal(edit({ preferences: {} }).stdout, '');
+    const partial = run('access', [...args, '--reply'], 'symbolic-ref', 'ETIMEDOUT', 3);
+    assert.equal(partial.status, 1);
+    const saved = JSON.parse(partial.stdout);
+    assert.equal(saved.reason, 'git-timeout');
+    assert.equal(saved.nextAction, 'check-setup');
+    assert.equal(saved.bindingWritten, 'one');
+    assert.equal(saved.bindingFile, mine);
+    assert.deepEqual(saved.removedSections, []);
+    assert.equal(saved.server, null);
+    assert.equal(saved.approvalNeeded, undefined);
+    assert.equal(saved.backup, undefined);
+    assert.equal(read(project), before[1]);
+    reset();
+    const afterBackup = run('access', args, 'symbolic-ref', 'ETIMEDOUT', 4);
+    assert.equal(afterBackup.status, 1);
+    const interrupted = JSON.parse(afterBackup.stdout);
+    assert.equal(interrupted.reason, 'git-timeout');
+    assert.equal(interrupted.bindingWritten, 'one');
+    assert.deepEqual(interrupted.removedSections, []);
+    assert.deepEqual(JSON.parse(read(interrupted.backup)), { mcpServers: { 'rk-jira': settings.mcpServers['rk-jira'] } });
+    assert.equal(read(project), before[1]);
+    assert.equal(call().removedSections[0], 'rk-jira');
+    const reply = run('access', [...args, '--reply'], 'unused', '');
+    assert.equal(reply.status, 0);
+    assert.equal(reply.stdout.trim(), call().summary);
+  });
+  check('an active setup and a broken profile give the agent distinct safe diagnostics even with --reply', () => {
+    reset(); list('one');
+    const before = [read(mine), read(project)];
+    const failure = () => {
+      const run = spawnSync(process.execPath, [path.join(source, 'tools/kit.js'), 'access', 'apply',
+        '--service', alias, '--cli', path.join(tmp, 'cli.js'), '--reply'], { cwd: tmp, env, encoding: 'utf8' });
+      assert.equal(run.status, 1);
+      assert.equal(run.stderr, '');
+      assert.doesNotMatch(run.stdout, /PRIVATE_VALUE|\.access\.lock|SyntaxError/);
+      const result = JSON.parse(run.stdout);
+      assert.equal(result.nextAction, 'check-setup');
+      assert.equal(result.bindingWritten, null);
+      assert.deepEqual(result.removedSections, []);
+      return result.reason;
+    };
+    const release = require('../../tools/lib/runtime/run-storage').lock(path.dirname(path.join(tmp, mine)), true, '.access.lock');
+    try { assert.equal(failure(), 'setup-busy'); } finally { release(); }
+    assert.deepEqual([read(mine), read(project)], before);
+    write(mine, '{PRIVATE_VALUE');
+    assert.equal(failure(), 'invalid-json');
+    assert.deepEqual([read(mine), read(project)], ['{PRIVATE_VALUE', before[1]]);
+    reset();
+    assert.equal(call().bindingWritten, 'one');
+  });
   check('broken receipts protect only managed fields and recover on the next apply', () => {
     reset(); list('rk-jira');
     const session = env.QWEN_CODE_SESSION_ID = 'damaged-state';
@@ -219,7 +395,8 @@ try {
     const run = spawnSync(process.execPath, [path.join(source, 'tools/kit.js'), 'access', 'apply',
       '--service', alias, '--cli', path.join(tmp, 'cli.js')], { cwd: tmp, env, encoding: 'utf8' });
     assert.equal(run.status, 1);
-    assert.match(run.stderr, /Настройки изменились/);
+    assert.equal(JSON.parse(run.stdout).reason, 'settings-changed');
+    assert.equal(JSON.parse(run.stdout).bindingWritten, null);
     const after = JSON.parse(read(project));
     assert.deepEqual(after.permissions, { allow: ['changed'] });
     assert.deepEqual(after.mcpServers, settings.mcpServers);

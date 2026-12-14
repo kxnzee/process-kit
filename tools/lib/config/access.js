@@ -6,11 +6,12 @@
 // файла настроек клиента — только переменные env с окончанием _URL (client-settings.js).
 // Значения доступов не читаются и не печатаются ни там, ни в другом.
 const fs=require('node:fs'),path=require('node:path');
-const {root}=require('../core/paths'),{inside}=require('../core/safe-path'),{loadConfig,loadMaster,isAlias}=require('../config/config');
+const {workspaceRoot,currentBranch,GitReadError}=require('../git/read'),{inside}=require('../core/safe-path'),{loadConfig,loadMaster,isAlias}=require('../config/config');
 const mcpList=require('../integrations/mcp-list');
 const clientSettings=require('../integrations/client-settings');
 
-function survey(cwd,{listFile=null,liveList=null,service:scope=null,plan:processName=null,params={},clientFile=null}={}){
+function survey(cwd,{listFile=null,liveList=null,service:scope=null,plan:processName=null,params={},clientFile=null}={},branch=currentBranch(cwd)){
+ const personal=branch==='my';
  const master=loadMaster(cwd),config=loadConfig(cwd),settings=settingsOf(cwd);
  const listing=liveList||(listFile?{file:listFile,...mcpList.parse(fs.readFileSync(path.resolve(cwd,listFile),'utf8'))}:{file:null,servers:[],unknown:[]});
  const hasStatus=!!(liveList||listFile);
@@ -20,6 +21,7 @@ function survey(cwd,{listFile=null,liveList=null,service:scope=null,plan:process
  // подключение, поэтому сведения о нём сливаются в одну запись. Имя из вывода клиента получает
  // адрес из файла настроек клиента: локальный stdio-сервер в выводе адреса не показывает.
  const machines=machinesOf(settings.servers,client.servers,lifted);
+ const unresolved=[...machines.values()].filter(item=>item.inSession&&!addresses(item).length);
  const services=[];
  for(const [service,entry]of Object.entries(master.mcpServersAlias||{})){
   // Эталон для сверки — адрес секции поставки, а не секция под её фактическим именем:
@@ -47,13 +49,18 @@ function survey(cwd,{listFile=null,liveList=null,service:scope=null,plan:process
   if(inSession)decision=bound?'привязка сохранена':'оставить сервер поставки';
   else if(!hasStatus&&(unique.length||!bindingKnown))decision='проверить статус клиента';
   else if(hasStatus&&lifted.has(server)&&!lifted.get(server).state)decision='проверить статус клиента';
+  else if(!personal&&ready.length)decision='найдено совпадение';
   else if(ready.length===1)decision=bound?'перепривязка: подтвердить замену':'автопривязка';
   else if(ready.length>1)decision='вопрос человеку';
   else if(lifted.get(server)?.state==='pending-approval')decision='ожидает подтверждения';
   else if(hasStatus&&(unique.length||scope===service||bound||lifted.has(server)))decision='проверить подключение';
-  const choices=ready.map(item=>item.server);
+  // Даже без URL в выводе клиента проектная секция может однозначно определить адрес.
+  const unresolvedServers=personal&&!client.readable&&reference&&['проверить подключение','автопривязка'].includes(decision)
+   ?unresolved.filter(item=>!ready.some(candidate=>candidate.server===item.server)).map(item=>item.server):[];
+  if(unresolvedServers.length)decision='недостаточно данных для сопоставления';
+  const choices=personal?ready.map(item=>item.server):[];
   const target=decision==='автопривязка'||decision==='перепривязка: подтвердить замену'?choices[0]:null;
-  const keeper=boundCandidate?.server||(decision==='автопривязка'?target:null);
+  const keeper=personal&&(boundCandidate?.server||(decision==='автопривязка'?target:null));
   services.push({
    service,
    displayName:entry.displayName||service,
@@ -65,6 +72,7 @@ function survey(cwd,{listFile=null,liveList=null,service:scope=null,plan:process
    server,
    source:bound?bound.level+'/mcpNames':fallback?'defaultServer':'не привязано',
    candidates:unique,
+   unresolvedServers,
    decision,choices,target,
    // С чем сверялось: имя секции поставки, её адрес (у локального сервера — переменная env вида
    // BITBUCKET_URL, она называется явно) или файл запуска. Без этого «нет дубля» не отличить от
@@ -101,9 +109,11 @@ function survey(cwd,{listFile=null,liveList=null,service:scope=null,plan:process
  const linked=new Set(services.flatMap(item=>item.candidates.map(item=>item.server)));
  const extraServers=[...lifted.keys()].filter(name=>!known.has(name)&&!linked.has(name)).map(name=>({server:name,...pick(lifted.get(name))}));
  const result={services,displacedSections,extraServers,literalServers,unknownLines:listing.unknown,listFile:listing.file,unusedSections:[...settings.servers.keys()].filter(name=>!known.has(name)),clientSettings:{file:client.file,readable:client.readable,servers:client.servers.size}};
- // Несчитанный файл клиента — не «дублей нет», а «сверяли не по адресу»: у локального сервера
- // тогда остаётся только путь запуска.
- if(!client.readable)result.clientNote='Файл настроек клиента не читается ('+client.file+'), адреса личных серверов неизвестны — сверка идёт по пути запуска.';
+ if(!personal)result.ownershipNote=/^team-[a-z0-9]+$/.test(branch)
+  ?'Командные подключения задаёт владелец в config/team/config.json. Для личной привязки откройте свою копию в ветке my.'
+  :'Для личной привязки откройте свою копию в ветке my. Здесь доступна только сверка.';
+ // Даже без профиля могут быть известны адреса из проекта или вывода клиента.
+ if(!client.readable)result.clientNote='Файл настроек клиента не читается ('+client.file+'). Для сверки доступны только данные проекта и вывод клиента.';
  // Неразобранный файл проекта — то же по смыслу: эталон сверки это секция поставки, и без неё
  // вердикт «нет дубля» не подтверждён, а «секции без алиаса» пусты по той же причине.
  if(!settings.readable)result.settingsNote='Файл проектных настроек не читается ('+settings.file+'), секции поставки неизвестны — вердикт «нет дубля» не подтверждён.';
@@ -218,13 +228,14 @@ const USAGE='Настройка: node tools/kit.js access apply --service <ал�
 // хотя сравнение просто не выполнялось. Печатаются в каждом режиме, где есть обычный вывод.
 function notesOf(result){
  const list=[];
+ if(result.ownershipNote)list.push(result.ownershipNote);
  if(result.settingsNote)list.push(result.settingsNote);
  if(result.clientNote)list.push(result.clientNote);
  if(result.note)list.push(result.note);
  return list;
 }
 
-if(require.main===module){
+async function main(){
  const args=process.argv.slice(2),options={};
  const mode=['survey','plan','status','apply'].includes(args[0])?args.shift():'survey';
  const flags={'--list':'listFile','--client':'clientFile','--service':'service','--select':'select','--cli':'cli','--process':'plan','--plan':'plan','--params':'params'};
@@ -248,41 +259,40 @@ if(require.main===module){
  }
  if(mode==='apply'){
   if(!options.service||options.listFile||options.clientFile||options.plan||options.params||(options.reply&&options.json)){console.error(USAGE);process.exitCode=2;return;}
-  require('./access-apply').apply(root(),options,survey).then(
-   result=>{
-    if(options.reply&&result.summary&&['finish-setup','unavailable'].includes(result.nextAction)){
-     console.log(result.summary);
-    }else console.log(JSON.stringify(result,null,2));
-   },
-   error=>{console.error(error instanceof SyntaxError?'Проверьте формат JSON в настройках копии':error.message);process.exitCode=1;}
-  );
+  const result=await require('./access-apply').apply(process.cwd(),options,survey);
+  if(result.ok===false)process.exitCode=1;
+  if(options.reply&&result.summary&&['finish-setup','unavailable'].includes(result.nextAction)){
+   console.log(result.summary);
+  }else console.log(JSON.stringify(result,null,2));
   return;
  }
  if(options.select||options.cli||options.service){console.error(USAGE);process.exitCode=2;return;}
  if(mode==='plan'&&!options.plan){console.error('Для access plan нужен --process <имя>\n'+USAGE);process.exitCode=2;return;}
+ const cwd=workspaceRoot(process.cwd());
  if(mode==='status'){
-  const result=survey(root(),{listFile:options.listFile,clientFile:options.clientFile});
+  const result=survey(cwd,{listFile:options.listFile,clientFile:options.clientFile});
   const status={services:result.services.map(({service,server,source,binding,bindingKnown,inSession,decision})=>({service,server,source,binding,bindingKnown,inSession,decision})),displacedSections:result.displacedSections,extraServers:result.extraServers,literalServers:result.literalServers,unusedSections:result.unusedSections};
   // В статусе остального вывода сверки нет, и молчать про нечитаные файлы здесь вреднее всего:
   // пустой список дублей при непонятных настройках выглядит как порядок.
-  for(const key of ['settingsNote','clientNote','note'])if(result[key])status[key]=result[key];
+  for(const key of ['ownershipNote','settingsNote','clientNote','note'])if(result[key])status[key]=result[key];
   console.log(options.json?JSON.stringify(status,null,2):[status.services.map(item=>`${item.service} → ${item.server||'—'} (${item.source})`).join('\n'),...notesOf(result)].filter(Boolean).join('\n'));
   return;
  }
  if(options.json||mode==='plan'){
-  const result=survey(root(),options);
+  const result=survey(cwd,options);
   console.log(JSON.stringify(result,null,2));
   if(result.plan&&!result.plan.ready)process.exitCode=1;
   return;
  }
- const result=survey(root(),options);
+ const result=survey(cwd,options);
  // «разрешено» — чем алиас обеспечен сейчас (привязка либо секция поставки), и это НЕ то, что
  // пишется в mcpNames: привязывается имя кандидата из колонки «привязать». Пока mcpNames пуст,
  // в «разрешено» всегда defaultServer поставки, и перенести его в mcpNames значит не связать ничего.
- const rows=[['алиас','разрешено','источник','совпадение','привязать','решение']];
+ const rows=[['алиас','разрешено','источник','совпадение',result.ownershipNote?'доступные совпадения':'привязать','решение']];
  for(const item of result.services){
   let target='—';
-  if(item.decision==='автопривязка'||item.decision==='перепривязка: подтвердить замену')target=item.target;
+  if(result.ownershipNote)target=item.candidates.filter(candidate=>candidate.inSession).map(candidate=>candidate.server).join(', ')||'—';
+  else if(item.decision==='автопривязка'||item.decision==='перепривязка: подтвердить замену')target=item.target;
   else if(item.decision==='вопрос человеку')target=item.choices.join(', ');
   rows.push([item.service,item.server||'—',item.source,item.match,target,item.decision]);
  }
@@ -304,3 +314,12 @@ if(require.main===module){
  if(result.unusedSections.length)console.log(`Секции без алиаса: ${result.unusedSections.join(', ')} — не удалять: эти имена не связаны со справочником`);
  for(const line of notesOf(result))console.log(line);
 }
+
+if(require.main===module)main().catch(error=>{
+ const summary=error instanceof GitReadError?error.message:'Не удалось сверить подключения по настройкам копии и входным файлам.';
+ if(process.argv.includes('--json')||process.argv[2]==='plan'){
+  console.log(JSON.stringify({ok:false,nextAction:'check-setup',reason:error instanceof GitReadError?error.issue:'survey-failed',
+   operation:error instanceof GitReadError?error.operation:'access-survey',summary}));
+ }else console.error(summary);
+ process.exitCode=1;
+});

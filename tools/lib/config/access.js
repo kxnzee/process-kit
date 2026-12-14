@@ -56,18 +56,23 @@ function survey(cwd,{listFile=null,liveList=null,service:scope=null,plan:process
    const key=init?item.server:accessOf(item),known=byAccess.get(key);
    if(!known||preferCandidate(item,known,bound?.server))byAccess.set(key,item);
   }
+  const state=lifted.get(server)?.state,project=lifted.get(fallback);
+  // Вернуться к проектному серверу можно только по выбору человека и по живой сверке.
+  const unavailable=state==='failed'||!lifted.has(server);
+  if(scope===service&&liveList&&bound?.level==='my'&&unavailable&&readyDefault(project,reference)){
+   byAccess.set(fallback,machines.get(fallback));
+  }
   const unique=Array.from(byAccess.values(),item=>({server:item.server,level:item.level,...pick(item),declared:item.declared,inSession:item.inSession}));
   // При установке учитываем все совпадения из профиля. Запуск одного из двух
   // серверов не делает его однозначным выбором.
   const ready=unique.filter(item=>item.inSession);
   const declared=unique.filter(item=>item.declared);
-  const inSession=lifted.get(server)?.state==='ready';
+  const inSession=state==='ready';
   const approval=client.approvalOf(server,settings.servers.has(server));
   const usable=init||savedList||!ready.length?declared:ready;
   // При повторной очистке сохранённая привязка сама по себе не подтверждает запуск.
-  const canReplaceDefault=item=>item.inSession||lifted.get(fallback)?.state!=='ready';
+  const canReplaceDefault=item=>item.inSession||project?.state!=='ready';
   const boundCandidate=bound&&usable.find(item=>item.server===bound.server&&canReplaceDefault(item));
-  const state=lifted.get(server)?.state;
   let decision='нет дубля';
   if(!matched)decision='сопоставление пропущено';
   else if(!personal)decision=bound&&bindingKnown?'привязка сохранена':usable.length?'найдено совпадение':'нет дубля';
@@ -266,6 +271,11 @@ function sameAccess(left,right){
 function accessOf(entry){
  const urls=addresses(entry);
  return urls.length?'url:'+JSON.stringify([...new Set(urls)].sort()):'script:'+relativeScript(entry.script||'');
+}
+function readyDefault(project,reference){
+ if(!reference||project?.state!=='ready')return false;
+ if(project.url&&!sameAccess(project,reference))return false;
+ return !project.script||relativeScript(project.script)===relativeScript(reference.script||'');
 }
 function preferCandidate(candidate,previous,boundServer){
  if(candidate.inSession!==previous.inSession)return candidate.inSession;

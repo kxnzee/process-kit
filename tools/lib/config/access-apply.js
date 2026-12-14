@@ -15,6 +15,9 @@ const clientSettings = require('../integrations/client-settings');
 
 function choicePrompt(cwd, item, system) {
   if (item.choices.length === 1) {
+    if (item.choices[0] === item.defaultServer) {
+      return { summary: `Личное подключение к ${system} сейчас недоступно. Переключиться на рабочее проектное подключение?` };
+    }
     return { summary: `Прежнее подключение к ${system} сейчас недоступно. Перейти на доступное подключение?` };
   }
   const config = loadConfig(cwd);
@@ -90,15 +93,22 @@ async function configure(cwd, { service, select, cli, init, listFile }, survey, 
       }
     }
     // Сначала сохраняем привязки. Прерванную очистку можно закончить повторным вызовом.
-    function saveBindings(bindings) {
+    function saveBindings(bindings, defaultServer) {
       unchanged();
       if (!Object.keys(bindings).length) return;
       const config = JSON.parse(texts.get('config/my/config.json'));
       config.mcpNames = { ...config.mcpNames, ...bindings };
+      if (defaultServer && bindings[service] === defaultServer) {
+        // Без личной записи командная привязка имеет приоритет перед defaultServer.
+        const team = config.teamId !== null && texts.get('config/team/config.json');
+        const inherited = team && JSON.parse(team).mcpNames?.[service];
+        if (!inherited || inherited === defaultServer) delete config.mcpNames[service];
+      }
       const next = JSON.stringify(config, null, 2) + '\n';
       atomic(personal, next);
       texts.set('config/my/config.json', next);
       result.bindingFile = 'config/my/config.json';
+      if (!init) result.bindingWritten = config.mcpNames[service] ?? null;
     }
     function removeSections(sections) {
       const settings = JSON.parse(texts.get(SETTINGS_FILE));
@@ -217,12 +227,16 @@ async function configure(cwd, { service, select, cli, init, listFile }, survey, 
     const target = choosing ? select : item.target;
     if (target) {
       const selectedLabel = choosing && choicePrompt(cwd, item, system).choiceOptions?.find(option => option.server === target)?.label;
-      saveBindings({ [service]: target });
-      result.bindingWritten = target;
+      saveBindings({ [service]: target }, item.defaultServer);
       result.configuredServer = target;
       result.server = item.candidates.some(candidate => candidate.server === target && candidate.inSession) ? target : null;
-      result.decision = 'привязка сохранена';
       result.choices = [];
+      if (target === item.defaultServer) {
+        result.decision = 'выбран сервер поставки';
+        result.summary = `Для ${system} выбрано проектное подключение.`;
+        return result;
+      }
+      result.decision = 'привязка сохранена';
       result.summary = selectedLabel ? `Подключение к ${system} настроено. Выбрано «${selectedLabel}».` :
         `Подключение к ${system} настроено.`;
     }

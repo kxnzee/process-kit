@@ -34,7 +34,7 @@ const validReviews = rows => Array.isArray(rows) && rows.every(row =>
 
 // A connection managed by access apply must not be changed a second time by a
 // generic editor in the same model turn. Other fields and later tasks are independent.
-function remember(cwd, item) {
+function remember(cwd, ...items) {
   const turn = currentTurn(cwd);
   if (!turn) return;
   const file = stateFile(cwd, turn.session);
@@ -44,8 +44,9 @@ function remember(cwd, item) {
     state.protectAll = true;
     console.error('Повреждён служебный файл защиты подключений. До конца хода подключения можно менять только через access apply.');
   }
-  state.aliases = [...new Set([...state.aliases, item.service])];
-  state.servers = [...new Set([...state.servers, item.defaultServer, item.server, ...item.choices].filter(Boolean))];
+  state.aliases = [...new Set([...state.aliases, ...items.map(item => item.service)])];
+  const servers = items.flatMap(item => [item.defaultServer, item.server, ...item.choices]);
+  state.servers = [...new Set([...state.servers, ...servers].filter(Boolean))];
   atomic(file, state);
 }
 

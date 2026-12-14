@@ -4,12 +4,14 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
 const { randomUUID } = require('node:crypto');
+const { isDeepStrictEqual } = require('node:util');
 const { inside } = require('../core/safe-path');
 const { atomic, lock } = require('../runtime/run-storage');
 const { SETTINGS_FILE } = require('./gigacode-settings');
 const { loadConfig } = require('./config');
 const { workspaceRoot, currentBranch, GitReadError } = require('../git/read');
 const mcpList = require('../integrations/mcp-list');
+const clientSettings = require('../integrations/client-settings');
 
 function currentList(cwd, cli) {
   const options = { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 30000 };
@@ -53,7 +55,9 @@ class SetupError extends Error {
 }
 
 async function apply(cwd, options, survey) {
-  const result = { service: options.service, dataAccess: 'not-checked', bindingWritten: null, removedSections: [], choices: [] };
+  const result = options.init
+    ? { dataAccess: 'not-checked', bindingsWritten: {}, removedSections: [] }
+    : { service: options.service, dataAccess: 'not-checked', bindingWritten: null, removedSections: [], choices: [] };
   try {
     return await configure(workspaceRoot(cwd), options, survey, result);
   } catch (error) {
@@ -65,14 +69,14 @@ async function apply(cwd, options, survey) {
     return {
       ok: false, nextAction: 'check-setup', reason, operation: error instanceof GitReadError ? error.operation : 'access-apply',
       service: result.service, dataAccess: result.dataAccess, server: null, choices: [],
-      bindingWritten: result.bindingWritten, bindingFile: result.bindingFile,
+      bindingWritten: result.bindingWritten, bindingsWritten: result.bindingsWritten, bindingFile: result.bindingFile,
       removedSections: result.removedSections, backup: result.backup,
       summary: known ? error.message : 'Не удалось завершить настройку подключения.'
     };
   }
 }
 
-async function configure(cwd, { service, select, cli }, survey, result) {
+async function configure(cwd, { service, select, cli, init }, survey, result) {
   if (currentBranch(cwd) !== 'my') throw new SetupError('outside-personal', 'Сейчас открыта другая копия. Личные подключения можно настроить только в своей копии.');
   const personal = inside(cwd, 'config/my/config.json');
   if (!fs.existsSync(personal)) throw new SetupError('personal-config-missing', 'Настройка личного профиля не завершена.');
@@ -89,15 +93,67 @@ async function configure(cwd, { service, select, cli }, survey, result) {
       return fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : null;
     };
     const texts = new Map(inputs.map(name => [name, read(name)]));
+    const initProfile = init ? clientSettings.endpoints() : null;
     function unchanged() {
-      if (currentBranch(cwd) !== 'my' || inputs.some(name => texts.get(name) !== read(name))) {
+      if (currentBranch(cwd) !== 'my' || inputs.some(name => texts.get(name) !== read(name)) ||
+          (initProfile && !isDeepStrictEqual(initProfile, clientSettings.endpoints()))) {
         throw new SetupError('settings-changed', 'Настройки изменились во время сверки.');
       }
     }
+    // Сначала сохраняем привязки. Прерванную очистку можно закончить повторным вызовом.
+    function saveBindings(bindings) {
+      unchanged();
+      if (!Object.keys(bindings).length) return;
+      const config = JSON.parse(texts.get('config/my/config.json'));
+      config.mcpNames = { ...config.mcpNames, ...bindings };
+      const next = JSON.stringify(config, null, 2) + '\n';
+      atomic(personal, next);
+      texts.set('config/my/config.json', next);
+      result.bindingFile = 'config/my/config.json';
+    }
+    function removeSections(sections) {
+      const settings = JSON.parse(texts.get(SETTINGS_FILE));
+      const backup = '.gigacode/state/settings-removed-' + randomUUID() + '.json';
+      const backupFile = inside(cwd, backup);
+      fs.mkdirSync(path.dirname(backupFile), { recursive: true, mode: 0o700 });
+      atomic(backupFile, { mcpServers: Object.fromEntries(sections.map(name => [name, settings.mcpServers[name]])) });
+      result.backup = backup;
+      for (const name of sections) delete settings.mcpServers[name];
+      unchanged();
+      atomic(inside(cwd, SETTINGS_FILE), settings);
+      result.removedSections = sections;
+    }
     const liveList = currentList(cwd, cli);
     if (!liveList) return { ...result, server: null, nextAction: 'check-client', decision: 'проверить статус клиента' };
-    const inspect = () => survey(cwd, { liveList, service }, 'my');
+    const inspect = () => survey(cwd, { liveList, service, initProfile }, 'my');
     const inventory = inspect();
+    if (init) {
+      require('./access-edits').remember(cwd, ...inventory.services);
+      if (inventory.settingsNote) throw new SetupError('invalid-json', 'Не удалось прочитать настройки проекта.');
+      if (!inventory.clientSettings.readable) return { ...result, nextAction: 'check-profile', clientSettings: inventory.clientSettings };
+      const automatic = inventory.services.filter(item => item.decision === 'автопривязка');
+      const bindings = Object.fromEntries(automatic.map(item => [item.service, item.target]));
+      saveBindings(bindings);
+      result.bindingsWritten = bindings;
+      // Сверка уже исключила секции, нужные другим алиасам и прямым ссылкам.
+      // Перед очисткой проверяем фактические привязки без нового запроса к клиенту.
+      if (inventory.displacedSections.length) {
+        if (automatic.length) unchanged();
+        const { mcpNames } = loadConfig(cwd);
+        const sections = new Set();
+        for (const { service, server, section } of inventory.displacedSections) {
+          if (mcpNames[service]?.server !== server) throw new SetupError('settings-changed', 'Привязка не сохранилась.');
+          sections.add(section);
+        }
+        removeSections([...sections]);
+      }
+      result.services = inventory.services.map(({ service, decision, server, inSession, source }) => {
+        const target = result.bindingsWritten[service];
+        return { service, decision, server: target || server, inSession: Boolean(target) || inSession,
+          source: target ? 'my/mcpNames' : source };
+      });
+      return { ...result, nextAction: 'finish-setup' };
+    }
     const item = inventory.services.find(row => row.service === service);
     if (!item) throw new SetupError('unknown-service', 'Системы нет в справочнике подключений.');
     const system = item.displayName && item.displayName !== item.service ? `«${item.displayName}»` : 'системе';
@@ -151,22 +207,15 @@ async function configure(cwd, { service, select, cli }, survey, result) {
     const target = choosing ? select : item.target;
     if (target) {
       const selectedLabel = choosing && choicePrompt(cwd, item, system).choiceOptions?.find(option => option.server === target)?.label;
-      unchanged();
-      const config = JSON.parse(texts.get('config/my/config.json'));
-      config.mcpNames = { ...config.mcpNames, [service]: target };
-      const next = JSON.stringify(config, null, 2) + '\n';
-      atomic(personal, next);
-      texts.set('config/my/config.json', next);
+      saveBindings({ [service]: target });
       result.bindingWritten = target;
       result.configuredServer = target;
-      result.bindingFile = 'config/my/config.json';
       result.server = target;
       result.decision = 'привязка сохранена';
       result.choices = [];
       result.summary = selectedLabel ? `Подключение к ${system} настроено. Выбрано «${selectedLabel}».` :
         `Подключение к ${system} настроено.`;
     }
-    // Binding first: an interrupted operation leaves both servers available. A retry can finish cleanup.
     if (!target && !item.replacedDelivery) {
       if (item.inSession) result.summary = `Подключение к ${system} уже настроено.`;
       return result;
@@ -175,16 +224,7 @@ async function configure(cwd, { service, select, cli }, survey, result) {
     const effective = inspect().services.find(row => row.service === service);
     const section = effective.replacedDelivery?.section;
     if (!section || !effective.inSession || effective.server !== result.server) return result;
-    const settings = JSON.parse(texts.get(SETTINGS_FILE));
-    const backup = '.gigacode/state/settings-removed-' + randomUUID() + '.json';
-    const backupFile = inside(cwd, backup);
-    fs.mkdirSync(path.dirname(backupFile), { recursive: true, mode: 0o700 });
-    atomic(backupFile, { mcpServers: { [section]: settings.mcpServers[section] } });
-    result.backup = backup;
-    delete settings.mcpServers[section];
-    unchanged();
-    atomic(inside(cwd, SETTINGS_FILE), settings);
-    result.removedSections.push(section);
+    removeSections([section]);
     if (!result.bindingWritten) result.summary = `Прежнее подключение к ${system} сохранено.`;
     return result;
   } finally { release(); }

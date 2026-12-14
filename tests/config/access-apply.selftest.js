@@ -38,6 +38,55 @@ try {
     assert.equal(call().decision, 'оставить сервер поставки');
     assert.deepEqual([read(mine), read(project)], before);
   });
+  const initEnv = { ...env, GIGACODE_HOME: path.join(tmp, 'init-profile') };
+  const init = () => JSON.parse(execFileSync(process.execPath, [path.join(source, 'tools/kit.js'),
+    'access', 'apply', '--init', '--cli', 'init-cli.js'], { cwd: tmp, env: initEnv, encoding: 'utf8' }));
+  write('init-cli.js', "require('node:fs').appendFileSync('calls.txt',process.argv.slice(2).join(' ')+'\\n');require('./cli.js');");
+  const initClient = servers => write('init-profile/settings.json', JSON.stringify({ mcpServers: servers }));
+  check('init reuses personal servers in one list call and backs up only unused defaults together', () => {
+    const wiki = { httpUrl: 'https://wiki.example.invalid' };
+    const mail = { httpUrl: 'https://mail.example.invalid' };
+    const extra = { 'rk-confluence': wiki, 'rk-email': mail };
+    reset({}, [{ id: 'desk', mcpServer: 'rk-jira' }]);
+    write(project, JSON.stringify({ ...settings, mcpServers: { ...settings.mcpServers, ...extra } }));
+    initClient({ one: { httpUrl: url }, wiki, mail });
+    write('mcp.txt', ['rk-jira', 'one', 'rk-confluence', 'wiki', 'mail'].map(name => '✓ ' + name + ': Connected').join('\n'));
+    const result = init();
+    assert.equal(read('calls.txt'), 'mcp list\n');
+    assert.deepEqual(result.bindingsWritten, { [alias]: 'one', 'confluence-sigma-alias': 'wiki', 'mail-alias': 'mail' });
+    assert.deepEqual(JSON.parse(read(mine)).mcpNames, result.bindingsWritten);
+    assert.deepEqual(JSON.parse(read(result.backup)), { mcpServers: extra });
+    assert.deepEqual(JSON.parse(read(project)), settings);
+    const before = [read(mine), read(project)], again = init();
+    assert.deepEqual(again.bindingsWritten, {});
+    assert.deepEqual(again.removedSections, []);
+    assert.deepEqual([read(mine), read(project)], before);
+  });
+  check('init leaves ambiguous and previously selected connections unchanged', () => {
+    initClient({ one: { httpUrl: url }, two: { httpUrl: url } });
+    for (const [names, ready] of [[{}, ['one', 'two']], [{ [alias]: 'three' }, ['one']]]) {
+      reset(names); list('rk-jira', ...ready);
+      const prior = [read(mine), read(project)];
+      assert.deepEqual(init().bindingsWritten, {});
+      assert.deepEqual([read(mine), read(project)], prior);
+    }
+  });
+  check('init keeps both project servers when endpoint evidence conflicts', () => {
+    reset();
+    const delta = 'https://delta.example.invalid';
+    write(project, JSON.stringify({ mcpServers: { 'rk-jira': { httpUrl: url }, 'rk-jira-delta': { httpUrl: delta } } }));
+    const prior = [read(mine), read(project)];
+    for (const [one, status] of [
+      [{ httpUrl: url }, delta + ' (http) - Connected'],
+      [{ httpUrl: url }, 'https://other.invalid (http) - Connected'],
+      [{ env: { SIGMA_URL: url, DELTA_URL: delta } }, 'Connected']
+    ]) {
+      initClient({ one });
+      write('mcp.txt', '✓ rk-jira: Connected\n✓ rk-jira-delta: Connected\n✓ one: ' + status);
+      assert.deepEqual(init().bindingsWritten, {});
+      assert.deepEqual([read(mine), read(project)], prior);
+    }
+  });
   check('a missing client status and an offline inventory never change the configuration', () => {
     reset(); write('mcp.txt', 'status unavailable');
     const before = [read(mine), read(project)];

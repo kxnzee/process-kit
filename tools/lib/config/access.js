@@ -10,20 +10,21 @@ const {workspaceRoot,currentBranch,GitReadError}=require('../git/read'),{inside}
 const mcpList=require('../integrations/mcp-list');
 const clientSettings=require('../integrations/client-settings');
 
-function survey(cwd,{listFile=null,liveList=null,service:scope=null,plan:processName=null,params={},clientFile=null}={},branch=currentBranch(cwd)){
+function survey(cwd,{listFile=null,liveList=null,service:scope=null,plan:processName=null,params={},clientFile=null,initProfile=null}={},branch=currentBranch(cwd)){
  const personal=branch==='my';
  const master=loadMaster(cwd),config=loadConfig(cwd),settings=settingsOf(cwd);
  const listing=liveList||(listFile?{file:listFile,...mcpList.parse(fs.readFileSync(path.resolve(cwd,listFile),'utf8'))}:{file:null,servers:[],unknown:[]});
  const hasStatus=!!(liveList||listFile);
  const lifted=mcpList.byName(listing);
- const client=clientSettings.endpoints(clientFile?path.resolve(cwd,clientFile):undefined);
+ const client=initProfile||clientSettings.endpoints(clientFile?path.resolve(cwd,clientFile):undefined);
  // Одно имя может быть объявлено в проектном файле, в файле клиента и поднято в сессии — это одно
  // подключение, поэтому сведения о нём сливаются в одну запись. Имя из вывода клиента получает
  // адрес из файла настроек клиента: локальный stdio-сервер в выводе адреса не показывает.
  const machines=machinesOf(settings.servers,client.servers,lifted);
  const unresolved=[...machines.values()].filter(item=>item.inSession&&!addresses(item).length);
- const services=[];
- for(const [service,entry]of Object.entries(master.mcpServersAlias||{})){
+ const services=[],aliases=master.mcpServersAlias||{};
+ const candidates=initProfile?personalServers(machines,client,settings.servers,lifted,aliases):machines;
+ for(const [service,entry]of Object.entries(aliases)){
   // Эталон для сверки — адрес секции поставки, а не секция под её фактическим именем:
   // на машине секция зовётся по-своему (jira-http вместо rk-jira), и тогда дубль не ищется.
   const fallback=entry.defaultServer||null,own=fallback?settings.servers.get(fallback):null;
@@ -36,9 +37,11 @@ function survey(cwd,{listFile=null,liveList=null,service:scope=null,plan:process
   // Кандидаты — только совпавшие по адресу или по пути скрипта. Совпадение имени без адреса
   // кандидатом не считается: у meta и meta-anything имя похоже, а точка доступа другая.
   const byAccess=new Map();
-  for(const item of machines.values()){
+  for(const item of candidates.values()){
    if(item.server===fallback||!sameAccess(item,reference))continue;
-   const key=accessOf(item),known=byAccess.get(key);
+   // При установке выбираем только серверы личного профиля. Два имени даже
+   // с одним адресом могут использовать разные учётные записи.
+   const key=initProfile?item.server:accessOf(item),known=byAccess.get(key);
    if(!known||preferCandidate(item,known,bound?.server))byAccess.set(key,item);
   }
   const unique=Array.from(byAccess.values(),item=>({server:item.server,level:item.level,...pick(item),inSession:item.inSession}));
@@ -46,7 +49,8 @@ function survey(cwd,{listFile=null,liveList=null,service:scope=null,plan:process
   const boundCandidate=bound&&ready.find(item=>item.server===bound.server);
   const inSession=lifted.get(server)?.state==='ready';
   let decision='нет дубля';
-  if(inSession)decision=bound?'привязка сохранена':'оставить сервер поставки';
+  const preferPersonal=initProfile&&!bound&&ready.length>0;
+  if(inSession&&!preferPersonal)decision=bound?'привязка сохранена':'оставить сервер поставки';
   else if(!hasStatus&&(unique.length||!bindingKnown))decision='проверить статус клиента';
   else if(hasStatus&&lifted.has(server)&&!lifted.get(server).state)decision='проверить статус клиента';
   else if(!personal&&ready.length)decision='найдено совпадение';
@@ -143,6 +147,22 @@ function survey(cwd,{listFile=null,liveList=null,service:scope=null,plan:process
  return result;
 }
 
+// Для первой привязки нужны согласованные сведения о сервере. machinesOf объединяет
+// адреса клиента и сессии, поэтому при расхождении они могли бы заменить сразу два контура.
+function personalServers(machines,client,sections,lifted,aliases){
+ const defaults=new Set(Object.values(aliases).flatMap(entry=>addresses(sections.get(entry.defaultServer))));
+ return [...machines.values()].filter(item=>{
+  const profile=client.servers.get(item.server);
+  if(!profile||sections.has(item.server)||/^TODO/i.test(item.server))return false;
+  const live=lifted.get(item.server)?.url,configured=addresses(profile);
+  if(live&&configured.length&&!configured.includes(live))return false;
+  // Служебные URL не мешают выбору, если совпадает только один адрес поставки.
+  const matches=new Set(addresses(item).filter(url=>defaults.has(url)));
+  if(live)matches.add(live);
+  return matches.size<=1;
+ });
+}
+
 function settingsOf(cwd){
  const file=inside(cwd,'.gigacode/settings.json'),servers=new Map();
  // Неразобранный файл — не «секций нет»: без этого различия сверка выдавала бы «нет дубля»
@@ -222,7 +242,7 @@ function pick(entry){return entry?{url:entry.url||null,urlKey:entry.urlKey||null
 
 module.exports={survey,settingsOf,machinesOf,sameAccess,addresses};
 
-const USAGE='Настройка: node tools/kit.js access apply --service <алиас> [--reply] [--select <сервер>] [--cli <путь к lib/cli.js>]\nСверка: node tools/kit.js access [survey|plan|status] [--list <файл вывода mcp list>] [--client <файл настроек клиента>] [--process <имя> [--params <файл>]] [--json]';
+const USAGE='Установка: node tools/kit.js access apply --init [--cli <путь к lib/cli.js>]\nНастройка: node tools/kit.js access apply --service <алиас> [--reply] [--select <сервер>] [--cli <путь к lib/cli.js>]\nСверка: node tools/kit.js access [survey|plan|status] [--list <файл вывода mcp list>] [--client <файл настроек клиента>] [--process <имя> [--params <файл>]] [--json]';
 
 // Все сигналы «сверяли было не с чем»: без них пустой список дублей читается как «дублей нет»,
 // хотя сравнение просто не выполнялось. Печатаются в каждом режиме, где есть обычный вывод.
@@ -242,6 +262,7 @@ async function main(){
  for(let i=0;i<args.length;i++){
   const arg=args[i];
   if(arg==='--json')options.json=true;
+  else if(arg==='--init'&&mode==='apply')options.init=true;
   else if(arg==='--reply'&&mode==='apply')options.reply=true;
   else if(Object.hasOwn(flags,arg)&&args[i+1]&&!args[i+1].startsWith('--')){
    const value=args[++i];
@@ -258,7 +279,8 @@ async function main(){
   }else{console.error(USAGE);process.exitCode=2;return;}
  }
  if(mode==='apply'){
-  if(!options.service||options.listFile||options.clientFile||options.plan||options.params||(options.reply&&options.json)){console.error(USAGE);process.exitCode=2;return;}
+  const invalidTarget=options.init?(options.service||options.select||options.reply):!options.service;
+  if(invalidTarget||options.listFile||options.clientFile||options.plan||options.params||(options.reply&&options.json)){console.error(USAGE);process.exitCode=2;return;}
   const result=await require('./access-apply').apply(process.cwd(),options,survey);
   if(result.ok===false)process.exitCode=1;
   if(options.reply&&result.summary&&['finish-setup','unavailable'].includes(result.nextAction)){

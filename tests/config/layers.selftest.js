@@ -153,8 +153,10 @@ try{
  });
  check('personal-only initialization materializes the TODO example without fictional connections',()=>{
   const sample=JSON.parse(fs.readFileSync(path.join(source,'config/my/EXAMPLE.json'),'utf8'));
-  assert.match(sample.profile.name,/TODO/);assert.match(sample.storage.mode,/TODO/);assert.ok(sample.taskStores.length&&sample.codeStores.length);
-  const ready={...sample,teamId:null,profile:{name:'Fixture User',email:'fixture@example.invalid'},storage:{mode:'local'},taskStores:[],codeStores:[],defaults:{},mcpNames:{}};
+  assert.match(sample.profile.name,/TODO/);
+  assert.deepEqual(sample.storage,{mode:'local'});
+  assert.ok(sample.taskStores.length&&sample.codeStores.length);
+  const ready={...sample,teamId:null,profile:{name:'Fixture User',email:'fixture@example.invalid'},taskStores:[],codeStores:[],defaults:{},mcpNames:{}};
   write('config/my/config.json',JSON.stringify(ready));
   const resolved=loadConfig(tmp);assert.equal(resolved.profile.name,'Fixture User');assert.equal(resolved.storage.mode,'local');assert.deepEqual(resolved.taskStores,[]);assert.equal(resolved.team,null);
   write('config/my/config.json',JSON.stringify({...ready,storage:{mode:'repository'}}));assert.throws(()=>loadConfig(tmp),/repositoryUrl/);

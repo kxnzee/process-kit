@@ -15,18 +15,45 @@ function unstagedClientSettings(cwd,git){
    clientOwnedOnly(git('show','HEAD:'+SETTINGS_FILE),fs.readFileSync(file,'utf8'));
  }catch{return false;}
 }
+// Только отсутствие файла в дереве коммита подтверждает первую настройку.
+function savedStorage(readGit,head){
+ const entry=readGit(['ls-tree','-l',head,'--','config/my/config.json']);
+ if(entry==='')return 'missing';
+ const blob=entry?.match(/^100(?:644|755) blob ([0-9a-f]+) +(\d+)\t/);
+ if(!blob)return 'unknown';
+ // Берём размер сохранённого объекта, даже если рабочий файл уже изменился.
+ const content=readGit(['cat-file','blob',blob[1]],Number(blob[2]));
+ if(!content)return 'unknown';
+ try{
+  const mode=JSON.parse(content)?.storage?.mode;
+  return mode==='local'||mode==='repository'?mode:'unknown';
+ }catch{return 'unknown';}
+}
 // Ближайший шаг неготовой копии человек читает в summary, а не выводит из personal.state.
-const UNFINISHED={missing:'Личная копия ещё не создана. Настройка не завершена: нужны выбор команды и способ хранения.',invalid:'Личные настройки повреждены. Пересоздавать копию нельзя, нужна проверка конкретной причины.',incomplete:'Настройка личной копии не завершена. Ближайший шаг — устранить причину из issues.','outside-personal':'Личная копия создана в другой ветке. Настройка продолжится после её открытия.'};
+const UNFINISHED={
+ missing:'Личная копия ещё не создана. Она будет храниться только на этом компьютере. Выберите команду или продолжите без команды.',
+ invalid:'Личные настройки повреждены. Пересоздавать копию нельзя, нужна проверка конкретной причины.',
+ incomplete:'Настройка личной копии не завершена. Ближайший шаг — устранить причину из issues.',
+ 'outside-personal':'Личная копия создана в другой ветке. Настройка продолжится после её открытия.'
+};
 function inspect(cwd){
- const git=(...args)=>{try{return execFileSync('git',args,{cwd,encoding:'utf8',stdio:['ignore','pipe','ignore'],env:{...process.env,GIT_OPTIONAL_LOCKS:'0'}}).trim();}catch{return null;}};
+ function readGit(args,maxBuffer){
+  try{
+   return execFileSync('git',args,{
+    cwd,encoding:'utf8',stdio:['ignore','pipe','ignore'],maxBuffer,
+    env:{...process.env,GIT_OPTIONAL_LOCKS:'0',GIT_NO_LAZY_FETCH:'1'}
+   }).trim();
+  }catch{return null;}
+ }
+ const git=(...args)=>readGit(args);
  const result={version:1,personalReady:false,personal:{state:'unknown',configPresent:null,branch:'unknown'},known:{profile:'unknown',team:'unknown',storage:'unknown'},protection:{hooks:false,push:false},connections:{tasks:0,code:0,access:'not-checked'},configuration:{state:'unknown',files:[],missing:[]},issues:[],summary:[]};
  function finish(state){
   result.personal.state=state;
   if(state==='ready')result.summary.push('Личная копия уже настроена. Повторно создавать её не нужно.');
   if(result.known.team==='without-team')result.summary.push('Выбор «без команды» уже сохранён.');
   if(result.known.team==='selected')result.summary.push('Команда уже выбрана в личных настройках.');
-  if(result.known.storage==='local')result.summary.push('Хранение только на этом компьютере уже выбрано.');
-  if(result.known.storage==='repository')result.summary.push('Хранение в личном репозитории уже выбрано.');
+  if(result.known.storage==='local')result.summary.push('В настройках указано локальное хранение.');
+  if(result.known.storage==='repository'&&state==='ready')result.summary.push('Для личной копии ранее настроен отдельный репозиторий.');
   if(state==='ready')result.summary.push(result.connections.tasks+result.connections.code?'Подключения объявлены; доступ к системам ещё не проверен.':'Подключения к системам пока не настроены.');
   if(result.configuration.state==='incomplete')result.summary.push('В настройках остались незаполненные поля: '+result.configuration.missing.length+'. Личная готовность не означает завершённую настройку подключений.');
   if(!result.personalReady&&UNFINISHED[state])result.summary.push(UNFINISHED[state]);
@@ -83,6 +110,23 @@ function inspect(cwd){
     if(my.profile&&[my.profile.name,my.profile.email].every(value=>typeof value==='string'&&value.trim()&&!gaps.todo(value)))result.known.profile='configured';
     if(my.teamId===null)result.known.team='without-team';else if(typeof my.teamId==='string'&&my.teamId.trim()&&!gaps.todo(my.teamId))result.known.team='selected';
     if(['local','repository'].includes(my.storage?.mode))result.known.storage=my.storage.mode;
+   }
+   // В прерванной установке адрес мог остаться пустым. Сначала определяем,
+   // применим ли вообще прежний режим, затем проверяем обязательные поля.
+   const storage=my?.storage;
+   const legacyStorage=storage?.mode==='repository'||gaps.todo(storage?.mode)||gaps.todo(storage?.repositoryUrl);
+   if(branch==='my'&&head&&legacyStorage){
+    const saved=savedStorage(readGit,head);
+    if(saved==='unknown'){
+     result.issues.push('personal-storage-unavailable');
+     result.summary.push('Не удалось проверить сохранённые настройки личной копии. Проверьте конфигурацию в последнем коммите перед изменением хранения.');
+     return finish('unknown');
+    }
+    if(saved!=='repository'){
+     result.issues.push('personal-storage-local-only');
+     result.summary.push('Для новой личной копии доступно только локальное хранение. Проверьте настройки хранения и защиту от отправки.');
+     return finish('incomplete');
+    }
    }
    loadConfig(cwd,['master','my']);
   }

@@ -22,9 +22,6 @@ origin  https://bitbucket.example/scm/rk/rockit.git (fetch)
 origin  https://bitbucket.example/scm/rk/rockit.git (push)
 ```
 
-Если человек выбрал «ещё в вашем репозитории»: есть remote mine и
-branch.my.pushRemote=mine.
-
 Если человек создал команду urmepk и отправка прошла:
 
 ```
@@ -155,8 +152,6 @@ $ git show --stat 5c0e7aa
 $ git push origin my
 Личную копию нельзя отправить в общий репозиторий.
 error: failed to push some refs ...
-$ git push mine my          # если человек выбрал свой репозиторий
-... успешно
 $ git push origin refs/notes/ai
 Служебные заметки GigaCode не отправляются в общий репозиторий.
 error: failed to push some refs ...

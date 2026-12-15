@@ -313,14 +313,18 @@ async function racingEdit() {
     if (++inspected === 1) write(project, JSON.stringify({ ...settings, permissions: { allow: ['changed'] } }));
     return report;
   };
+  const priorApprovals = process.env.QWEN_CODE_MCP_APPROVALS_PATH;
+  process.env.QWEN_CODE_MCP_APPROVALS_PATH = env.QWEN_CODE_MCP_APPROVALS_PATH;
   const priorHome = process.env.GIGACODE_HOME;
   process.env.GIGACODE_HOME = env.GIGACODE_HOME;
   try {
-    await apply(tmp, { service: alias }, inspect);
+    await apply(tmp, { service: alias, cli: 'client-cli.js' }, inspect);
     return { error: '', before, saved };
   } catch (error) {
     return { error: error.message, before, saved };
   } finally {
+    if (priorApprovals === undefined) delete process.env.QWEN_CODE_MCP_APPROVALS_PATH;
+    else process.env.QWEN_CODE_MCP_APPROVALS_PATH = priorApprovals;
     if (priorHome === undefined) delete process.env.GIGACODE_HOME;
     else process.env.GIGACODE_HOME = priorHome;
   }

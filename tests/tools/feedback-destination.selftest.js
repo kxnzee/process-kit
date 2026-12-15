@@ -161,6 +161,143 @@ try {
     assert.ok(fs.existsSync(path.join(tmp, 'demo.jsonl')));
     assert.equal(feedback('--file', 'demo.jsonl', '--send').reason, 'review-required');
   });
+  check('one login reply resumes only the approved HTTP snapshot after an auth failure', () => {
+    const url = 'http://example.invalid/team.git';
+    const choose = 'Войти один раз';
+    // Stub only the login and Git transport. Run the normal journal and review checks.
+    write('offline.cjs', `
+      const login = require(${JSON.stringify(path.join(source, 'tools/lib/git/feedback-login'))});
+      const network = require(${JSON.stringify(path.join(source, 'tools/lib/git/transport'))});
+      login.issue = () => process.env.TEST_OLD_GIT ? 'cache-unavailable' : undefined;
+      login.open = async () => {
+        if (!process.env.TEST_LOGIN) throw Object.assign(new Error(), { reason: 'login-incomplete' });
+        return { flags: [], env: {}, close() {} };
+      };
+      network.transport = async args => process.env.TEST_LOGIN || (process.env.TEST_PUBLIC && !args.includes('push'))
+        ? { ok: true, out: '' } : { ok: false, reason: 'git-auth' };
+    `);
+    git('remote', 'set-url', 'origin', url);
+    const previous = env.NODE_OPTIONS;
+    env.NODE_OPTIONS = '--require="' + path.join(tmp, 'offline.cjs').replaceAll('\\', '/') + '"';
+    try {
+      const preview = previewSnapshot('--note', 'original');
+      const args = ['--file', preview.source, '--continue', '--note', 'original'];
+      message(choose);
+      assert.equal(feedback(...args).nextAction, 'ask-user');
+      message(reply(preview));
+      message(choose);
+      assert.equal(feedback(...args).nextAction, 'ask-user');
+      message(reply(preview));
+      env.TEST_OLD_GIT = '1';
+      const unsupported = feedback(...args);
+      assert.equal(unsupported.loginIssue, 'cache-unavailable');
+      assert.ok(!unsupported.canLogin && fs.existsSync(preview.source));
+      delete env.TEST_OLD_GIT;
+      assert.equal(feedback(...args, '--login-once').nextAction, 'ask-user');
+      assert.equal(feedback(...args).cause, 'git-auth');
+      message('отмена');
+      message(choose);
+      assert.equal(feedback(...args).nextAction, 'ask-user');
+      message(reply(preview));
+      assert.equal(feedback(...args).cause, 'git-auth');
+      message('1');
+      const resume = [...args, '--login-once'];
+      assert.equal(feedback(...resume).reason, 'login-incomplete');
+      env.TEST_LOGIN = '1';
+      assert.equal(feedback(...args).nextAction, 'ask-user');
+      assert.equal(feedback('--file', preview.source, '--continue', '--note', 'changed').reason, 'review-mismatch');
+      assert.equal(feedback(...resume).sent, true);
+
+      env.TEST_PUBLIC = '1';
+      delete env.TEST_LOGIN;
+      const next = previewSnapshot('--note', 'old');
+      const amended = ['--file', next.source, '--continue', '--previous-note', 'old', '--note', 'updated'];
+      message(reply(next));
+      const denied = feedback(...amended);
+      assert.equal(denied.reason, 'push-failed');
+      assert.equal(denied.canLogin, true);
+      message('войти один раз');
+      env.TEST_LOGIN = '1';
+      assert.equal(feedback(...amended.slice(0, -1), 'different', '--login-once').nextAction, 'ask-user');
+      message('отмена');
+      assert.equal(feedback(...amended, '--login-once').nextAction, 'ask-user');
+      assert.ok(feedback('--file', next.source, '--cancel').cancelled);
+    } finally {
+      if (previous === undefined) delete env.NODE_OPTIONS;
+      else env.NODE_OPTIONS = previous;
+      delete env.TEST_LOGIN;
+      delete env.TEST_PUBLIC;
+      git('remote', 'set-url', 'origin', original);
+    }
+  });
+  check('a lost push response and a failed ancestry check never publish twice', () => {
+    const preview = previewSnapshot();
+    message(reply(preview));
+    const previous = env.NODE_OPTIONS;
+    const before = git('--git-dir', original, 'rev-parse', 'feedback').trim();
+    write('lost-response.cjs', `
+      const child = require('node:child_process');
+      const exec = child.execFileSync;
+      child.execFileSync = (file, args, ...rest) => {
+        if (args.includes('--is-ancestor')) throw Object.assign(new Error('unavailable'), { status: 128 });
+        return exec(file, args, ...rest);
+      };
+      const network = require(${JSON.stringify(path.join(source, 'tools/lib/git/transport'))});
+      const run = network.transport;
+      network.transport = async (args, options) => {
+        const result = await run(args, options);
+        return args.includes('push') && result.ok ? { ok: false, reason: 'git-failed' } : result;
+      };
+    `);
+    env.NODE_OPTIONS = '--require="' + path.join(tmp, 'lost-response.cjs').replaceAll('\\', '/') + '"';
+    let result;
+    try { result = feedback('--file', preview.source, '--continue'); }
+    finally {
+      if (previous === undefined) delete env.NODE_OPTIONS;
+      else env.NODE_OPTIONS = previous;
+    }
+    assert.equal(result.reason, 'push-unverified');
+    assert.equal(git('--git-dir', original, 'rev-list', '--count', before + '..feedback').trim(), '1');
+    assert.equal(feedback('--verify-push', result.commit, '--receipt', result.receipt).verified, true);
+    assert.equal(feedback('--file', preview.source, '--continue').reason, 'review-required');
+    feedback('--file', preview.source, '--cancel');
+  });
+  check('background Git cannot prompt and feedback reports only a safe failure category', () => {
+    const preview = previewSnapshot();
+    message(reply(preview));
+    write('offline-hooks/pre-push', `#!/bin/sh
+test "$GIT_TERMINAL_PROMPT" = 0 && test "$GCM_INTERACTIVE" = never && test -z "$GIT_ASKPASS" || exit 1
+echo "Authentication failed for private-marker" >&2
+exit 1
+`);
+    fs.chmodSync(path.join(tmp, 'offline-hooks/pre-push'), 0o755);
+    git('config', 'core.hooksPath', path.join(tmp, 'offline-hooks'));
+    const before = git('--git-dir', original, 'rev-parse', 'feedback');
+    try {
+      const result = feedback('--file', preview.source, '--continue');
+      assert.equal(result.reason, 'push-failed');
+      assert.equal(result.cause, 'git-auth');
+      assert.ok(!JSON.stringify(result).includes('private-marker'));
+      assert.equal(git('--git-dir', original, 'rev-parse', 'feedback'), before);
+    } finally {
+      git('config', '--unset', 'core.hooksPath');
+      feedback('--file', preview.source, '--cancel');
+    }
+  });
+  check('read-only recovery binds the uncertain commit to the original destination', () => {
+    const { hash } = require('../../tools/lib/runtime/run-storage');
+    const before = git('--git-dir', original, 'rev-parse', 'feedback').trim();
+    const preview = previewSnapshot();
+    const target = hash(JSON.stringify([git('remote', 'get-url', '--push', 'origin').trim(), 'refs/heads/feedback', preview.proposedRecipient]));
+    const args = ['--verify-push', before, '--receipt', hash(target + before)];
+    assert.equal(feedback(...args).verified, true);
+    assert.equal(feedback(...args, '--send').reason, 'invalid-arguments');
+    git('remote', 'set-url', 'origin', other);
+    try { assert.equal(feedback(...args).reason, 'push-destination-changed'); }
+    finally { git('remote', 'set-url', 'origin', original); }
+    assert.equal(git('--git-dir', original, 'rev-parse', 'feedback').trim(), before);
+    feedback('--file', preview.source, '--cancel');
+  });
   check('a private key in an amended comment still blocks the upload after recipient consent', () => {
     const keyBlock = ['-----BEGIN ' + 'RSA PRIVATE KEY-----', 'AA==', '-----END ' + 'RSA PRIVATE KEY-----'].join('\n');
     const preview = previewSnapshot('--note', 'old');

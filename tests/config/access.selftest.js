@@ -1,5 +1,7 @@
 'use strict';
-const c=require('../fixture')(),{tmp,write,fs,path,assert,check}=c;
+const c=require('../fixture')(),{write,fs,path,assert,check}=c;
+// Use the same physical path as the CLI when the temp directory is a link or an 8.3 alias.
+const tmp=fs.realpathSync.native(c.tmp);
 const {execFileSync}=require('node:child_process');
 const {survey}=require('../../tools/lib/config/access');
 const mcpList=require('../../tools/lib/integrations/mcp-list');

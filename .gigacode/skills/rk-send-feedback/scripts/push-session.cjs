@@ -13,6 +13,8 @@ const { parseArgs } = require('node:util');
 const { atomic, hash, lock } = require('../../../../tools/lib/runtime/run-storage');
 const { currentTurn, isUserTurn, authoredText } = require('../../../../tools/lib/integrations/gigacode-turn');
 const { createInterface } = require('node:readline');
+const once = require('../../../../tools/lib/git/feedback-login');
+const { transport: gitTransport, retryRead } = require('../../../../tools/lib/git/transport');
 const { problems } = require('../../../../tools/lib/git/commit-guard');
 
 const MAX_BYTES = 32 * 1024 * 1024;
@@ -42,7 +44,7 @@ function git(args, options = {}) {
     return { ok: true, out: out.trim() };
   } catch (error) {
     return {
-      ok: false,
+      ok: false, status: error.status,
       out: String(error.stdout ?? '').trim(),
     };
   }
@@ -222,9 +224,9 @@ function questionCursor(journal) {
   catch { return; }
 }
 
-async function journalEvidence(journal, since, reply, confirmation = null) {
+async function journalEvidence(journal, since, reply, { confirmation = null, loginAfter, allowLogin } = {}) {
   if (!journal.file) return {};
-  let file;
+  let file, resumed = false;
   try {
     file = await fs.promises.open(journal.file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
     const stat = await file.stat({ bigint: true });
@@ -237,12 +239,21 @@ async function journalEvidence(journal, since, reply, confirmation = null) {
       let row;
       try { row = JSON.parse(line); } catch { confirmation = null; continue; }
       if (!isUserTurn(row, journal.session)) continue;
-      confirmation = typeof row.uuid === 'string' &&
+      // The agent interprets the login choice. Only that one turn may follow
+      // the original recipient approval. Never replace the approval with it.
+      const text = authoredText(row);
+      const human = typeof row.uuid === 'string' && row.uuid && text &&
         (!row.subtype || row.subtype === 'mid_turn_user_message') &&
         ![row.source, row.promptSource, row.origin?.kind].includes('cron') &&
-        !row.systemPayload?.attachmentReferences?.length && authoredText(row) === reply ? row.uuid : null;
+        !row.systemPayload?.attachmentReferences?.length;
+      if (human && !resumed && allowLogin && confirmation && confirmation === loginAfter) {
+        resumed = true;
+        continue;
+      }
+      resumed = false;
+      confirmation = human && text === reply ? row.uuid : null;
     }
-    return { cursor, confirmation };
+    return { cursor, confirmation, resumed };
   } catch { return {}; }
   finally { if (file) await file.close(); }
 }
@@ -255,6 +266,7 @@ function question(record) {
     proposedRecipient: record.label,
     summary: record.review.cursor
       ? (previousRecipient ? 'Получатель изменился. ' : '') +
+        (record.label.startsWith('http://') ? 'По HTTP журнал передаётся без шифрования. ' : '') +
         `Отправить полный журнал сессии в ветку ${branch}? Для подтверждения пришлите строку ниже.\n\n${reply}`
       : 'Для подтверждения нужен журнал текущего диалога GigaCode. После его подключения повторите проверку снимка.',
   };
@@ -262,6 +274,7 @@ function question(record) {
 
 function askRecipient(record, target, label, cursor) {
   const previous = record.target && record.target !== target ? record.label : undefined;
+  delete record.review.loginAfter;
   record.target = target;
   record.label = label;
   Object.assign(record.review, { id: randomUUID(), cursor, reply: `Отправить в ${label}`, previousRecipient: previous });
@@ -344,7 +357,9 @@ async function continueReview(options, journal, { owner, target, label, turn, de
   const reviewedBuffers = amending ? [payload.buffers[0], ...readNote(options['previous-note'], options['previous-note-file'])] : payload.buffers;
   if (prior.digest !== hash(JSON.stringify([source, ...reviewedBuffers.map(hash)]))) fail('review-mismatch');
   const reply = prior.reply ?? `Отправить журнал в ${label}, ветка ${branch}`;
-  const evidence = await journalEvidence(journal, prior.cursor, reply);
+  const digest = amending ? hash(JSON.stringify([source, ...payload.buffers.map(hash)])) : prior.digest;
+  const loginAfter = prior.loginAfter?.digest === digest ? prior.loginAfter.confirmation : null;
+  const evidence = await journalEvidence(journal, prior.cursor, reply, { loginAfter, allowLogin: options['login-once'] });
   const result = payloadInfo(payload);
   const prepared = withReviews(records => {
     const record = pending(records);
@@ -354,15 +369,37 @@ async function continueReview(options, journal, { owner, target, label, turn, de
     }
     if (turn) record.lastTurn = turn;
     if (record.target !== target) return askRecipient(record, target, label, evidence.cursor);
-    if (!evidence.confirmation) return question(record);
+    if (!evidence.confirmation || (options['login-once'] && !evidence.resumed)) return question(record);
     return { authorized: true, id: record.id, reviewId: prior.id, snapshot: record.snapshots.includes(source),
-      label, reply, cursor: evidence.cursor, confirmation: evidence.confirmation };
+      label, reply, cursor: evidence.cursor, confirmation: evidence.confirmation, resumed: evidence.resumed };
   });
   if (!prepared.authorized) {
     if (options.continue) return { ...result, ...prepared };
     fail(prepared.previousRecipient ? 'push-destination-changed' : 'recipient-confirmation-required', prepared);
   }
-  const sent = await send(destination, prepared, payload.buffers, journal);
+  let sent;
+  try { sent = await send(destination, prepared, payload.buffers, journal); }
+  catch (error) {
+    if (['fetch-failed', 'push-failed'].includes(error.reason) && error.details?.cause === 'git-auth' &&
+        !prepared.resumed && /^https?:\/\//i.test(destination)) {
+      const issue = once.issue(destination);
+      withReviews(records => {
+        const record = records.find(row => row.id === prepared.id);
+        // An authenticated write can be required even after a public read.
+        // Restore only the claim whose rejection was verified, never a new review.
+        if (error.reason === 'push-failed' && record && !record.review) record.review = prior;
+        if (record?.review?.id !== prepared.reviewId) return;
+        if (issue) {
+          error.details.loginIssue = issue;
+          return;
+        }
+        record.review.loginAfter = { confirmation: prepared.confirmation, digest };
+        error.details.canLogin = true;
+      });
+    }
+    if (error.reason === 'push-unverified') error.details.receipt = hash(target + error.details.commit);
+    throw error;
+  }
   try { finishReview(prepared, payload); } catch { /* The remote commit is authoritative. */ }
   return { ...result, sent: true, ...sent };
 }
@@ -374,6 +411,8 @@ function claimReview(prepared) {
     const record = records.find(row => row.id === prepared.id);
     if (record?.review?.id !== prepared.reviewId) fail('review-required');
     delete record.review;
+    // Rotate the claim so a delayed failure cannot revive a superseded review.
+    record.id = prepared.id = randomUUID();
   });
 }
 
@@ -413,51 +452,89 @@ function cancelReview(file) {
   return { ok: true, cancelled: true, sent: false };
 }
 
-function readRemoteTip(destination, fetchedRef, transport) {
-  const result = transport(['ls-remote', '--heads', '--', destination, branchRef]);
-  if (!result.ok) fail('fetch-failed', { branch });
+async function readRemoteTip(destination, fetchedRef, transport) {
+  const result = await retryRead(() => transport(['ls-remote', '--heads', '--', destination, branchRef]));
+  if (!result.ok) fail('fetch-failed', { branch, cause: result.reason, step: 'ls-remote' });
   if (!result.out) return null;
   const [tip, ref] = result.out.split(/\s+/);
   if (ref !== branchRef || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(tip)) fail('fetch-failed', { branch });
   if (git(['cat-file', '-e', tip + '^{commit}']).ok) return tip;
-  const fetch = transport(['fetch', '--quiet', '--no-tags', '--no-write-fetch-head', '--', destination, branchRef + ':' + fetchedRef]);
+  const fetch = await retryRead(() => transport(['fetch', '--quiet', '--no-tags', '--no-write-fetch-head',
+    '--', destination, branchRef + ':' + fetchedRef]));
+  if (!fetch.ok) fail('fetch-failed', { branch, cause: fetch.reason, step: 'fetch' });
   const fetched = git(['rev-parse', '--verify', fetchedRef + '^{commit}']);
-  if (!fetch.ok || !fetched.ok) fail('fetch-failed', { branch });
+  if (!fetched.ok) fail('fetch-failed', { branch });
   return fetched.out;
 }
 
 function ancestor(before, after) {
-  return git(['merge-base', '--is-ancestor', before, after]).ok;
+  const result = git(['merge-base', '--is-ancestor', before, after]);
+  if (result.ok) return true;
+  return result.status === 1 ? false : null;
 }
 
-async function send(destination, prepared, buffers, journal) {
-  assertNoBlockedSecrets(buffers);
+async function withRemote(destination, run, loginOnce = false) {
+  let login;
   // A relative local path may have the same name as a different Git remote.
   const endpoint = destination.includes(':') || path.isAbsolute(destination) ? destination : path.resolve(repo, destination);
   const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'rk-feedback-git-'));
   const fetchedRef = 'refs/rockit-feedback/' + randomUUID();
-  const inIndex = args => git(args, { env: { ...process.env, GIT_INDEX_FILE: path.join(temporary, 'index') } });
-  const must = (result, step) => {
-    if (!result.ok) fail('git-operation-failed', { step });
-    return result.out;
-  };
-  const makeTree = (base, entries, blobs) => {
-    must(inIndex(base ? ['read-tree', base] : ['read-tree', '--empty']), 'read-tree');
-    entries.forEach((entry, index) => {
-      must(inIndex(['update-index', '--add', '--cacheinfo', '100644,' + blobs[index] + ',' + entry]), 'update-index');
-    });
-    return must(inIndex(['write-tree']), 'write-tree');
-  };
   try {
     // Git expands a URL once. Bind a fresh alias directly to the reviewed push
     // endpoint for both fetch and push, even when origin has its own pushurl.
     const alias = 'rk-feedback-' + randomUUID() + '://';
     const config = path.join(temporary, 'destination.gitconfig');
     for (const rule of ['insteadOf', 'pushInsteadOf']) {
-      must(git(['config', '--file', config, 'url.' + endpoint + '.' + rule, alias]), 'bind-destination');
+      if (!git(['config', '--file', config, 'url.' + endpoint + '.' + rule, alias]).ok) {
+        fail('git-operation-failed', { step: 'bind-destination' });
+      }
     }
-    const transport = args => git(['-c', 'include.path=' + config, ...args]);
-    let tip = readRemoteTip(alias, fetchedRef, transport);
+    if (loginOnce) login = await once.open(destination);
+    let remaining = 60000;
+    const transport = async args => {
+      const start = performance.now();
+      const result = await gitTransport(['-c', 'include.path=' + config, ...(login?.flags || []), ...args], {
+        cwd: repo, env: login?.env, timeout: Math.min(20000, remaining),
+      });
+      remaining -= performance.now() - start;
+      return result;
+    };
+    return await run({ alias, fetchedRef, transport, temporary, expired: () => remaining <= 0 });
+  } finally {
+    login?.close();
+    git(['update-ref', '-d', fetchedRef]);
+    try { fs.rmSync(temporary, { recursive: true, force: true }); } catch { /* Preserve the push outcome. */ }
+  }
+}
+
+// Resolve an uncertain response for this exact push. No path here can publish.
+async function verifyPush(destination, target, commit, receipt) {
+  if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(commit) || receipt !== hash(target + commit)) {
+    fail('push-destination-changed');
+  }
+  return withRemote(destination, async ({ alias, fetchedRef, transport }) => {
+    const latest = await readRemoteTip(alias, fetchedRef, transport);
+    if (!latest || !ancestor(commit, latest)) fail('push-unverified', { branch, commit });
+    return { ok: true, sent: true, verified: true, branch, commit };
+  });
+}
+
+async function send(destination, prepared, buffers, journal) {
+  assertNoBlockedSecrets(buffers);
+  return withRemote(destination, async ({ alias, fetchedRef, transport, temporary, expired }) => {
+    const inIndex = args => git(args, { env: { ...process.env, GIT_INDEX_FILE: path.join(temporary, 'index') } });
+    const must = (result, step) => {
+      if (!result.ok) fail('git-operation-failed', { step });
+      return result.out;
+    };
+    const makeTree = (base, entries, blobs) => {
+      must(inIndex(base ? ['read-tree', base] : ['read-tree', '--empty']), 'read-tree');
+      entries.forEach((entry, index) => {
+        must(inIndex(['update-index', '--add', '--cacheinfo', '100644,' + blobs[index] + ',' + entry]), 'update-index');
+      });
+      return must(inIndex(['write-tree']), 'write-tree');
+    };
+    let tip = await readRemoteTip(alias, fetchedRef, transport);
     const blobs = buffers.map(buffer => must(git(['hash-object', '-w', '--stdin'], { input: buffer }), 'hash-object'));
     const stem = folder + '/' + slug(personalName()) + '_' + stamp(new Date());
     const extensions = buffers.length === 2 ? ['.jsonl', '.md'] : ['.jsonl'];
@@ -480,28 +557,31 @@ async function send(destination, prepared, buffers, journal) {
       const message = 'обратная связь: ' + path.basename(entries[0], '.jsonl');
       const commit = must(git(['commit-tree', tree, ...(tip ? ['-p', tip] : []), '-m', message]), 'commit-tree');
       if (pushDestination() !== destination || recipientLabel(destination) !== prepared.label) fail('push-destination-changed');
-      const latestReply = await journalEvidence(journal, prepared.cursor, prepared.reply, prepared.confirmation);
+      const latestReply = await journalEvidence(journal, prepared.cursor, prepared.reply, { confirmation: prepared.confirmation });
       if (latestReply.confirmation !== prepared.confirmation) fail('confirmation-no-longer-current', { sent: false });
       prepared.cursor = latestReply.cursor;
+      if (expired()) fail('git-timeout', { step: 'before-push' });
       if (attempt === 0) claimReview(prepared);
-      const pushed = transport(['push', '--', alias, commit + ':' + branchRef]);
+      const pushed = await transport(['push', '--porcelain', '--', alias, commit + ':' + branchRef]);
       if (pushed.ok) return { entries, commit };
 
       // Query again before retrying so a lost response cannot cause a second upload.
       let latest;
-      try { latest = readRemoteTip(alias, fetchedRef, transport); }
-      catch { fail('push-unverified', { branch, commit }); }
-      if (latest && ancestor(commit, latest)) return { entries, commit };
-      if (attempt === 0 && latest && latest !== tip && (!tip || ancestor(tip, latest))) {
+      try { latest = await readRemoteTip(alias, fetchedRef, transport); }
+      catch (error) { fail('push-unverified', { branch, commit, cause: error.details?.cause || pushed.reason }); }
+      const applied = latest ? ancestor(commit, latest) : false;
+      if (applied) return { entries, commit };
+      if (applied === null) fail('push-unverified', { branch, commit });
+      if (pushed.reason === 'git-rejected' && attempt === 0 && latest && latest !== tip && (!tip || ancestor(tip, latest))) {
         tip = latest;
         continue;
       }
-      fail('push-failed', { branch, commit });
+      if (['git-timeout', 'git-network', 'git-failed'].includes(pushed.reason)) {
+        fail('push-unverified', { branch, commit, cause: pushed.reason });
+      }
+      fail('push-failed', { branch, commit, cause: pushed.reason });
     }
-  } finally {
-    git(['update-ref', '-d', fetchedRef]);
-    fs.rmSync(temporary, { recursive: true, force: true });
-  }
+  }, prepared.resumed);
 }
 
 async function main() {
@@ -517,7 +597,10 @@ async function main() {
       'previous-note-file': { type: 'string' },
       send: { type: 'boolean' },
       continue: { type: 'boolean' },
+      'login-once': { type: 'boolean' },
       cancel: { type: 'boolean' },
+      'verify-push': { type: 'string' },
+      receipt: { type: 'string' },
     } }));
   } catch {
     fail('invalid-arguments');
@@ -526,6 +609,7 @@ async function main() {
     if (!options.file || Object.keys(options).length !== 2) fail('invalid-arguments');
     return cancelReview(options.file);
   }
+  if (options['login-once'] !== undefined && !options.continue) fail('invalid-arguments');
   if (options.continue !== undefined) {
     if (!options.continue || options.send !== undefined) fail('invalid-arguments');
     options.send = options.continue;
@@ -535,10 +619,14 @@ async function main() {
   const amending = options['previous-note'] !== undefined || options['previous-note-file'] !== undefined;
   if (amending && !options.send) fail('invalid-arguments');
   const destination = pushDestination();
-  const journal = sessionJournal();
   const label = recipientLabel(destination);
   if (!label || /[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/u.test(label)) fail('push-destination-unavailable');
   const target = hash(JSON.stringify([destination, branchRef, label]));
+  if (options['verify-push'] !== undefined || options.receipt !== undefined) {
+    if (!options['verify-push'] || !options.receipt || Object.keys(options).length !== 2) fail('invalid-arguments');
+    return verifyPush(destination, target, options['verify-push'], options.receipt);
+  }
+  const journal = sessionJournal();
   const session = process.env.QWEN_CODE_SESSION_ID;
   const owner = session ? hash(session) : null;
   const context = { destination, target, label, owner, turn: currentTurn(repo) };

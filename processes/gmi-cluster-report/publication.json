@@ -18,7 +18,7 @@
     "actions/find-mail-contacts/ACTION.md": "0d72615067bde50d8c0bc5057216dc84b9e6f54e063fc941e22295a032f8a655",
     "actions/find-mail-contacts/contracts/people-map.json": "5a76130e751d86f68e73279f22508616ae46f9a296f16971e3f5b8e02eeea642",
     "actions/find-mail-contacts/runtime.js": "e1fd6824160b2f2649d4d1399724c9fc313e249d76633f22e9bf1afda67c4db1",
-    "actions/find-mail-contacts/scripts/build-map.js": "224d1411d9ea251a866eac81e1ce62e6d02a755480de34649f4415fdb9eab2d6",
+    "actions/find-mail-contacts/scripts/build-map.js": "8ad47899765e8fbd0f9596e71ccf967478d4f948201672f631ec34ac9203ec21",
     "actions/find-mail-contacts/scripts/poll-ldap.js": "5aedc43d1e88b939e667b3ff6b88c90e360cdd63f552dbdc241c309d4315e2c8",
     "actions/find-mail-contacts/scripts/probe-mail.js": "909dc7237bef2cfcab745d35d3e8782911ef153b3ef9592242638d2e73df2e4a",
     "actions/read-score-table/ACTION.md": "368e1aec4352cfca8849b23e92d7216564a240671147b3aad59abc59d7ebdd9e",

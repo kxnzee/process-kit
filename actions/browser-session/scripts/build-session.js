@@ -11,8 +11,7 @@
 // второй — шагу нечего читать, и это должно попасть в основание, а не в молчаливое «готово».
 const fs = require('node:fs'), path = require('node:path');
 
-const SAFE = require('../../../tools/lib/core/safe-path');
-const PATHS = require('../../../tools/lib/core/paths');
+const { openRun, writeInputs } = require('../../../tools/lib/integrations/action-inputs');
 const { hostOf, appPartOf, signsOf } = require('../runtime');
 
 function readJson(file) {
@@ -22,16 +21,8 @@ function readJson(file) {
 }
 
 function main() {
-  const cwd = process.cwd();
-  const raw = String(process.argv[2] || '').replace(/\\/g, '/').replace(/\/$/, '').replace(/\/\.run$/, '');
-  const output = path.basename(raw);
-  if (!PATHS.validRunFolderName(output)) throw new Error('Нужен точный output прогона');
-  const folder = SAFE.inside(cwd, 'outputs/' + output);
-  if (raw !== output && path.resolve(cwd, raw) !== path.resolve(folder)) throw new Error('Путь должен указывать на outputs/<output> этой копии');
-  const dir = SAFE.inside(folder, '.run');
-  const state = JSON.parse(fs.readFileSync(SAFE.inside(dir, 'state.json'), 'utf8'));
-  const card = require('../../../tools/lib/integrations/gigacode-run').run(cwd, 'next', { output });
-
+  const ctx = openRun(process.cwd(), process.argv[2], 'browser-session');
+  const { dir, state } = ctx;
   const inputs = path.join(dir, 'inputs');
   const status = readJson(path.join(inputs, 'browser-status.json'));
   if (!status || !status.порт) {
@@ -87,10 +78,7 @@ function main() {
     основание: ready ? note : (reasons.join('; ') || 'причина не названа — состояние перечитать')
   };
 
-  fs.mkdirSync(inputs, { recursive: true });
-  fs.writeFileSync(path.join(inputs, 'session.json'), JSON.stringify(value, null, 1));
-  const spec = { ...card.save, content: value };
-  fs.writeFileSync(path.join(inputs, `save-${spec.step}.json`), JSON.stringify(spec));
+  const { spec, files } = writeInputs(ctx, 'session.json', value);
 
   console.log(JSON.stringify({
     шаг: spec.step,
@@ -101,7 +89,7 @@ function main() {
     рабочийХост: value.рабочийХост,
     готовоКЧтению: value.готовоКЧтению,
     основание: value.основание,
-    файлов: ['inputs/session.json', `inputs/save-${spec.step}.json`]
+    файлов: files
   }, null, 1));
 }
 

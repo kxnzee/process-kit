@@ -16,6 +16,7 @@
 //
 // Артефакт, шаг и переход ниже должны совпадать с карточкой шага в PROCESS.md: журнал сверяет их
 // при сохранении и отвергает расхождение.
+const { openRun, writeInputs } = require('../../../tools/lib/integrations/action-inputs');
 const fs = require('node:fs'), path = require('node:path'), zlib = require('node:zlib');
 
 const STEP = 'lookup-mail', ARTIFACT = 'people-map', NEXT_STEP = 'assess';
@@ -38,16 +39,11 @@ function sheetCells(file, orgTitle, cwd=process.cwd()) {
 }
 function runContext(value,cwd=process.cwd()){
   const safe=require('../../../tools/lib/core/safe-path');
-  const raw=String(value||'').replace(/\\/g,'/').replace(/\/$/,'').replace(/\/\.run$/,'');
-  const output=path.basename(raw);
-  if(!require('../../../tools/lib/core/paths').validRunFolderName(output))throw new Error('Нужен точный output прогона');
-  const folder=safe.inside(cwd,'outputs/'+output);
-  if(raw!==output&&path.resolve(cwd,raw)!==path.resolve(folder))throw new Error('Путь должен указывать на outputs/<output> этой копии');
-  const card=require('../../../tools/lib/integrations/gigacode-run').run(cwd,'next',{output});
-  const dir=safe.inside(folder,'.run'),state=JSON.parse(fs.readFileSync(safe.inside(dir,'state.json'),'utf8'));
+  const ctx=openRun(cwd,value,'find-mail-contacts');
+  const {dir,state}=ctx;
   const artifact=state.artifacts?.['score-table'];if(!artifact)throw new Error('Нет сохранённой таблицы score-table');
   const scores=JSON.parse(fs.readFileSync(safe.inside(dir,artifact),'utf8'));
-  return {output,dir,state,scores,card};
+  return {...ctx,scores};
 }
 function savedQueries(raw,from,to){
   const states={};
@@ -62,7 +58,7 @@ function savedQueries(raw,from,to){
 }
 function pollInput(value,from,to){
   const ctx=runContext(value);
-  if(ctx.card.operation!=='model'||ctx.card.action!=='find-mail-contacts')throw new Error('Опрос разрешён только после begin текущего find-mail-contacts');
+  if(ctx.card.operation!=='model')throw new Error('Опрос разрешён только после begin текущего find-mail-contacts');
   if(!Number.isInteger(from)||!Number.isInteger(to)||from<0||to<from||to-from>40)throw new Error('Нужен диапазон до 40 строк');
   const raw=require('../../../tools/lib/core/safe-path').inside(ctx.dir,'inputs/mail-batches/raw');
   fs.mkdirSync(raw,{recursive:true});
@@ -176,7 +172,6 @@ function main() {
   const offlineAt = process.argv.indexOf(OFFLINE);
   const offline = offlineAt > 0 ? String(process.argv[offlineAt + 1] || DEFAULT_OFFLINE_REASON) : '';
   const ctx=runContext(process.argv[2]),RUN=ctx.dir,state=ctx.state,params=state.params||{};
-  if(!['model','execute'].includes(ctx.card.operation)||!ctx.card.save?.attemptId||ctx.card.action!=='find-mail-contacts')throw new Error('Сначала begin текущего шага find-mail-contacts');
   const XLSX=offline?'':process.argv[3]||params.scoreFile||'';
   const ORG_TITLE=offline?'':process.argv[4]||params.companyColumn||'';
   const SERVER=offline?'':process.argv[5]||params.mailServer||'автопоиск по email';
@@ -236,8 +231,6 @@ function main() {
     map[who] = rec;
   });
 
-  fs.mkdirSync(path.join(RUN, 'inputs'), { recursive: true });
-  fs.writeFileSync(path.join(RUN, 'inputs', 'people-map.json'), JSON.stringify(map, null, 1));
   const detail = [];
   for (const [who, rec] of Object.entries(map)) {
     if (rec.email) continue;
@@ -251,13 +244,11 @@ function main() {
       записей: cards.map((c) => [c.contractor ? '[B]' : '', c.disabled ? 'откл' : 'жив', c.post || '-', c.org || '-'].join(' ')).join(' || ')
     });
   }
-  fs.writeFileSync(path.join(RUN, 'inputs', 'people-no-email.json'), JSON.stringify(detail, null, 1));
-  fs.writeFileSync(path.join(RUN, 'inputs', 'people-narrow-needed.json'), JSON.stringify(narrow, null, 1));
-  const stepName = ctx.card.save.step;
-  const spec = {...ctx.card.save,content:map};
-  fs.writeFileSync(path.join(RUN, 'inputs', 'save-' + stepName + '.json'), JSON.stringify(spec));
+  const { spec, files } = writeInputs(ctx, 'people-map.json', map, {
+    'people-no-email.json': detail, 'people-narrow-needed.json': narrow
+  });
   console.log(JSON.stringify({
-    опрос: offline ? 'пропущен — справочник не опрашивался' : 'живой', шаг: stepName,
+    опрос: offline ? 'пропущен — справочник не опрашивался' : 'живой', шаг: spec.step,
     строкВВыгрузке: (ART.employees || []).length, цель: goalRaw || 'не задана — карта на все строки',
     адресатов: Object.keys(map).length, внеСпискаАдресатов: notRecipient,
     адресом: withEmail, выборомИзНескольких: picks, безАдреса: Object.keys(map).length - withEmail - picks,
@@ -266,7 +257,7 @@ function main() {
     подрядом: Object.values(map).filter((r) => r['подряд']).length,
     подрядИзВыгрузки: [...kindOf.values()].filter((v) => /Подрядчик/i.test(v)).length,
     нужнаПерепроверкаВДереве: narrow.length,
-    файлы: ['inputs/people-map.json', 'inputs/people-no-email.json', 'inputs/people-narrow-needed.json', 'inputs/save-' + stepName + '.json']
+    файлы: files
   }, null, 1));
 }
 

@@ -11,6 +11,7 @@ const { root } = require('../../core/paths');
 const { inside } = require('../../core/safe-path');
 const { NAME, owner } = require('../../entities/process-model');
 const { definitionFiles } = require('../../entities/process-dependencies');
+const { levelOf } = require('../../config/process-settings');
 const { archive: zip } = require('../../core/zip');
 const { unpack: unzip } = require('../../core/unzip');
 
@@ -40,7 +41,7 @@ function personalFiles(cwd, name) {
   const receipt = `processes/${name}/publication.json`;
   if (fs.existsSync(inside(cwd, receipt))) {
     try {
-      for (const file of Object.keys(JSON.parse(fs.readFileSync(inside(cwd, receipt), 'utf8')).files || {})) files.push(file);
+      for (const file of Object.keys(JSON.parse(fs.readFileSync(inside(cwd, receipt), 'utf8')).files || {})) files.push(file.replace(/\\/g, '/'));
     } catch (error) {
       if (error instanceof SyntaxError) throw new Error(`${receipt}: некорректный JSON, набор файлов не определён`);
       throw error;
@@ -51,7 +52,7 @@ function personalFiles(cwd, name) {
     // Личный контекст передаётся вместе с определением; неполная тема не блокирует набор.
     if (fs.existsSync(inside(cwd, context))) files.push(...walk(cwd, context));
   }
-  return unique(files.map(file => file.replace(/\\/g, '/')));
+  return unique(files);
 }
 function walk(cwd, folder) {
   const found = [];
@@ -64,9 +65,16 @@ function walk(cwd, folder) {
   return found;
 }
 
-function entry(cwd, file) {
+// Пути Git и манифеста используют только '/'. Не переименовываем чужие файлы
+// при проверке: на Windows обратная черта и конечные точки меняют смысл пути.
+const privateNames = new Set(['outputs', '.history', '.git', 'worktrees', '.run', '.runs', '.gigacode',
+  '.gigacode-extension-install.json', '.gigaide', '.idea', '.vscode', '.ds_store', 'thumbs.db']);
+function entry(file) {
   const parts = file.split('/');
-  if (parts.some(part => ['outputs', '.history', '.git', 'worktrees'].includes(part)) || /^\.env(?:\.|$)/.test(parts.at(-1)) || file === 'config/my/config.json') return { file, level: null, team: null };
+  if (parts.length < 3 || parts.some(part => !part || /[\\:\0]|[. ]$/.test(part) ||
+      privateNames.has(part.toLowerCase()) || /^\.env/i.test(part)) ||
+      levelOf(file) || /(?:^|\/)config\/my\/(?:config\.json$|processes\/)/i.test(file)) return { level: null };
+  if (['processes', 'actions', 'adapters'].includes(parts[0]) && !NAME.test(parts[1])) return { level: null };
   let level = owner(parts[0] === 'processes' || parts[0] === 'actions' || parts[0] === 'adapters' ? parts[1] : '');
   if (parts[0] === 'context') {
     const scoped = file.match(/^context\/(master|team|my)\//);
@@ -75,10 +83,38 @@ function entry(cwd, file) {
   return { file, level: level.level, team: level.team };
 }
 
+// Режим из Git не зависит от того, поддерживает ли рабочая ФС исполняемый бит.
+function gitModes(output) {
+  const modes = new Map();
+  for (const line of output.toString().split('\0')) {
+    if (line) modes.set(line.slice(line.indexOf('\t') + 1), line.slice(0, 6));
+  }
+  return modes;
+}
+
+// Сравниваем готовое дерево приёма с HEAD, индексом и рабочими файлами.
+// Git сам учитывает core.filemode. В --raw -z каждая запись без переименований
+// состоит из заголовка и пути, разделённых NUL. Новые файлы не конфликтуют.
+function modeConflicts(git, tree, base) {
+  const conflicts = new Map();
+  function compare(...args) {
+    const rows = git(...args, '--raw', '-z', '--no-renames', '--diff-filter=MT', '--').toString().split('\0');
+    for (let i = 0; i + 1 < rows.length; i += 2) {
+      const [incoming, local] = rows[i].slice(1).split(' ');
+      if (incoming !== local) conflicts.set(rows[i + 1], `режим Git отличается (местный ${local}, в наборе ${incoming})`);
+    }
+  }
+  compare('diff-tree', '-r', tree, base);
+  compare('diff-index', '--cached', tree);
+  if (process.platform !== 'win32') compare('diff-index', tree);
+  return conflicts;
+}
+
 // Строки содержимого набора и защита от случайной передачи чужих правок.
 function plan(cwd, requested) {
   const git = repository(cwd);
   const processes = unique(requested.map(personalName));
+  const modes = gitModes(git('ls-files', '--stage', '-z'));
   const dirty = new Set(
     git('status', '--porcelain', '-z').toString().split('\0').filter(Boolean)
       .map(line => line.length > 3 ? line.slice(3) : line)
@@ -87,16 +123,14 @@ function plan(cwd, requested) {
   const sources = [], excluded = [], missing = [];
   for (const name of processes) {
     const files = personalFiles(cwd, name);
-    const present = files.map(file => inside(cwd, file)).filter(full => fs.existsSync(full));
-    if (!present.length) throw new Error('Нет файлов определения ' + name);
     for (const file of files) {
-      const found = entry(cwd, file);
-      if (!file.startsWith(`processes/${name}/`) && found.level !== 2) { excluded.push({ process: name, path: file, reason: found.level === 0 || found.level === 1 ? 'общая зависимость: получатель берёт свою копию' : 'файл вне личного слоя' }); continue; }
+      const found = entry(file);
+      if (found.level !== 2) { excluded.push({ process: name, path: file, reason: found.level === 0 || found.level === 1 ? 'общая зависимость: получатель берёт свою копию' : 'файл вне личного слоя' }); continue; }
       const full = inside(cwd, file);
       if (!fs.existsSync(full)) { missing.push({ process: name, path: file }); continue; }
       const stat = fs.lstatSync(full);
       if (!stat.isFile()) { excluded.push({ process: name, path: file, reason: 'символическая ссылка или не файл' }); continue; }
-      sources.push({ process: name, path: file, mode: stat.mode & 0o111 ? '100755' : '100644', sha256: hash(fs.readFileSync(full)) });
+      sources.push({ process: name, path: file, mode: modes.get(file) || (stat.mode & 0o111 ? '100755' : '100644'), sha256: hash(fs.readFileSync(full)) });
     }
   }
   const files = unique(sources.map(item => item.path));
@@ -131,15 +165,6 @@ function baseOf(cwd, git, commit) {
   return null;
 }
 
-// Разрешение файла на коммите; sha256 считается по байтам содержимого, как в publication.json.
-function version(git, commit, file) {
-  const listed = git('--literal-pathspecs', 'ls-tree', '-z', commit, '--', file).toString().split('\0').find(Boolean);
-  if (!listed) return null;
-  const match = listed.match(/^(\d+) blob ([0-9a-f]+)\t/);
-  if (!match) throw new Error('Неподдерживаемая запись дерева: ' + file);
-  return { mode: match[1], sha256: hash(git('cat-file', 'blob', match[2])) };
-}
-
 function topic(value) {
   if (value === undefined) return 'personal';
   if (typeof value !== 'string' || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(value)) throw new Error('Тема передачи: строчные латинские буквы, цифры и дефис');
@@ -147,48 +172,31 @@ function topic(value) {
 }
 
 // Набор из личной рабочей копии и набор из чужого коммита собираются одинаково.
-function expand(cwd, { commit, sources }) {
+function expand(cwd, { commit, sources, base }) {
   const git = repository(cwd);
   if (!commit) throw new Error('Нужен коммит с файлами передачи');
   const listed = new Map(git('ls-tree', '-r', '-z', commit).toString().split('\0').filter(Boolean).map(item => [item.slice(item.indexOf('\t') + 1), item]));
-  const files = sources ?? [...listed.keys()].map(file => ({ path: file, mode: listed.get(file).split(' ')[0] }));
+  if (base && listed.size !== sources.length) throw new Error('Дерево передачи не совпадает с манифестом');
   // Временный индекс в отдельном файле: рабочий индекс вызывающего остаётся нетронутым.
   const index = path.join(os.tmpdir(), `rockit-share-index-${crypto.randomUUID()}`);
   const staged = (...args) => execFileSync('git', args, {
     cwd, stdio: ['pipe', 'pipe', 'pipe'], maxBuffer: 512 * 1024 * 1024, env: { ...process.env, GIT_INDEX_FILE: index },
   });
   try {
-    staged('read-tree', '--empty');
-    for (const item of files) {
+    // При приёме изменяем только пути манифеста поверх зафиксированной основы получателя.
+    // Данные и права берём из дерева передачи, включая отсутствующие в рабочей папке файлы.
+    staged('read-tree', base || '--empty');
+    for (const item of sources) {
       const line = listed.get(item.path);
       if (!line) throw new Error('Файла нет в коммите: ' + item.path);
       const [mode, type, object] = line.slice(0, line.indexOf('\t')).split(' ');
-      if (type !== 'blob' || !['100644', '100755'].includes(mode) || !['100644', '100755'].includes(item.mode)) throw new Error('Неверный режим файла: ' + item.path);
-      if (item.sha256 && hash(git('cat-file', 'blob', object)) !== item.sha256) throw new Error('Содержимое файла не совпадает с манифестом: ' + item.path);
+      if (type !== 'blob' || !['100644', '100755'].includes(mode)) throw new Error('Неверный режим файла: ' + item.path);
+      if (hash(git('cat-file', 'blob', object)) !== item.sha256) throw new Error('Содержимое файла не совпадает с манифестом: ' + item.path);
       staged('update-index', '--add', '--cacheinfo', `${mode},${object},${item.path}`);
     }
     return staged('write-tree').toString().trim();
   } finally {
     for (const file of [index, `${index}.lock`]) fs.rmSync(file, { force: true });
-  }
-}
-
-// Дерево приёмной ветки: файлы набора с коммита передачи поверх текущего индекса получателя.
-// Временный индекс не трогает рабочий индекс; без замены весь остальной индекс сохраняется.
-function merge(cwd, { files }) {
-  const git = repository(cwd);
-  const index = path.join(os.tmpdir(), `rockit-share-in-index-${crypto.randomUUID()}`);
-  const staged = (...args) => execFileSync('git', args, {
-    cwd, stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 512 * 1024 * 1024, env: { ...process.env, GIT_INDEX_FILE: index },
-  });
-  try {
-    staged('read-tree', 'HEAD');
-    for (const file of files) {
-      staged('--literal-pathspecs', 'update-index', '--add', '--remove', '--', file);
-    }
-    return staged('write-tree').toString().trim();
-  } finally {
-    for (const leftover of [index, `${index}.lock`]) fs.rmSync(leftover, { force: true });
   }
 }
 
@@ -274,10 +282,13 @@ function apply(cwd, { bundle, message } = {}) {
     const folder = unpacking ?? path.dirname(given);
     // Имя архива несёт дату и определение, поэтому bundle ищется по манифесту внутри.
     if (unpacking) {
-      unzip(given, unpacking);
-      const manifests = fs.readdirSync(unpacking).filter(item => /^my-share-.+\.json$/.test(item));
-      if (manifests.length !== 1) throw new Error(`В архиве передачи нужен один манифест my-share-<имя>.json: найдено ${manifests.length}`);
-      const bundle = manifests[0].replace(/\.json$/, '.bundle');
+      const entries = unzip(given, unpacking, names => {
+        const manifest = names.find(item => /^my-share-[a-z0-9-]+\.json$/.test(item));
+        if (names.length !== 2 || !manifest || !names.includes(manifest.replace(/\.json$/, '.bundle'))) {
+          throw new Error('Неверный состав архива передачи. Нужны только манифест и соответствующий bundle.');
+        }
+      });
+      const bundle = entries.find(item => item.endsWith('.bundle'));
       return review(cwd, { file: path.join(unpacking, bundle), message, archive: given });
     }
     return review(cwd, { file: given, message, archive: null });
@@ -301,50 +312,44 @@ function review(cwd, { file, message, archive }) {
   const git = repository(cwd);
   git('bundle', 'verify', file);
   const commit = manifest.head;
-  const foreign = Object.keys(manifest.files).filter(item => !manifest.processes.some(name => item.startsWith(`processes/${name}/`)) && entry(cwd, item).level !== 2);
+  const foreign = Object.keys(manifest.files).filter(item => entry(item).level !== 2);
   if (foreign.length) throw new Error('В наборе есть файлы вне личного слоя: ' + foreign.join(', '));
   for (const name of manifest.processes) personalName(name);
   let baseReachable = true;
   try { git('cat-file', '-e', `${manifest.base}^{commit}`); }
   catch { baseReachable = false; }
   const name = manifest.processes[0];
+  if (manifest.processes.length !== 1 || manifest.branch !== 'share/' + name ||
+      !Object.hasOwn(manifest.files, 'processes/' + name + '/PROCESS.md')) {
+    throw new Error('В манифесте нужен один личный процесс и его ветка передачи');
+  }
   const target = 'share-in/' + name;
   if (git('for-each-ref', '--format=%(objectname)', 'refs/heads/' + target).toString().trim()) throw new Error(`Ветка ${target} уже существует: приём выполнен ранее; удалите её отдельным решением, если нужен повтор`);
-  const receiving = PREFIX + 'in/' + name;
-  git('update-ref', '-d', receiving);
-  git('fetch', '--quiet', file, `refs/heads/${manifest.branch}:${receiving}`);
-  const incoming = git('rev-parse', '--verify', receiving).toString().trim();
-  if (incoming !== manifest.head) { git('update-ref', '-d', receiving); throw new Error('Принят другой коммит, чем в манифесте'); }
-  const mismatched = [];
-  for (const [item, digest] of Object.entries(manifest.files)) {
-    const found = version(git, incoming, item);
-    if (!found || found.sha256 !== digest) mismatched.push(item);
-  }
-  if (mismatched.length) { git('update-ref', '-d', receiving); throw new Error('Содержимое не совпадает с манифестом: ' + mismatched.join(', ')); }
-  // Дерево собранного коммита: передача несёт только файлы набора. Лишние или недостающие
-  // пути отклоняются, иначе принятое дерево молча стёрло бы остальные файлы получателя.
-  const listed = new Set(git('ls-tree', '-r', '--name-only', '-z', incoming).toString().split('\0').filter(Boolean));
-  const extra = [...listed].filter(item => !(item in manifest.files));
-  const lacked = Object.keys(manifest.files).filter(item => !listed.has(item));
-  if (extra.length || lacked.length) {
+  const base = git('rev-parse', '--verify', 'HEAD').toString().trim();
+  const receiving = PREFIX + 'in/' + crypto.randomUUID();
+  const sources = Object.entries(manifest.files).map(([path, sha256]) => ({ path, sha256 }));
+  let tree;
+  try {
+    git('fetch', '--quiet', '--no-tags', '--no-write-fetch-head', file, `refs/heads/${manifest.branch}:${receiving}`);
+    const incoming = git('rev-parse', '--verify', receiving).toString().trim();
+    if (incoming !== manifest.head) throw new Error('Принят другой коммит, чем в манифесте');
+    tree = expand(cwd, { commit: incoming, sources, base });
+  } finally {
     git('update-ref', '-d', receiving);
-    throw new Error('Дерево передачи не совпадает с манифестом: ' + [...extra, ...lacked].join(', '));
   }
-  // У коммита передачи нет родителя, поэтому деревьев каталогов копии получателя в нём нет:
-  // дерево приёмной ветки собирается из проверенного набора поверх текущего индекса.
-  const tree = merge(cwd, { files: Object.keys(manifest.files) });
   const conflicts = [];
+  const modes = modeConflicts(git, tree, base);
   for (const item of Object.keys(manifest.files)) {
     const full = inside(cwd, item);
-    if (!fs.existsSync(full)) continue;
-    const stat = fs.lstatSync(full);
-    if (!stat.isFile()) { conflicts.push({ path: item, reason: 'на месте файла не обычный файл' }); continue; }
-    if (hash(fs.readFileSync(full)) !== manifest.files[item]) conflicts.push({ path: item, reason: 'файл уже есть с другим содержимым' });
+    const stat = fs.lstatSync(full, { throwIfNoEntry: false });
+    const reasons = [];
+    if (stat && !stat.isFile()) reasons.push('на месте файла не обычный файл');
+    else if (stat && hash(fs.readFileSync(full)) !== manifest.files[item]) reasons.push('файл уже есть с другим содержимым');
+    if (modes.has(item)) reasons.push(modes.get(item));
+    if (reasons.length) conflicts.push({ path: item, reason: reasons.join(', ') });
   }
-  const picked = git('commit-tree', tree, '-p', 'HEAD', '-m', message ?? `share-in: ${name}`).toString().trim();
-  git('update-ref', 'refs/heads/' + target, picked);
-  // Проверенная ветка приёма — и есть приём: временная ссылка больше не нужна.
-  git('update-ref', '-d', receiving);
+  const picked = git('commit-tree', tree, '-p', base, '-m', message ?? `share-in: ${name}`).toString().trim();
+  git('update-ref', 'refs/heads/' + target, picked, '');
   const files = Object.keys(manifest.files);
   return {
     processes: manifest.processes,
@@ -354,7 +359,7 @@ function review(cwd, { file, message, archive }) {
     files,
     conflicts,
     branch: target,
-    publishedTo: PREFIX + 'in/' + name,
+    publishedTo: 'refs/heads/' + target,
     summary: conflicts.length ? 'Есть совпадающие пути: разберите файлы вручную' : 'Набор принят в отдельную ветку',
     next: [
       'Пересмотрите файлы: git show --stat ' + target,

@@ -44,10 +44,12 @@ function safe(root, name) {
   return target;
 }
 
-function unpack(file, folder) {
+function unpack(file, folder, validateNames) {
   const data = fs.readFileSync(file);
+  const entries = directory(data);
+  if (validateNames) validateNames(entries.map(entry => entry.name));
   const written = [];
-  for (const entry of directory(data)) {
+  for (const entry of entries) {
     const nameLength = data.readUInt16LE(entry.local + 26);
     const extraLength = data.readUInt16LE(entry.local + 28);
     const from = entry.local + 30 + nameLength + extraLength;

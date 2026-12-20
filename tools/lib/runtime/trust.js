@@ -43,47 +43,13 @@ const shortId=/^[\p{L}\p{N}][\p{L}\p{N}._-]{0,255}$/u;
 function journalReference(reference){
  return shortId.test(reference)?reference:'sha256:'+hash(reference);
 }
-function markdownLiteral(value){
- return value.replace(/[\x00-\x1f\x7f\u2028\u2029\u202a-\u202e\u2066-\u2069]/gu,' ').replace(/[\\`*_{}\[\]()<>#!|~]/g,'\\$&');
-}
-// The visible question links to the existing run summary. The link title binds the
-// client transcript to the request without asking the person to repeat a machine ID.
-function dialogueQuestion(request,decision,reference){
- const folder='outputs/'+encodeURIComponent(request.run)+'/';
- const runLink='[этом запуске](<'+folder+'итог.md> "'+request.id+'")';
- let scope=(request.description?markdownLiteral(request.description):'действие')+' в '+runLink;
- if(request.inputFiles?.length){
-  const links=request.inputFiles.map(file=>'['+markdownLiteral(file)+'](<'+folder+'.run/'+encodeURIComponent(file)+'>)');
-  scope+=' (сохранённые условия: '+links.join(', ')+')';
- }
- if(reference!==undefined && shortId.test(normalizeReference(reference))){
-  const literal=markdownLiteral(reference.trim());
-  if(decision==='applied')return 'Вы проверили результат ('+scope+') и видите запись '+literal+'?';
-  if(decision==='not-applied')return 'Вы проверили результат ('+scope+') и получили окончательный отказ '+literal+'?';
- }
- switch(decision){
-  case 'retry':return 'Повторить '+scope+'?';
-  case 'applied':return 'Если вы видите результат ('+scope+'), пришлите идентификатор созданной записи.';
-  case 'not-applied':return 'Если вы проверили окончательный отказ ('+scope+'), пришлите идентификатор отказа.';
-  default:throw new Error('Неизвестный вопрос об операции');
- }
-}
-function userReply(environment,request,decision,reference){
- const question=dialogueQuestion(request,decision);
- const confirmation=reference!==undefined && shortId.test(reference)?dialogueQuestion(request,decision,reference):undefined;
- const uuid=environment.confirmUserReply?.({question,confirmation,decision,reference});
- if(typeof uuid!=='string'||!uuid.trim())throw new Error('Нужен ответ человека на вопрос текущей карточки в журнале GigaCode');
- return uuid;
-}
-function observedEffect(environment,challenge,effect,outcome){
+// CLI callers report a structured outcome. The agent interprets the conversation.
+// A definitive refusal may have no provider identifier. Never invent one.
+function observedEffect(challenge,effect,outcome){
  if(!['mcp','user'].includes(effect?.source)||effect.requestId!==challenge.id||effect.outcome!==outcome)
-  throw new Error('Нужен фактический исход '+outcome+' для текущей попытки и идентификатор подтверждающей записи или ответа');
- const reference=normalizeReference(effect.reference);
- if(effect.source==='user'){
-  const userTurnUuid=userReply(environment,challenge,outcome,reference);
-  return {verification:'user-reported',requestId:challenge.id,outcome,reference:journalReference(reference),userTurnUuid};
- }
- if(outcome!=='applied')throw new Error('Для not-applied нужно подтверждение человека или проверенный ответ адаптера с operationId');
- return {verification:'agent-observed',requestId:challenge.id,outcome,reference:journalReference(reference)};
+  throw new Error('Нужен фактический исход '+outcome+' для текущей попытки');
+ const result={verification:effect.source==='user'?'user-reported':'agent-observed',requestId:challenge.id,outcome};
+ if(outcome==='applied'||effect.reference!==undefined)result.reference=journalReference(normalizeReference(effect.reference));
+ return result;
 }
-module.exports={request,verify,conversationApproval,observedEffect,operationId,userReply,dialogueQuestion};
+module.exports={request,verify,conversationApproval,observedEffect,operationId};

@@ -29,18 +29,18 @@ JSON-строка на месте пути не принимается. Посл
 | Операция | Поля spec | Когда выполнять |
 |---|---|---|
 | start | process, mode: local/live/demo; необязательные date (только по явному требованию), slug, title, inputText, params, explicitParams, files | Один раз до первого действия. |
-| next | output; при сверке необязательный effectReference — уже известный короткий идентификатор записи | Получить проверенную карточку следующего шага без выполнения. |
+| next | output | Получить проверенную карточку следующего шага без выполнения. |
 | choose | output, step текущей развилки, target; decision для model/user; для user — смысл явного ответа человека, approval: {source: adapter, requestId, proof} необязателен | Зафиксировать разрешённую ветку; поддерживает цепочки развилок. Затем next. |
 | recover | output | Завершить прерванную запись и получить следующую карточку без повтора внешнего действия. |
-| retry | output, attemptId, effect: {source: user, requestId, outcome: not-applied, reference} | Только если карточка допускает not-applied. Для адаптерной операции хост проверяет receipt с source=adapter, requestId и proof. Передай его как effect либо вложи в effect.receipt при source=user. Штатный CLI оставляет такую попытку открытой. |
+| retry | output, attemptId, effect: {source: mcp или user, requestId, outcome: not-applied, reference?} | Только при подтверждённом отсутствии записи для этой попытки. Команда сама ничего не отправляет. |
 | execute | output, step; attemptId для уже начатой попытки | Выполнить объявленную локальную функцию и сохранить результат. Не вызывает MCP и не выполняет act. |
-| begin | output, step; для live act approval: {source: conversation, requestId, outcome: approved} или готовый spec карточки повтора. При userApprovalQuestion дождись согласия в ответ на отдельное сообщение с вопросом карточки | Только текущий узел после choose. Параметры находятся в `pending.params`, идентификатор попытки — в `pending.id`. |
-| save | output, step, attemptId, artifact, extension: json/md/txt, content, next; для live act effect: {source: mcp или user, requestId, outcome: applied, reference} | При source=user нужен ответ человека на вопрос из userEffectQuestions. Передай artifact и next из шага, JSON content — объект, текст — строка. |
+| begin | output, step; для live act approval: {source: conversation, requestId, outcome: approved} | Только текущий узел после choose. Параметры находятся в `pending.params`, идентификатор попытки — в `pending.id`. |
+| save | output, step, attemptId, artifact, extension: json/md/txt, content, next; для live act effect: {source: mcp или user, requestId, outcome: applied, reference} | Передай artifact и next из шага, JSON content — объект, текст — строка. |
 | enter | output, step | Для узла процесс:, step — узел родителя, не имя ребёнка. |
 | leave | output | После end ребёнка; возвращает параметры и продолжение родителя. |
 | finish | output, resultName; необязательный summary | После конца корневого маршрута без pending и без stack. |
 | publish | output, artifact, name | После finish, только если рядом с главным результатом нужен ещё один артефакт прогона: отчёт при черновике письма. |
-| fail | output, reason; для pending live act effect: {source: user, requestId, outcome: not-applied, reference} | Безопасная причина. Для pending act действуют те же требования к исходу, что и при retry. |
+| fail | output, reason; для pending live act effect: {source: mcp или user, requestId, outcome: not-applied, reference?} | Безопасная причина. Для pending act действуют те же требования к исходу, что и при retry. |
 | diagnose | output | По процедуре rk-diagnose после передачи точного output и безопасных фактов; не повторяет процесс. |
 
 Start возвращает state.params, entities, connections, readFiles (точки входа);
@@ -65,15 +65,23 @@ delegation:"agent" и требование передать шаг отдель�
 процесса или готовые ответы тестов не использовать. Для live нужны доступные средства
 чтения; для шагов с подключением также нужны connections и доступный MCP. Для act
 требуется разрешение на конкретное внешнее изменение. В approval используй
-approvalRequest.id, в effect — effectRequest.id из текущей карточки. Reference
-содержит короткий идентификатор ответа или записи у провайдера. Источник mcp означает результат подключения, user — результат, который человек сам проверил для текущей попытки.
-Если человек ответил ссылкой на вопрос карточки, передай её для сверки с репликой.
-В журнале RocKit останется только её SHA-256. При неизвестном исходе оставь pending и продолжи сверку через recover.
+approvalRequest.id, в effect — effectRequest.id из текущей карточки. Для `applied` передай в `reference` идентификатор записи
+или ссылку на подтверждение. При `not-applied` номер отказа можно опустить,
+если система его не выдала. Не подставляй текст диалога или выдуманный номер.
+В журнале RocKit вместо ссылки остаётся только её SHA-256.
+
+`source=mcp` означает исход, установленный через подключение. `source=user`
+означает результат личной проверки человека. Агент сам интерпретирует ответ,
+контроллер не читает переписку. Если исход не установлен, не вызывай
+`retry` или `fail` для этой попытки. Сохрани pending и продолжи сверку через recover.
 
 Для live act с согласием из диалога компактный ответ `begin` содержит `pending.operationId`.
 Если провайдер поддерживает ключ идемпотентности, передай это значение при первом вызове.
 В карточке `reconcile` от `next` или `recover` тот же ключ находится в поле `operationId`.
 При разрешённом повторе той же записи ключ сохраняется, а попытка получает новый `pending.id`.
+Сам ключ не разрешает повтор. После `retry` получи `next` и используй обычный
+`begin` с текущим `approvalRequest.id`. Если поручение действует и условия записи
+сохранились, не переспрашивай согласие. При отмене прекрати работу.
 
 На branch используйте decisionMode карточки. При code выбор проверяется branchRule
 процесса; при model агент проверяет условия и передаёт непустой decision. Контроллер

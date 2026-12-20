@@ -19,7 +19,8 @@ const BUNDLE_FILE = '.gigacode/mcp/localmcp.bundle';
 const CONFIG_PATHS = [SETTINGS_FILE, 'config/master/config.json', 'config/team/config.json', 'config/my/EXAMPLE.json'];
 const GROUPS = [
   ['actions', /^actions\//], ['adapters', /^adapters\//], ['processes', /^processes\//],
-  ['context', /^context\//], ['skills', /^\.gigacode\/skills\//], ['hooks', /^\.gigacode\/hooks\//],
+  ['context', /^context\//], ['skills', /^\.gigacode\/skills\//], ['hooks', /^\.gigacode\/hooks\/pre-(?:commit|push)$/],
+  ['clientHooks', /^\.gigacode\/hooks\/(?!pre-(?:commit|push)$)/],
   ['references', /^\.gigacode\/references\//],
   ['platform', /^tools\//],
 ];
@@ -637,6 +638,7 @@ function updatePlan(cwd, wanted, externalGit) {
     ['platform', 'Изменён расчёт копии', 'такие правки свидетелем не покрываются: задетые сценарии нужно проверить живым прогоном'],
     ['skills', 'Изменены регламенты запуска', 'регламент не входит в снимок допуска: как сценарий идёт теперь, показывает живой прогон'],
     ['references', 'Изменены методики выполнения', 'методика шага не входит в снимок допуска: как сценарий идёт теперь, показывает живой прогон'],
+    ['clientHooks', 'Изменены хуки GigaCode', 'после обновления проверьте их работу в новой сессии клиента'],
     ['hooks', 'Изменены файлы защиты коммита и отправки', 'защита вне снимка допуска: после слияния её переустанавливают'],
   ].filter(([group]) => changes[group].length)
     .map(([group, label, note]) => ({ group, files: changes[group].length, filesLabel: `${changes[group].length} ${fileWord(changes[group].length)}`, label, note }));
@@ -745,7 +747,7 @@ function updatePlan(cwd, wanted, externalGit) {
   // Распаковку архива поставки согласования не требуют: файлы поставки ставит агент (rk-install-local-mcp).
   if (mcp.need === 'unpack') install.push(installStep(STEPS.unpack, 'agent', 'слияние приносит другой архив серверов доступа: распаковку поверх рабочей установки выполняет агент'));
   if (changes.settings.mcpServersChanged) install.push(installStep(STEPS.approve, 'consent', mcp.need === 'unpack' ? 'после распаковки нужны подтверждения серверов: список покажу, подтверждение выполню по твоему согласию' : 'сами серверы прежние, но изменились секции подключений: подтверждение сбрасывается, список покажу, подтверждение выполню по твоему согласию'));
-  if (changes.settings.mcpServersChanged || changes.skills.length) install.push(installStep(STEPS.restart, 'human', 'сессию перезапускает человек — только после этого клиент покажет новые скиллы и подтверждённые серверы'));
+  if (changes.settings.mcpServersChanged || changes.skills.length || changes.clientHooks.length) install.push(installStep(STEPS.restart, 'human', 'сессию перезапускает человек — только после этого клиент покажет новые скиллы и подтверждённые серверы'));
   if (running.length) install.push(installStep(STEPS.runs, 'human', 'есть открытые прогоны: обновление меняет хеши, next/recover могут заблокироваться'));
   // Готовность копии сверяет агент, и только после слияния: это последний шаг обновления, а не дело человека.
   install.push(installStep(STEPS.ready, 'agent', 'последним шагом после слияния проверить готовность копии и назвать только то, что требует действий'));

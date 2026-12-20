@@ -301,9 +301,12 @@ try {
     release('v2.1.4', 'Pull request #115: Скиллы: дополнена инструкция настройки, добавлен проверочный скилл', () => {
       put('.gigacode/skills/rk-init/SKILL.md', read('.gigacode/skills/rk-init/SKILL.md') + '\n## Дополнение выпуска\n');
       put('.gigacode/skills/rk-preview/SKILL.md', '# Проверочный скилл\n');
+      put('.gigacode/hooks/preview.cjs', '// GigaCode\n');
       put('docs/release-note.md', 'Заметка выпуска: сущности копии она не меняет.\n');
     });
     const skills = updatePlan(tmp);
+    assert.deepEqual(skills.changes.clientHooks, ['.gigacode/hooks/preview.cjs']);
+    assert.ok(!steps(skills).includes(STEPS.protection), 'хук клиента не меняет защиту Git');
     assert.ok(skills.changes.skills.some(file => file.startsWith('.gigacode/skills/')), 'скиллы попали в состав выпуска');
     // Правки вне сущностей человек слышит одной строкой, поэтому счётчик и список должны сходиться:
     // по одному только числу свернуть список по правилу 10/5 невозможно.

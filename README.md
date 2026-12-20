@@ -79,8 +79,8 @@ RocKit описывает такой прогон один раз и делае�
 
 ## Быстрый старт
 
-Нужны Node.js 22 или новее и Git — проверяются
-`node --version` и `git --version`. Ссылки установки в SberUserSoft собраны в
+Для CLI нужны Node.js 22 или новее и Git. Для [локальных MCP](.gigacode/skills/rk-install-local-mcp/SKILL.md)
+выберите Node.js 22 или 24. Проверьте версии командами `node --version` и `git --version`. Ссылки установки в SberUserSoft собраны в
 [инструкции установки](about/instraction.html). Клиент GigaCode открывает эту папку как обычный проект.
 
 ```bash

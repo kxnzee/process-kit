@@ -55,8 +55,7 @@ if ((opt.demo || opt.params) && !opt.process) { console.error('--demo/--params �
 
 // Зависший git (замоканный индекс, сетевая ФС, credential-промпт) вешает проверку навсегда,
 // а правила читают деревья целиком: обрыв по времени и явный предел вывода вместо ожидания.
-const GIT_TIMEOUT_MS = 30000;
-const GIT_MAX_BUFFER = 64 * 1024 * 1024;
+const { GIT_TIMEOUT_MS, GIT_MAX_BUFFER } = require('../git/read');
 
 function git(argv, cwd) {
   try {

@@ -1,12 +1,17 @@
 # CLI, параметры и результат
 
-Из корня репозитория простые операции вызывай без spec-файла:
+Простые операции вызывай по одной из корня репозитория. Подставляй имя output из
+карточки без префикса `outputs/`. Сохраняй указанный порядок флагов.
 
 ```text
 node tools/kit.js run next --output <output>
 node tools/kit.js run begin --output <output> --step <step>
 node tools/kit.js run execute --output <output> --step <step>
+node tools/kit.js run enter --output <output> --step <step>
+node tools/kit.js run leave --output <output>
+node tools/kit.js run recover --output <output>
 node tools/kit.js run finish --output <output> --result-name <имя-файла>
+node tools/kit.js run publish --output <output> --artifact <артефакт> --result-name <имя-файла>
 ```
 
 Поля бери из карточки, не угадывай. `output` — имя папки, например
@@ -16,7 +21,25 @@ node tools/kit.js run finish --output <output> --result-name <имя-файла>
 `slug` либо явный `output`. Для уже начатой попытки передай `--attempt-id` из
 карточки. По умолчанию ответ компактный; `--full` возвращает полный снимок.
 
-Сложный spec для start, choose и внешних шагов передавай через stdin: `node tools/kit.js run <операция> --stdin`.
+## Сохранение результата шага
+
+1. Если действие уже сохранило результат, продолжай с `next`. Если помощник
+   подготовил `save-<step>.json`, используй его путь без копирования.
+2. Иначе возьми карточку `save` текущего шага целиком, добавь `content`, а для
+   подтверждённой внешней записи ещё и `effect` по правилам ниже. Для `write_file`
+   укажи абсолютный `file_path` до `<outputDir>/.run/inputs/save-<attemptId>.json`.
+   Возьми `outputDir` и идентификатор попытки из карточки. В `content` передай
+   сериализованный JSON целиком. Не записывай данные через командную строку.
+3. Из корня копии вызови отдельную команду с относительным путём
+   `node tools/kit.js run save outputs/<output>/.run/inputs/save-<attemptId>.json`
+   или ту же команду с файлом помощника. После успешной записи CLI убирает
+   служебный файл. Предупреждение об очистке не требует повтора шага.
+   При ошибке оставь файл для исправления или восстановления. Не удаляй его вручную.
+
+## Другие операции
+
+Для start, choose, внешнего begin, retry и fail решение остаётся у клиента.
+Передай spec через stdin командой `node tools/kit.js run <операция> --stdin`.
 Запускай процесс с аргументами и `input: JSON.stringify(spec)` через Node.js
 `execFileSync`, без shell-склейки пользовательского текста; JSON-файл при этом не нужен.
 Если инструмент не поддерживает stdin, совместим прежний вызов `run <операция> <spec.json>`.
@@ -39,7 +62,7 @@ JSON-строка на месте пути не принимается. Посл
 | enter | output, step | Для узла процесс:, step — узел родителя, не имя ребёнка. |
 | leave | output | После end ребёнка; возвращает параметры и продолжение родителя. |
 | finish | output, resultName; необязательный summary | После конца корневого маршрута без pending и без stack. |
-| publish | output, artifact, name | После finish, только если рядом с главным результатом нужен ещё один артефакт прогона: отчёт при черновике письма. |
+| publish | output, artifact, name (флаг `--result-name`) | После finish, только если рядом с главным результатом нужен ещё один артефакт прогона: отчёт при черновике письма. |
 | fail | output, reason; для pending live act effect: {source: mcp или user, requestId, outcome: not-applied, reference?} | Безопасная причина. Для pending act действуют те же требования к исходу, что и при retry. |
 | diagnose | output | По процедуре rk-diagnose после передачи точного output и безопасных фактов; не повторяет процесс. |
 

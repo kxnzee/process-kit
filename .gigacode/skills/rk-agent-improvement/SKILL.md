@@ -10,8 +10,11 @@ argument-hint: "[onboarding|initial|setup-schedule|background]"
 
 # Agent Improvement
 
-Выполняй команды из корня текущей рабочей копии. В примерах `review` означает
-`node "<базовая папка скилла>/scripts/review.cjs"` с абсолютным путём к скрипту.
+Выполняй команды из корня текущей рабочей копии. Для скилла из этой копии
+`review` означает `node .gigacode/skills/rk-agent-improvement/scripts/review.cjs`,
+а `schedule` — `node .gigacode/skills/rk-agent-improvement/scripts/schedule.cjs`.
+Если скилл установлен отдельно, используй абсолютный путь к соответствующему
+скрипту в его базовой папке.
 
 Команды `apply` и `verify` принимают JSON из stdin. В Windows запиши
 тот же JSON в отдельный временный файл UTF-8 внутри `.history/rk-agent-improvement/`
@@ -103,8 +106,6 @@ argument-hint: "[onboarding|initial|setup-schedule|background]"
    сам по себе не разрешает менять проект или регистрировать эффект.
 
 ## Расписание
-
-`schedule` ниже означает `node "<базовая папка скилла>/scripts/schedule.cjs"` из корня копии.
 
 1. Включай фон только по явной просьбе. Переведи выбранные дни и время в пятичастное cron-выражение
    по местному времени планировщика. Уточни время, если человек назвал только день.

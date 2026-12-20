@@ -70,6 +70,18 @@
     }
   },
   "hooks": {
+    "PermissionRequest": [
+      {
+        "matcher": "^(Skill|skill|Agent|agent|run_shell_command|Write|write_file)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node .gigacode/hooks/permissions.cjs",
+            "timeout": 5000
+          }
+        ]
+      }
+    ],
     "PreToolUse": [
       {
         "matcher": "^(Edit|Write|edit|write_file)$",

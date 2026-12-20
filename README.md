@@ -62,7 +62,7 @@ RocKit описывает такой прогон один раз и делае�
 | `adapters/<имя>/` | 4 описания систем (`jira`, `bitbucket`, `wiki-page`, `mail-contacts`) и образец | общий уровень; команда добавляет свою новую систему |
 | `context/<master/team/my>/<тема>/CONTEXT.md` | термины, правила формулировок, предметные уточнения | все уровни |
 | `config/<master/team/my>/` | общие безопасные defaults, настройки команды, личный выбор и свои подключения | по уровням |
-| `tools/kit.js` | единый CLI: `processes`, `skills`, `definition`, `action`, `entities`, `run`, `config`, `setup-status`, `mcp-check`, `check`, `test`, `hooks-install`, `promote-plan` | только общий уровень |
+| `tools/kit.js` | единый CLI: `processes`, `skills`, `definition`, `action`, `entities`, `run`, `config`, `setup-status`, `update-plan`, `copy-state`, `mcp-check`, `check`, `test`, `hooks-install`, `promote-plan` | только общий уровень |
 | `.gigacode/skills/rk-agent-improvement/` | скилл GigaCode для предложений и проверки их эффекта | отдельный каталог со скриптами |
 | `tests/` | наборы самотестов раскладки, контрактов и маршрутов | только общий уровень |
 | `docs/`, `about/` | архитектура, раскладка, презентация и примеры результатов | только общий уровень |
@@ -79,7 +79,7 @@ RocKit описывает такой прогон один раз и делае�
 
 ## Быстрый старт
 
-Нужны Node.js 22 или 24 и Git — проверяются
+Нужны Node.js 22 или новее и Git — проверяются
 `node --version` и `git --version`. Ссылки установки в SberUserSoft собраны в
 [инструкции установки](about/instraction.html). Клиент GigaCode открывает эту папку как обычный проект.
 

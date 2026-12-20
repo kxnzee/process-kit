@@ -18,11 +18,17 @@ const DECLARED = 'QWEN_CODE_CLI';
 // Ожидание живого списка: на машине настройки `mcp list` обходил все подключения за 74,6 с, поэтому
 // прежнее ожидание в 30 с убивало вызов по SIGTERM и привязка была невозможна в принципе.
 const WAIT = 120000;
+// Ответ богатой копии (десятки секций подключений) больше дефолтных 1 МиБ Node: без явной границы
+// вызов падал бы с ERR_CHILD_PROCESS_STDOUT_MAXBUFFER и читался бы как «интерфейс ответил отказом»,
+// хотя интерфейс отвечал нормально — снимок просто не влезал в буфер.
+const MAX_BUFFER = 32 * 1024 * 1024;
 const REASONS = {
   'entry-missing': 'переданный вход интерфейса не найден',
   'entry-not-cli': 'переданный вход не запускает режим команд',
   'client-missing': 'командный интерфейс не установлен и не найден в PATH',
   'list-timeout': 'интерфейс не ответил за отведённое время',
+  'budget-exhausted': 'общий бюджет ожидания исчерпан и вызов не выполнялся',
+  'output-too-large': 'ответ интерфейса превысил ограничение буфера',
   'list-failed': 'интерфейс ответил отказом',
 };
 
@@ -93,11 +99,15 @@ function run(cwd, argv, { cli = null, timeout = WAIT } = {}) {
   if (!target) return { ok: false, reason, source };
   try {
     const output = execFileSync(target.command, [...target.args, ...argv],
-      { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout });
+      { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout, maxBuffer: MAX_BUFFER });
     return { ok: true, output, source };
   } catch (error) {
     const code = (error && error.code) || '';
     if (code === 'ENOENT') return { ok: false, reason: 'client-missing', source, skipped: skipped || [] };
+    // Длинный ответ и отказ — разные вещи: первое лечится переданным выводом (--list), второе — интерфейсом.
+    if (code === 'ERR_CHILD_PROCESS_STDOUT_MAXBUFFER' || code === 'ERR_CHILD_PROCESS_STDERR_MAXBUFFER') {
+      return { ok: false, reason: 'output-too-large', source, maxBuffer: MAX_BUFFER };
+    }
     if ((error && error.killed) || (error && error.signal) || code === 'ETIMEDOUT') {
       return { ok: false, reason: 'list-timeout', source, timeout };
     }
@@ -108,4 +118,4 @@ function run(cwd, argv, { cli = null, timeout = WAIT } = {}) {
 const list = (cwd, options) => run(cwd, ['mcp', 'list'], options);
 const secrets = (cwd, options) => run(cwd, ['mcp', 'list-secrets'], options);
 
-module.exports = { ENV, DECLARED, WAIT, REASONS, installs, resolve, run, list, secrets };
+module.exports = { ENV, DECLARED, WAIT, MAX_BUFFER, REASONS, installs, resolve, run, list, secrets };

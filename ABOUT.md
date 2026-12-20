@@ -96,13 +96,19 @@ outputs/
 
 Чтобы обновить общую часть, получите выбранный выпуск вместе с `origin/master`.
 Явная ссылка на `master` нужна и в копии, склонированной только с веткой команды.
-Сливайте тег после успешной проверки, что он входит в историю `origin/master`.
+Сливайте тег после успешной проверки, что он входит в историю `origin/master`. Метку берут
+из существующих выпусков: `git tag --sort=-v:refname`.
 
 ```bash
 git fetch --tags --no-prune-tags origin "refs/heads/master:refs/remotes/origin/master" &&
-git merge-base --is-ancestor refs/tags/v0.2.0 origin/master &&
-git merge refs/tags/v0.2.0
+git merge-base --is-ancestor refs/tags/<выбранный выпуск> origin/master &&
+git merge refs/tags/<выбранный выпуск>
 ```
+
+Что изменится в этом выпуске, какие сценарии придётся проверить заново и нужно ли обновляться
+сейчас — разбирает скилл [`rk-update`](.gigacode/skills/rk-update/SKILL.md) по команде
+`node tools/kit.js update-plan`; порядок и границы согласий задаёт
+[методика обновления](.gigacode/references/update-copy.md).
 
 Если тег уже слит, а проверка считает общие файлы изменёнными, получите `origin/master`
 той же командой и повторите проверку. Для отдельного обновления команды:
@@ -460,7 +466,7 @@ node tools/kit.js check --process sdd-stories-report     # предпусков�
 проверки не годится. Полный прогон этого правила не выполняет.
 Самопроверки в `tests/` сгруппированы по папкам корня и проверяют маршруты
 и зависимости процессов, границы уровней, входы и выходы действий, вложенные процессы
-и сохранность артефактов. Запуск: `node tools/kit.js test` (Node.js 22 или 24 и Git, включая Windows).
+и сохранность артефактов. Запуск: `node tools/kit.js test` (Node.js 22 или новее и Git, включая Windows).
 Проверки используют временные Git-репозитории. На Windows для проверки прежних hooks
 используется shell из Git for Windows.
 

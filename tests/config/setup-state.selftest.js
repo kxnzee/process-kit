@@ -25,6 +25,7 @@ try{
   assert.equal(result.personal.configPresent,false);
   assert.ok(result.issues.includes('personal-copy-missing'));
   assert.ok(result.summary.some(row=>row.includes('Личная копия ещё не создана')));
+  assert.ok(!result.summary.some(row=>row.includes('Версия RocKit')),'версию называет только готовая копия');
   assert.equal(result.known.storage,'unknown');
   assert.match(result.summary.join(' '),/только на этом компьютере/);
   const cli=spawnSync(process.execPath,['tools/kit.js','setup-status'],{cwd:tmp,encoding:'utf8'});
@@ -58,6 +59,12 @@ try{
  check('existing no-team local setup exports only safe facts',()=>{
   const before=files(),refsBefore=sharedRefs(),result=inspect(tmp);
   assert.equal(result.personalReady,true);assert.equal(result.personal.state,'ready');
+  // Метки по форме выпуска в истории этой копии нет и ссылки общего уровня ещё нет: строка о версии
+  // обязана сказать это прямо, а не промолчать. Что версия копии не подменяется чужим выпуском,
+  // проверяет следующий сценарий — здесь сравнивать цель с историей копии ещё нечем.
+  assert.equal(result.release.current,null);
+  assert.ok(result.release.note.includes('Ссылка origin/master в копии не найдена'));
+  assert.ok(result.summary.some(row=>row.includes('Версия RocKit не определена')));
   assert.deepEqual(result.known,{profile:'configured',team:'without-team',storage:'local'});
   assert.deepEqual(result.connections,{tasks:0,code:0,access:'not-checked'});
   // Среда исполнения во время команд ведёт собственные записи внутри .git (служебные
@@ -69,9 +76,77 @@ try{
   for(const value of ['PRIVATE_PROFILE_NAME','private-profile@example.invalid'])assert.ok(!JSON.stringify(result).includes(value));
   const cli=spawnSync(process.execPath,['tools/kit.js','setup-status'],{cwd:tmp,encoding:'utf8'});assert.equal(cli.status,0,cli.stderr);assert.deepEqual(JSON.parse(cli.stdout),result);
   assert.deepEqual(watched(files()),watched(before));assert.deepEqual(sharedRefs(),refsBefore);
-  assert.deepEqual(Object.keys(result).sort(),['version','personalReady','personal','known','protection','connections','configuration','issues','summary'].sort());
+  assert.deepEqual(Object.keys(result).sort(),['version','personalReady','personal','known','protection','connections','configuration','release','issues','summary'].sort());
   assert.notEqual(spawnSync(process.execPath,['tools/kit.js','setup-status','--instructions'],{cwd:tmp}).status,0);
   assert.notEqual(spawnSync(process.execPath,['tools/kit.js','setup-status','unexpected'],{cwd:tmp}).status,0);
+ });
+ check('a newer shared release is announced without changing readiness of the copy',()=>{
+  const head=git('rev-parse','HEAD'),base=sharedRefs();
+  try{
+   git('tag','v1.0.0',head);
+   git('update-ref','refs/remotes/origin/master',head);
+   const same=inspect(tmp);
+   assert.deepEqual(Object.keys(same.release).sort(),['current','available','behind','newer','networkUsed','note'].sort());
+   assert.deepEqual([same.release.current,same.release.available,same.release.newer],['v1.0.0','v1.0.0',false]);
+   // Та же копия после появления метки называет свою версию — её же читает установка личной копии.
+   assert.ok(same.summary.some(row=>row.includes('Версия RocKit v1.0.0')));
+   const tree=git('rev-parse','HEAD^{tree}');
+   const ahead=git('commit-tree',tree,'-p',head,'-m','Release fixture');
+   git('tag','v1.0.1',ahead);
+   git('update-ref','refs/remotes/origin/master',ahead);
+   const newer=inspect(tmp);
+   assert.deepEqual([newer.release.current,newer.release.available,newer.release.behind,newer.release.newer,newer.release.networkUsed],['v1.0.0','v1.0.1',1,true,false]);
+   assert.ok(newer.summary.some(row=>row.includes('Доступен новый выпуск v1.0.1')));
+   // Открытый выпуск копии остаётся v1.0.0: доступный новый выпуск не подменяет версию копии.
+   assert.ok(newer.summary.some(row=>row.includes('Версия RocKit v1.0.0')));
+   assert.equal(newer.summary.filter(row=>row.includes('v1.0.0')).length,1,'версия копии звучит один раз');
+   assert.ok(newer.summary.every(row=>!/\brelease\b/.test(row)),'в человеческую строку не попадают имена полей проекции');
+   // Свежесть выпуска — отдельный факт: личная копия остаётся готовой, а выпуск сам по себе не готовность.
+   assert.equal(newer.personalReady,true);
+   assert.equal(JSON.parse(spawnSync(process.execPath,['tools/kit.js','setup-status'],{cwd:tmp,encoding:'utf8'}).stdout).release.available,'v1.0.1');
+   // Метка не по форме выпуска («v1.1») стоит выше по истории — выпуском она стать не должна.
+   const snapshot=git('commit-tree',tree,'-p',ahead,'-m','Snapshot fixture');
+   git('tag','v1.1',snapshot);
+   git('update-ref','refs/remotes/origin/master',snapshot);
+   const noisy=inspect(tmp);
+   assert.deepEqual([noisy.release.current,noisy.release.available,noisy.release.newer],['v1.0.0','v1.0.1',true]);
+  }finally{
+   git('tag','-d','v1.0.0');git('tag','-d','v1.0.1');git('tag','-d','v1.1');git('update-ref','-d','refs/remotes/origin/master');
+   assert.deepEqual(sharedRefs(),base);
+  }
+ });
+ check('a copy without any release tag in its history is reported, not crashed',()=>{
+  // Копия стоит на отдельном коммите без помеченного выпуска, а общий уровень уже несёт метку:
+  // так выглядит пилотная установка клоном без тегов и личная копия, открытая по согласованному
+  // срезу. Число коммитов позади считать не от чего — команда обязана отдать проекцию и код 0,
+  // а не стек: на этом состоянии стоит обещание «готовая копия называет свою версию».
+  const head=git('rev-parse','HEAD'),base=sharedRefs();
+  try{
+   const ahead=git('commit-tree',git('rev-parse','HEAD^{tree}'),'-p',head,'-m','Release of the shared level only');
+   git('tag','v2.0.0',ahead);
+   git('update-ref','refs/remotes/origin/master',ahead);
+   const result=inspect(tmp);
+   assert.deepEqual([result.release.current,result.release.available,result.release.behind,result.release.newer,result.release.networkUsed],[null,'v2.0.0',0,true,false]);
+   assert.ok(result.summary.some(row=>row.includes('Доступен новый выпуск v2.0.0')));
+   assert.ok(result.summary.some(row=>row.includes('Версия RocKit не определена')));
+   assert.equal(result.personalReady,true,'новый выпуск на общем уровне готовность копии не отменяет');
+   const cli=spawnSync(process.execPath,['tools/kit.js','setup-status'],{cwd:tmp,encoding:'utf8'});
+   assert.equal(cli.status,0,cli.stderr);
+   assert.deepEqual(JSON.parse(cli.stdout).release,result.release);
+  }finally{
+   git('tag','-d','v2.0.0');git('update-ref','-d','refs/remotes/origin/master');
+   assert.deepEqual(sharedRefs(),base);
+  }
+ });
+ check('unreadable release tags are reported as unread rather than as a missing version',()=>{
+  // «Метки не прочитаны» и «метки нет» — разные ответы: на отказе человек должен идти за метками,
+  // а не решать, что выпуска нет. Строку о версии проверка готовности отдаёт человеку целиком.
+  const result=inspect(tmp,(...args)=>(args[0]==='rev-parse'?git(...args):null));
+  assert.equal(result.personalReady,true,'отказ чтения меток готовность копии не отменяет');
+  assert.equal(result.release.current,null);
+  assert.ok(result.release.note.includes('Метки выпуска не прочитаны'));
+  assert.ok(result.summary.some(row=>row.includes('Версия RocKit не определена')));
+  assert.ok(!result.summary.some(row=>row.includes('выпуска в истории копии нет')),'отказ чтения не звучит как «метки нет»');
  });
  check('declared connections do not imply verified access or export addresses',()=>{
   const store={kind:'jira',adapter:'adapters/jira/ADAPTER.md',mcpServer:'jira-sigma-alias',baseUrl:'https://PRIVATE_ENDPOINT.invalid',projects:['P']};
@@ -161,6 +236,7 @@ try{
  check('invalid personal config is never treated as absent and never leaks an error',()=>{
   write('config/my/config.json','{"PRIVATE_BROKEN https://private.invalid/?token=PRIVATE_TOKEN');
   const result=inspect(tmp);assert.equal(result.personal.state,'invalid');assert.ok(!JSON.stringify(result).includes('PRIVATE_'));assert.ok(!JSON.stringify(result).includes('private.invalid'));
+  assert.ok(!result.summary.some(row=>row.includes('Версия RocKit')),'неготовая копия версию не называет');
  });
  fs.unlinkSync(myFile);write('private-target.json','PRIVATE_TARGET');
  let directoryLink=false;

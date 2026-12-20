@@ -96,6 +96,9 @@ function requiredFields(cwd,processName,params,options={}){
 // уровень владения на правило не влияет. Алиас резолвится конфигом, остальное берётся как имя.
 const ALIAS_SUFFIX='-alias';
 function isAlias(value){return String(value).endsWith(ALIAS_SUFFIX);}
+// Подключение в настройке записано либо именем, либо путём к его описанию. Имя нормализует это место:
+// план обновления копии считает риски подключений по тому же идентификатору, а не по своему правилу.
+function adapterName(value){return String(value).replace(/^adapters\//,'').replace(/\/ADAPTER\.md$/,'');}
 function resolveService(config,value,override,options={}){
  const names=config.mcpNames||{},alias=String(value),aliases=config.mcpServersAlias||{};
  const known=isAlias(alias);
@@ -136,7 +139,7 @@ function resolveStore(cwd,config,slot,explicit,fields=[],serverOverride=undefine
  // Заявленные возможности не доказывают наличие инструмента, но список без listFields означает, что
  // подключение не обещает чтение списка полей: номер поля роли брать будет неоткуда.
  if(listsFields&&slot==='taskStore'&&Array.isArray(entry.capabilities)&&!entry.capabilities.includes('listFields'))throw new Error(`${collection}[${entry.id}].capabilities: для ролей полей нужен listFields — номер поля даёт чтение списка полей инсталляции`);
- const name=String(entry.adapter).replace(/^adapters\//,'').replace(/\/ADAPTER\.md$/,'');
+ const name=adapterName(entry.adapter);
  if(!/^[a-z0-9][a-z0-9-]*$/.test(name))throw new Error('Неверный адаптер '+entry.adapter);
  const adapterFile=`adapters/${name}/ADAPTER.md`;
  if(!fs.existsSync(inside(cwd,adapterFile)))throw new Error('нет подключения '+entry.adapter);
@@ -195,7 +198,7 @@ function resolveProcess(cwd,name,params={},overrides=params){
  visit(name,params,0);
  return {ready:missing.length===0,process:name,configFiles:[...configFiles],connections,paramOrigins,legacySettings:[...configFiles].filter(file=>/^config\/(master|team|my)\/processes\//.test(file)),readFiles:[...new Set(connections.map(item=>item.adapterFile))],missing,note:'Доступность MCP-инструментов проверяется отдельно в среде агента.'};
 }
-module.exports={FILES,loadMaster,loadConfig,selectedStore,selectedResource,querySpec,requireQueryRoles,instanceRef,requiredFields,resolveService,isAlias,similarAliases,similarNames,resolveStore,resolveProcess};
+module.exports={FILES,loadMaster,loadConfig,selectedStore,selectedResource,querySpec,requireQueryRoles,instanceRef,requiredFields,adapterName,resolveService,isAlias,similarAliases,similarNames,resolveStore,resolveProcess};
 
 if(require.main===module){
  try{

@@ -4,6 +4,13 @@
   "execution": {
     "maxProcessDepth": 5
   },
+  "feedback": {
+    "mailRecipients": [
+      "ARomPopov@sberbank.ru",
+      "EAShpilev@sberbank.ru",
+      "AYBozyukov@sberbank.ru"
+    ]
+  },
   "mcpServersAlias": {
     "jira-sigma-alias": {
       "displayName": "Jira, контур Sigma",

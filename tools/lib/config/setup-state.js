@@ -4,6 +4,7 @@ const fs=require('node:fs'),path=require('node:path'),{execFileSync}=require('no
 const {inside}=require('../core/safe-path'),{loadConfig,loadMaster}=require('./config');
 const {SETTINGS_FILE,clientOwnedOnly}=require('./gigacode-settings');
 const {branchBase}=require('../git/branch-base');
+const {releaseState,SKILL:UPDATE_SKILL}=require('../git/release-state');
 
 function unstagedClientSettings(cwd,git){
  if(git('diff','--cached','--quiet','--',SETTINGS_FILE)!==''||git('diff','--quiet','--',SETTINGS_FILE)==='')return false;
@@ -36,7 +37,9 @@ const UNFINISHED={
  incomplete:'Настройка личной копии не завершена. Ближайший шаг — устранить причину из issues.',
  'outside-personal':'Личная копия создана в другой ветке. Настройка продолжится после её открытия.'
 };
-function inspect(cwd){
+// Бегунок чтения меток передаётся извне только проверкам, как в release-state: рабочий путь
+// всегда читает локальное хранилище копии.
+function inspect(cwd, releaseGit){
  function readGit(args,maxBuffer){
   try{
    return execFileSync('git',args,{
@@ -46,10 +49,17 @@ function inspect(cwd){
   }catch{return null;}
  }
  const git=(...args)=>readGit(args);
- const result={version:1,personalReady:false,personal:{state:'unknown',configPresent:null,branch:'unknown'},known:{profile:'unknown',team:'unknown',storage:'unknown'},protection:{hooks:false,push:false},connections:{tasks:0,code:0,access:'not-checked'},configuration:{state:'unknown',files:[],missing:[]},issues:[],summary:[]};
+ const result={version:1,personalReady:false,personal:{state:'unknown',configPresent:null,branch:'unknown'},known:{profile:'unknown',team:'unknown',storage:'unknown'},protection:{hooks:false,push:false},connections:{tasks:0,code:0,access:'not-checked'},configuration:{state:'unknown',files:[],missing:[]},release:null,issues:[],summary:[]};
  function finish(state){
+  // Свежесть выпуска не влияет на готовность копии: это отдельный факт, а не причина отказа.
+  // Готовая копия называет свой выпуск — установка и обновление должны отдавать одну и ту же версию.
+  result.release=releaseState(cwd, releaseGit);
   result.personal.state=state;
-  if(state==='ready')result.summary.push('Личная копия уже настроена. Повторно создавать её не нужно.');
+  if(state==='ready'){
+   if(result.release.current)result.summary.push('Версия RocKit '+result.release.current+'.');
+   else result.summary.push('Версия RocKit не определена: по меткам выпуска в истории копии назвать её не удалось.');
+   result.summary.push('Личная копия уже настроена. Повторно создавать её не нужно.');
+  }
   if(result.known.team==='without-team')result.summary.push('Выбор «без команды» уже сохранён.');
   if(result.known.team==='selected')result.summary.push('Команда уже выбрана в личных настройках.');
   if(result.known.storage==='local')result.summary.push('В настройках указано локальное хранение.');
@@ -57,6 +67,9 @@ function inspect(cwd){
   if(state==='ready')result.summary.push(result.connections.tasks+result.connections.code?'Подключения объявлены; доступ к системам ещё не проверен.':'Подключения к системам пока не настроены.');
   if(result.configuration.state==='incomplete')result.summary.push('В настройках остались незаполненные поля: '+result.configuration.missing.length+'. Личная готовность не означает завершённую настройку подключений.');
   if(!result.personalReady&&UNFINISHED[state])result.summary.push(UNFINISHED[state]);
+  // Готовая копия уже назвала свою версию строкой выше: повторять её в анонсе нового выпуска
+  // значит называть одно число двумя разными словами. Для неготовых состояний «открыт» остаётся.
+  if(result.release.newer)result.summary.push('Доступен новый выпуск '+result.release.available+(state==='ready'?'':', открыт '+(result.release.current||'без метки'))+'. Что изменится и стоит ли обновляться — покажет скилл '+UPDATE_SKILL+'.');
   return result;
  }
  if(git('rev-parse','--is-inside-work-tree')!=='true'){

@@ -188,9 +188,27 @@ function authoredText(record) {
   return original.replace(BUILTIN_CONTEXT, '').trim();
 }
 
+// The choice made in the GigaCode question dialog reaches the journal as the tool response of
+// ask_user_question: only the client authors that record, it carries the chosen option verbatim, and
+// it can appear after the question that asked for it. So it answers the question with the same
+// authorship guarantee as a typed turn. The tool name decides, never the payload text — another tool
+// can quote the same words back.
+function questionAnswer(record, session) {
+  if (!session || record?.sessionId !== session) return '';
+  if (record.type !== 'tool_result' || record.provenance !== 'tool_result') return '';
+  if (record.message?.role !== 'user' || record.backgroundTurn || record.isSidechain ||
+    record.forkedFrom || record.agentName) return '';
+  const parts = record.message?.parts;
+  if (!Array.isArray(parts) || parts.length !== 1) return '';
+  const answer = parts[0]?.functionResponse;
+  if (!answer || answer.name !== 'ask_user_question') return '';
+  const output = answer.response?.output;
+  return typeof output === 'string' ? output.trim() : '';
+}
+
 function sameTurn(first, second) {
   if (!first || !second || first.session !== second.session) return false;
   return first.message && second.message ? first.message === second.message : first.prompt === second.prompt;
 }
 
-module.exports = { currentTurn, sameTurn, isUserTurn, authoredText, confirmedReply, latestUserTurn };
+module.exports = { currentTurn, sameTurn, isUserTurn, authoredText, questionAnswer, confirmedReply, latestUserTurn };

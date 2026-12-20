@@ -17,7 +17,8 @@ function category(reason){
  ];
  return rules.find(([pattern])=>pattern.test(reason))?.[1]||'не определена по сохранённым данным';
 }
-function report(cwd,output){
+// Факты выбранного запуска одной сборкой: их читает и диагностический файл, и снимок копии для обратной связи.
+function facts(cwd,output){
  if(!validRunFolderName(output))throw new Error('Укажите точное имя папки запуска');
  const folder=inside(cwd,'outputs/'+output),dir=inside(folder,'.run');
  if(!fs.statSync(dir,{throwIfNoEntry:false})?.isDirectory())throw new Error('Журнал выбранного запуска не найден');
@@ -33,13 +34,23 @@ function report(cwd,output){
  const status=['running','failed','completed'].includes(state.status)?state.status:'не определён';
  const mode=['live','local','demo'].includes(state.identity?.mode)?state.identity.mode:'не определён';
  const allowed=new Set(['started','step_started','step_completed','branch_decision','process_entered','process_left','finished','step_retry_authorized']);
- const lines=['# Диагностика запуска','',`Создано: ${new Date().toISOString()}`,`Процесс: ${processName}`,`Отпечаток описания процесса при запуске: ${processHash}`,`Режим: ${mode}`,`Статус: ${status}`,`Текущий процесс: ${identifier(state.cursorProcess)}`,`Текущий шаг: ${identifier(state.pending?.step||state.next_step)}`,`Последний завершённый шаг: ${identifier(state.last_step_name)}`,`Категория сбоя: ${category(state.failure?.reason)}`,`Обновлено: ${timestamp(state.updated)}`,`Версия Node.js: ${process.version}`,`Коммит при старте: ${revision(original?.commit)}`,`Локальные изменения при старте: ${dirty(original?.dirty)}`,`Коммит текущей рабочей копии: ${revision(current.commit)}`,`Текущие локальные изменения: ${dirty(current.dirty)}`,'Для старых запусков исходная ревизия могла не сохраняться. Git-факты не заменяют файловый Snapshot.',...(stateIssue?[`Состояние: ${stateIssue}`]:[]),...(traceIssue?[`История: ${traceIssue}`]:[]),...(consistency?[`Целостность: ${consistency}`]:[]),'','## События'];
+ const head=['# Диагностика запуска','',`Создано: ${new Date().toISOString()}`,`Процесс: ${processName}`,`Отпечаток описания процесса при запуске: ${processHash}`,`Режим: ${mode}`,`Статус: ${status}`,`Текущий процесс: ${identifier(state.cursorProcess)}`,`Текущий шаг: ${identifier(state.pending?.step||state.next_step)}`,`Последний завершённый шаг: ${identifier(state.last_step_name)}`,`Категория сбоя: ${category(state.failure?.reason)}`,`Обновлено: ${timestamp(state.updated)}`,`Версия Node.js: ${process.version}`,`Коммит при старте: ${revision(original?.commit)}`,`Локальные изменения при старте: ${dirty(original?.dirty)}`,`Коммит текущей рабочей копии: ${revision(current.commit)}`,`Текущие локальные изменения: ${dirty(current.dirty)}`,'Для старых запусков исходная ревизия могла не сохраняться. Git-факты не заменяют файловый Snapshot.',...(stateIssue?[`Состояние: ${stateIssue}`]:[]),...(traceIssue?[`История: ${traceIssue}`]:[]),...(consistency?[`Целостность: ${consistency}`]:[])];
  const safeEvents=events.filter(e=>allowed.has(e.type));
- if(!safeEvents.length)lines.push('Подходящих записей нет.');
- for(const e of safeEvents)lines.push(`- ${timestamp(e.ts)} | ${e.type} | процесс: ${identifier(e.process)} | шаг: ${identifier(e.step)}`);
- lines.push('','## Для разработчика','Сопоставьте события с определением процесса и версией реализации. Категория сбоя приблизительная, это не установленная причина. Данных может быть недостаточно для воспроизведения.','В отчёт не включены исходные данные, параметры, содержимое результатов, сырые ошибки и переписка. Проверьте отчёт перед передачей.','','');
- const bytes=lines.join('\n');let target;
- for(let i=1;i<=999;i++){const name=i===1?'диагностика.md':`диагностика-${i}.md`;target=inside(folder,name);try{fs.writeFileSync(target,bytes,{flag:'wx',mode:0o600});return {reportFile:target,status,events:safeEvents.length};}catch(error){if(error.code!=='EEXIST')throw error;}}
+ const eventLines=safeEvents.length?safeEvents.map(e=>`- ${timestamp(e.ts)} | ${e.type} | процесс: ${identifier(e.process)} | шаг: ${identifier(e.step)}`):['Подходящих записей нет.'];
+ // Разрешённые события отдаются и разбором, и снимком копии: счётчики считает код, а не пересказ агента.
+ return {status,folder,head,eventLines,events:safeEvents,count:safeEvents.length};
+}
+// Строки отчёта, описывающие момент чтения, а не момент прогона: «Создано:» — время вызова, версия
+// Node и оговорка про Git-факты относятся к читающей машине. Их печатает report(), а потребитель
+// снимка копии обязан их отсечь — иначе время чтения прочитают как момент сбоя. Список объявлен
+// здесь, потому что производителю виднее форма своих строк: правка формулировки не должна молча
+// возвращать эти строки в опубликованный комментарий.
+const READ_TIME_PREFIXES=['# ','Создано:','Версия Node.js:','Для старых запусков'];
+const NOTE=['','## Для разработчика','Сопоставьте события с определением процесса и версией реализации. Категория сбоя приблизительная, это не установленная причина. Данных может быть недостаточно для воспроизведения.','В отчёт не включены исходные данные, параметры, содержимое результатов, сырые ошибки и переписка. Проверьте отчёт перед передачей.','',''];
+function report(cwd,output){
+ const {status,folder,head,eventLines,count}=facts(cwd,output);
+ const bytes=[...head,'','## События',...eventLines,...NOTE].join('\n');let target;
+ for(let i=1;i<=999;i++){const name=i===1?'диагностика.md':`диагностика-${i}.md`;target=inside(folder,name);try{fs.writeFileSync(target,bytes,{flag:'wx',mode:0o600});return {reportFile:target,status,events:count};}catch(error){if(error.code!=='EEXIST')throw error;}}
  throw new Error('Не удалось выбрать свободное имя диагностического файла');
 }
-module.exports={report,category};
+module.exports={facts,report,category,READ_TIME_PREFIXES};

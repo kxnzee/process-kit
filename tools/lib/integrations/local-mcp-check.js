@@ -49,7 +49,15 @@ function probe(cwd,file,timeout=8000){return new Promise(resolve=>{
  });
  send({jsonrpc:'2.0',id:1,method:'initialize',params:{protocolVersion:'2024-11-05',capabilities:{},clientInfo:{name:'rockit-install-check',version:'1.0.0'}}});
 });}
-async function check(cwd,{probe:withProbe=false,listFile=null,secretFile=null,cli=null}={}){
+// Ожидание живого вызова клиента по умолчанию берётся у самого интерфейса; снимок состояния для
+// обратной связи передаёт короткое ожидание, чтобы подготовка отправки не зависела на полном обходе
+// подключений, и честно получает «не проверено» вместо долгого ответа. Живых вызова два (список
+// серверов и список ключей), поэтому ожидающий здесь читатель вправе задать абсолютный дедлайн:
+// тогда остаток пересчитывается перед каждым вызовом, а не один раз на оба.
+async function check(cwd,{probe:withProbe=false,listFile=null,secretFile=null,cli=null,timeout=clientCli.WAIT,deadline=null}={}){
+ // Вызов короче этого порога ничего не успевает узнать, поэтому честнее не делать его вовсе.
+ const MIN_LIVE_MS = 1500;
+ const budget = () => deadline === null ? timeout : Math.min(timeout, deadline - Date.now());
  const servers=[],refs=new Map(),hints=[];
  const catalog=require('../config/config');
  // Нечитаемый файл настроек копии — не «серверов нет», а «секции неизвестны»: иначе отказ выглядел
@@ -81,7 +89,8 @@ async function check(cwd,{probe:withProbe=false,listFile=null,secretFile=null,cl
  // Поднятые серверы берутся живым вызовом интерфейса клиента; сохранённый вывод (--list) перебивает
  // его там, где интерфейс поднимать нельзя. Отказ вызова — «состояние неизвестно», а не «серверы не
  // подняты»: имена и адреса секций при этом по-прежнему разобраны из настроек самой копии.
- const live=file?null:clientCli.list(cwd,{cli});
+ const live=file?null:budget()<MIN_LIVE_MS?{ok:false,reason:'budget-exhausted',source:null}
+  :clientCli.list(cwd,{cli,timeout:budget()});
  const listing=saved!==null?{file:listFile,...mcpList.parse(saved)}
   :live&&live.ok?{file:'живой ответ клиента',...mcpList.parse(live.output)}:null;
  const lifted=listing?mcpList.byName(listing):new Map();
@@ -120,6 +129,10 @@ async function check(cwd,{probe:withProbe=false,listFile=null,secretFile=null,cl
  const result={status:configReady&&servers.every(server=>['installed','ready','remote','external'].includes(server.status))?'completed':'blocked',probe:withProbe,dataAccess:'not-checked',servers};
  result.counts={total:servers.length,remote:servers.filter(server=>server.status==='remote').length,lifted:null,
   awaitingApproval:servers.filter(server=>server.approval==='no-record').length};
+ // Откуда взят признак «поднят» и почему он не получен: таймаут, отсутствие интерфейса, длинный ответ
+ // и исчерпанный бюджет — разные вещи, и потребитель обязан называть ту причину, которая была.
+ result.listing=listing?{source:listing.file==='живой ответ клиента'?'live':'saved'}
+  :{source:null,reason:live?live.reason:'saved-output-unreadable'};
  // «blocked» без ближайшего шага в пилоте читалось как тупик: назвать операцию, а не только статус.
  const files=servers.filter(server=>server.reason==='server-files').map(server=>server.name);
  const absent=servers.filter(server=>server.reason==='configuration').map(server=>server.name);
@@ -157,7 +170,8 @@ async function check(cwd,{probe:withProbe=false,listFile=null,secretFile=null,cl
   const declared=[...new Set([...refs.values()].flat())];
   // Имена ключей объявляет сама копия ссылками `$secret:`, заведены ли они под этими именами —
   // отвечает живой список клиента. При уже известном отказе интерфейса второй вызов не делается.
-  const liveSecrets=live&&!live.ok?{ok:false,reason:live.reason,source:live.source}:clientCli.secrets(cwd,{cli});
+  const liveSecrets=live&&!live.ok?{ok:false,reason:live.reason,source:live.source}
+   :budget()<MIN_LIVE_MS?{ok:false,reason:'budget-exhausted',source:null}:clientCli.secrets(cwd,{cli,timeout:budget()});
   const verdict=liveSecrets.ok?clientSecrets.compare(declared,clientSecrets.parse(liveSecrets.output)):null;
   result.secrets={source:liveSecrets.ok?'живой ответ клиента':'не получен',declared:declared.length,names:declared,
    valuesChecked:!!(verdict&&verdict.usable),...(verdict&&verdict.usable?{found:verdict.found,missing:verdict.missing}:{})};

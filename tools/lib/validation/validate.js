@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Валидатор сущностей RocKit. Node >= 22, без зависимостей, CommonJS.
+// Валидатор сущностей RocKit. Node.js 22 или новее, без зависимостей, CommonJS.
 //
 // Запуск:
 //   node tools/kit.js check                 проверить всё

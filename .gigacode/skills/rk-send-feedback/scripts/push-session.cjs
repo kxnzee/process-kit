@@ -1,8 +1,8 @@
 'use strict';
 
-// Выгружает файл текущей сессии и, если человек добавил текст, отдельный файл с этим текстом
-// в каталог feedback ветки feedback. Оба файла получают одно имя и одно время.
-// Рабочее дерево, текущая ветка и основной индекс не меняются.
+// Выгружает файл текущей сессии в каталог feedback ветки feedback. Слова человека и снимок состояния
+// публикуются сообщением коммита: отдельного файла под них нет, поэтому одно имя и одно время носит
+// один носитель — журнал. Рабочее дерево, текущая ветка и основной индекс не меняются.
 
 const fs = require('node:fs');
 const os = require('node:os');
@@ -11,14 +11,18 @@ const { execFileSync } = require('node:child_process');
 const { randomUUID } = require('node:crypto');
 const { parseArgs } = require('node:util');
 const { atomic, hash, lock } = require('../../../../tools/lib/runtime/run-storage');
-const { currentTurn, isUserTurn, authoredText } = require('../../../../tools/lib/integrations/gigacode-turn');
+const { line } = require('../../../../tools/lib/core/sanitize');
+const { currentTurn, isUserTurn, authoredText, questionAnswer } = require('../../../../tools/lib/integrations/gigacode-turn');
 const { createInterface } = require('node:readline');
 const once = require('../../../../tools/lib/git/feedback-login');
 const { transport: gitTransport, retryRead } = require('../../../../tools/lib/git/transport');
 const { problems } = require('../../../../tools/lib/git/commit-guard');
+const facts = require('../../../../tools/lib/integrations/feedback-context');
 
 const MAX_BYTES = 32 * 1024 * 1024;
-const MAX_NOTE_BYTES = 1024 * 1024;
+// Слова человека и снимок состояния едут в сообщении коммита, поэтому их длина ограничена вместе
+// с ним: комментарий читает человек, а не машина.
+const MAX_NOTE_BYTES = facts.LIMITS.note;
 const SECRET_HINTS = [
   { name: 'закрытый ключ', pattern: /-----BEGIN [A-Z ]*PRIVATE KEY/g },
   { name: 'Bearer-маркер', pattern: /\bBearer\s+[A-Za-z0-9._~+/-]{16,}/g },
@@ -31,6 +35,12 @@ const remote = 'origin';
 const branch = 'feedback';
 const folder = 'feedback';
 const branchRef = `refs/heads/${branch}`;
+// Псевдо-пути машинной проверки секретов: правила различаются по расширению, а настоящие имена
+// носителей известны только при сборке дерева (журнал публикуется под именем записи, слова человека
+// вообще стали сообщением коммита). Проверка идёт под каноническим именем носителя, чтобы правило,
+// привязанное к расширению, не перестало срабатывать на имени без него.
+const COMMENT_FILE = 'feedback/comment.md';
+const JOURNAL_FILE = 'feedback/session.jsonl';
 
 function fail(reason, extra) {
   throw Object.assign(new Error(reason), { reason, details: extra });
@@ -124,6 +134,37 @@ function assertNoBlockedSecrets(buffers) {
   if (blocked.length) fail('secret-blocked', { secretHints: blocked });
 }
 
+// Сообщение коммита проходит те же строгие шаблоны, что файлы в индексе. До этого изменения слова
+// человека уходили в ветку файлом и проверялись хуком pre-commit; когда они переехали в сообщение,
+// машинная проверка почти исчезла (оставался только закрытый ключ), а публикация в общую ветку
+// feedback не вычищается из истории. Проверка идёт по сообщению, а не по журналу: разговор про
+// токены не должен блокировать отзыв, но напечатанный токен заблокирован обязан быть.
+function messageBlockers(file, message) {
+  return problems(file, message);
+}
+
+function assertMessageGuard(file, message) {
+  const blockers = messageBlockers(file, message);
+  if (blockers.length) fail('comment-guard-failed', { blockers, file, nextAction: 'shorten-note',
+    summary: 'Проверка коммита отклонила текст комментария: ' + blockers.join(', ') +
+      '. Значения в ответ не попадают. Попроси человека убрать из своих слов подходящее под шаблон значение и повтори подготовку.' });
+}
+
+// Публикуемый журнал проходит те же строгие шаблоны, что и сообщение коммита. Файл уходит в открытую
+// ветку (и в письмо тем же байтом), а хук pre-commit в копии может оказаться не установлен — полагаться
+// только на него нельзя. Отказ звучит до вопроса о согласии и называет сработавшие правила: человек не
+// обязан подтверждать публикацию, которая заведомо отклонена, а «pre-commit-failed» без причин не
+// объясняет, что именно убирать.
+function guardProblems(file, text) { return problems(file, text); }
+
+function assertJournalGuard(file, buffer) {
+  const blockers = guardProblems(file, buffer.toString('utf8'));
+  if (blockers.length) fail('journal-guard-failed', { blockers, file, nextAction: 'ask-human-to-remove-value',
+    summary: 'Проверка коммита отклонила бы журнал: ' + blockers.join(', ') +
+      '. Значения в ответ не попадают. Попроси человека убрать значение из диалога или передай журнал без него — ' +
+      'публикация возможна только после этого.' });
+}
+
 function sessionJournal() {
   const session = process.env.QWEN_CODE_SESSION_ID;
   if (!session || !/^[a-zA-Z0-9_-]+$/.test(session)) return { reason: 'session-unknown' };
@@ -152,7 +193,7 @@ function readPayload(options, journal) {
   if (!transcript.length) fail('source-empty', { source });
   if (transcript.length > MAX_BYTES) fail('source-too-large', { source, bytes: transcript.length, maxBytes: MAX_BYTES });
 
-  return { source, buffers: [transcript, ...readNote(options.note, options['note-file'])] };
+  return { source, transcript, note: readNote(options.note, options['note-file']) };
 }
 
 function readNote(text, file) {
@@ -162,9 +203,59 @@ function readNote(text, file) {
     try { note = fs.readFileSync(file, 'utf8'); }
     catch { fail('note-unreadable'); }
   }
-  if (Buffer.byteLength(note, 'utf8') > MAX_NOTE_BYTES) fail('note-too-large');
   note = note.trim();
-  return note ? [Buffer.from(note, 'utf8')] : [];
+  // Предел здесь не только для порядка: текст живёт в сообщении коммита. Агенту нужны числа, чтобы
+  // сказать человеку, насколько сокращать, а не просто «слишком длинно».
+  const bytes = Buffer.byteLength(note, 'utf8');
+  if (bytes > MAX_NOTE_BYTES) {
+    fail('note-too-large', { bytes, maxBytes: MAX_NOTE_BYTES, nextAction: 'shorten-note',
+      summary: `Текст человека: ${bytes} байт при пределе ${MAX_NOTE_BYTES} байт — комментарий публикуется сообщением коммита. ` +
+        'Попроси человека сократить свой текст — сокращать его слова за агента нельзя.' });
+  }
+  return note;
+}
+
+// Подтверждение человека привязывается и к журналу, и к его словам. Снимок состояния замораживается
+// вместе с ними и перед публикацией сверяется по собственному отпечатку.
+function digestPayload(source, transcript, note) {
+  return hash(JSON.stringify([source, hash(transcript), hash(Buffer.from(note || '', 'utf8'))]));
+}
+
+// Снимок собирается один раз при подготовке вопроса: человек подтверждает ровно тот текст, который
+// уйдёт в ветку. Пересборка возможна только явным --refresh, и она задаёт новый вопрос.
+function collectFacts(payload, selected = {}, session = null) {
+  const warnings = secretHints([payload.transcript, Buffer.from(payload.note, 'utf8')]);
+  return facts.collect(repo, { transcript: payload.transcript, run: selected.run || null,
+    runSource: selected.source || null, warnings, session })
+    .then(collected => ({ ...collected, warnings, run: selected.run || null, runSource: selected.source || null }));
+}
+
+// Имя записи считается один раз за подготовку: вложение письма, имя файла в ветке и заголовок
+// коммита обязаны описывать одну и ту же запись, а два вызова new Date() разошлись бы тихо —
+// разработчик получил бы письмо с вложением, которого нет в истории.
+let entryName = null;
+function entryStem() {
+  if (!entryName) entryName = slug(personalName()) + '_' + stamp(new Date());
+  return entryName;
+}
+
+// Запуск вправе не называть никто: если в этом диалоге человек назвал ровно один существующий
+// запуск, берётся он. Несколько — не угадываем: спрашивают человека, а черновик подтверждения к
+// этому моменту ещё не создан.
+function chooseRun(payload, options, session = null) {
+  if ('run' in options) {
+    const name = String(options.run).replace(/^outputs[/\\]/, '').replace(/[/\\]+$/, '');
+    // Пустое значение — это отказ от приложения, а не «как повезёт»: молча подставить запуск из
+    // журнала означало бы сделать ровно то, от чего человек только что отказался.
+    if (!name) fail('invalid-arguments', { hint: '--run требует имя папки запуска либо опустите флаг' });
+    return { run: name, source: 'human' };
+  }
+  const found = facts.runCandidates(payload.transcript, repo, { session });
+  if (found.length === 1) return { run: found[0], source: 'journal' };
+  if (found.length > 1) fail('run-ambiguous', { nextAction: 'choose-run', runCandidates: found, summary:
+    'В диалоге названо несколько запусков, а приложить можно один. Спроси человека, какой запуск приложить, ' +
+    'и повтори подготовку с --run <output>. Право копии на выбранный запуск проверится при сборке.' });
+  return { run: null, source: null };
 }
 
 function pushDestination() {
@@ -224,7 +315,15 @@ function questionCursor(journal) {
   catch { return; }
 }
 
-async function journalEvidence(journal, since, reply, { confirmation = null, loginAfter, allowLogin } = {}) {
+// Смысл реплики человека разбирает агент — скрипт слова не сверяет и их перечень не хранит.
+// За скриптом остаётся привязка ответа к вопросу: курсор журнала считает ответ, добавленный после
+// вопроса. Это набранная в чате реплика (запись real_user) или выбор в окне вопроса клиента — обе
+// записи создаёт клиент, и обе приходят только после того, как вопрос задан. Согласием или отказом
+// её объявляет агент выбором команды: --continue выпускает отправку, --cancel убирает черновик.
+// Реплика, сказанная до вопроса или в другом диалоге, снимок не выпускает; новая реплика человека
+// заменяет прежнюю и останавливает сборку коммита (confirmation-no-longer-current).
+
+async function journalEvidence(journal, since, { confirmation = null, loginAfter, allowLogin } = {}) {
   if (!journal.file) return {};
   let file, resumed = false;
   try {
@@ -238,36 +337,59 @@ async function journalEvidence(journal, since, reply, { confirmation = null, log
       if (!line.trim()) continue;
       let row;
       try { row = JSON.parse(line); } catch { confirmation = null; continue; }
-      if (!isUserTurn(row, journal.session)) continue;
+      // Набранное слово и выбор в окне вопроса равны: запись каждого вида создаёт клиент.
+      const typed = isUserTurn(row, journal.session);
+      const answer = typed ? '' : questionAnswer(row, journal.session);
+      if (!typed && !answer) continue;
       // The agent interprets the login choice. Only that one turn may follow
       // the original recipient approval. Never replace the approval with it.
-      const text = authoredText(row);
-      const human = typeof row.uuid === 'string' && row.uuid && text &&
+      const text = typed ? authoredText(row) : answer;
+      const spoken = typeof row.uuid === 'string' && row.uuid && text &&
         (!row.subtype || row.subtype === 'mid_turn_user_message') &&
         ![row.source, row.promptSource, row.origin?.kind].includes('cron') &&
         !row.systemPayload?.attachmentReferences?.length;
-      if (human && !resumed && allowLogin && confirmation && confirmation === loginAfter) {
+      if (spoken && !resumed && allowLogin && confirmation && confirmation === loginAfter) {
         resumed = true;
         continue;
       }
       resumed = false;
-      confirmation = human && text === reply ? row.uuid : null;
+      // Ответ заполняет слот согласия независимо от своего текста: смысл ему придаёт агент.
+      confirmation = spoken ? row.uuid : null;
     }
     return { cursor, confirmation, resumed };
   } catch { return {}; }
   finally { if (file) await file.close(); }
 }
 
+// Вопрос обязывает называть фактический состав публикации. Публикуется больше, чем «файл журнала»:
+// сообщение коммита несёт слова человека и снимок копии с хостом, домашним каталогом и путём копии.
+// Согласие «на эти байты этому адресату» вслепую не бывает — иначе человек подтверждает то, чего
+// ни разу не видел, а история общей ветки остаётся навсегда.
+function publicationComposition(record) {
+  const preview = (record.review && record.review.preview) || {};
+  const parts = [`файл журнала ${preview.bytes ?? 0} байт`,
+    `сообщение коммита ${preview.commentBytes ?? 0} байт: слова человека и снимок состояния копии`];
+  if (preview.runAttached) parts.push(`факты запуска ${preview.runAttached}` +
+    (preview.runSource === 'human' ? ' (назван человеком)' : ' (назван в этом диалоге)'));
+  if (preview.snapshotClipped) parts.push('снимок сокращён: ' + preview.snapshotClipped);
+  return 'В ветку уйдёт: ' + parts.join('; ') + '. Снимок состояния раскрывает хост машины, домашний каталог, ' +
+    'путь рабочей копии, версии, состояние серверов доступа, выбранную команду (или работу без команды) ' +
+    'и результат проверки настройки.';
+}
+
 function question(record) {
   const { previousRecipient } = record.review;
-  const reply = record.review.reply ?? `Отправить журнал в ${record.label}, ветка ${branch}`;
   return {
     nextAction: record.review.cursor ? 'ask-user' : 'check-client', sent: false, previousRecipient,
     proposedRecipient: record.label,
+    composition: publicationComposition(record),
     summary: record.review.cursor
       ? (previousRecipient ? 'Получатель изменился. ' : '') +
         (record.label.startsWith('http://') ? 'По HTTP журнал передаётся без шифрования. ' : '') +
-        `Отправить полный журнал сессии в ветку ${branch}? Для подтверждения пришлите строку ниже.\n\n${reply}`
+        publicationComposition(record) + '\n' +
+        'Покажи человеку собранный комментарий (поле comment) до того, как ждать ответа.\n' +
+        `Отправить полный журнал сессии в ветку ${branch}? Получатель: ${record.label}. ` +
+        'Ответьте коротко — отправить или отменить.'
       : 'Для подтверждения нужен журнал текущего диалога GigaCode. После его подключения повторите проверку снимка.',
   };
 }
@@ -277,21 +399,141 @@ function askRecipient(record, target, label, cursor) {
   delete record.review.loginAfter;
   record.target = target;
   record.label = label;
-  Object.assign(record.review, { id: randomUUID(), cursor, reply: `Отправить в ${label}`, previousRecipient: previous });
+  Object.assign(record.review, { id: randomUUID(), cursor, previousRecipient: previous });
   return question(record);
 }
 
-function payloadInfo(payload) {
-  const { buffers } = payload;
+const NO_NOTE = 'без комментария человека';
+
+// Первая строка слов человека попадает в заголовок коммита: когда в ветке лежит один файл, список
+// коммитов остаётся единственным местом, где видно содержание отзыва без открытия журнала.
+// Однострочность даёт общий санитайзер набора: разделитель строк из журнала не должен разрывать
+// заголовок и трейлеры сообщения, где на одной строке живёт один факт.
+function noteTitle(note) {
+  return line(String(note || '').split(/\r?\n/).find(row => row.trim()), 70) || NO_NOTE;
+}
+
+// Замораживается снимок фактов копии, а слова человек вправе поправить и до отправки без нового
+// вопроса о получателе — правка текста и так попадает в дайджест подтверждения.
+function composeComment(note, body) {
+  return (note ? 'Что сообщил человек:\n' + note + '\n\n' : '') + body;
+}
+
+// Публикуются два носителя: файл журнала и комментарий коммита. Строгие шаблоны проверки идут по
+// сообщению (именно оно раньше проверялось хуком как файл), значения в ответ не попадают. Псевдо-путь
+// проверки обязан выглядеть как файл: правила, привязанные к расширению, на имени без него молча
+// перестают срабатывать.
+function payloadInfo(payload, frozen) {
+  const comment = composeComment(payload.note, frozen.body);
   return {
-    ok: true, source: payload.source, bytes: buffers[0].length, noteBytes: buffers[1]?.length ?? 0,
-    remote, branch, secretHints: secretHints(buffers),
-    blockedBy: [...new Set(buffers.flatMap((buffer, index) =>
-      problems(index === 0 ? 'feedback/session.jsonl' : 'feedback/note.md', buffer.toString('utf8'))))],
+    ok: true, source: payload.source, bytes: payload.transcript.length,
+    noteBytes: Buffer.byteLength(payload.note, 'utf8'), commentBytes: Buffer.byteLength(comment, 'utf8'),
+    remote, branch,
+    runAttached: frozen.run || null, runSource: frozen.runSource || null,
+    // Сокращение снимка видно человеку до согласия, а не после публикации: отсутствие раздела
+    // читают как «такого не было».
+    ...(frozen.clipped ? { snapshotClipped: frozen.clipped } : {}),
+    ...(frozen.overLimit ? { snapshotOverLimit: true } : {}),
+    secretHints: frozen.warnings, commentTitle: noteTitle(payload.note), comment,
+    // Обе машинные проверки видны в предпросмотре: хук может быть не установлен, а отсечь публикацию
+    // надо до согласия. Списки пустые, когда публиковать можно; непустой список — повод спросить
+    // человека до отправки (скилл обязан читать это поле, а не догадываться о готовности).
+    guard: { message: messageBlockers(COMMENT_FILE, comment),
+      journal: guardProblems(JOURNAL_FILE, payload.transcript.toString('utf8')) },
   };
 }
 
-function previewReview(options, journal, { owner, target, label, turn }) {
+function subjectLine(name, note) {
+  const title = noteTitle(note);
+  return 'обратная связь: ' + name + (title === NO_NOTE ? '' : ' — ' + title);
+}
+
+function commitMessage(name, payload, frozen) {
+  return subjectLine(name, payload.note) + '\n\n' + composeComment(payload.note, frozen.body);
+}
+
+const ADDRESS = /^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/;
+
+// Адресаты почтового обходного пути объявлены один раз — в общем конфиге набора
+// (`feedback.mailRecipients`). Смена дежурного правит только конфиг: скрипт и проверки более
+// не содержат имён. Список всё равно сверяется человеком перед каждой отправкой.
+function defaultRecipients() {
+  let list = null;
+  try { list = require('../../../../tools/lib/config/config').loadMaster(repo).feedback?.mailRecipients; } catch { list = null; }
+  if (!Array.isArray(list) || !list.length || list.length > 8 || !list.every(address => ADDRESS.test(address))) {
+    fail('mail-recipients-unavailable', { file: 'config/master/config.json', nextAction: 'ask-recipient', summary: 'Нужен список адресатов отзыва в feedback.mailRecipients общего конфига набора' });
+  }
+  return list.slice();
+}
+
+function recipientsOf(value) {
+  if (value === null || value === undefined) return defaultRecipients();
+  const list = [...new Set(String(value).split(/[;,\s]+/).filter(Boolean))];
+  if (!list.length || list.length > 8 || !list.every(address => ADDRESS.test(address))) fail('mail-recipients-invalid');
+  return list;
+}
+
+// Почтовый обходной путь собирается из тех же байтов, что человек подтвердил для ветки: тема,
+// тело и вложение. Скрипт только готовит папку вне рабочей копии — отправка не выполняется и
+// всегда остаётся отдельным решением человека с проверкой адресатов.
+// Письмо — другой транспорт, чем ветка: вложение едет в base64 (+~33 %), и шлюз отбивает письмо
+// раньше, чем человек узнаёт причину. Оценка нужна до согласия на отправку, а не после отказа.
+const MAIL_ATTACHMENT_SOFT_MAX = 18 * 1024 * 1024;
+const base64Bytes = bytes => Math.ceil(bytes / 3) * 4;
+
+function mailPlan(payload, frozen, recipients) {
+  const name = entryStem();
+  const message = commitMessage(name, payload, frozen);
+  assertNoBlockedSecrets([payload.transcript, Buffer.from(message, 'utf8')]);
+  const encoded = base64Bytes(payload.transcript.length);
+  const attachmentWarning = encoded > MAIL_ATTACHMENT_SOFT_MAX
+    ? `Вложение ${payload.transcript.length} байт в base64 даст ~${Math.round(encoded / 1024 / 1024)} МиБ письма — почтовый ` +
+      'шлюз вероятнее всего его отклонит. Предложи выслать журнал частями или подготовить отзыв без журнала.'
+    : null;
+  const out = fs.mkdtempSync(path.join(os.tmpdir(), 'rk-feedback-mail-'));
+  const attachment = path.join(out, name + '.jsonl');
+  const letters = path.join(out, 'адресаты.txt');
+  const letter = path.join(out, 'письмо.txt');
+  try {
+    // Сообщение письма проходит ту же строгую проверку, что и коммит: адресаты те же, и в теле те же
+    // слова человека и снимок состояния.
+    assertMessageGuard('feedback/' + name + '.md', message);
+    fs.writeFileSync(attachment, payload.transcript, { mode: 0o600 });
+    fs.writeFileSync(letters, recipients.join('\n') + '\n', { mode: 0o600 });
+    fs.writeFileSync(letter, [subjectLine(name, payload.note), '', 'Кому: ' + recipients.join('; '),
+      'Вложение: ' + path.basename(attachment) + ' (' + payload.transcript.length + ' байт, ~' +
+        Math.round(encoded / 1024 / 1024) + ' МиБ после base64)', '', composeComment(payload.note, frozen.body)]
+      .join('\n'), { mode: 0o600 });
+  } catch (error) {
+    // Подготовка не обязана оставлять копию всего диалога на диске, если она не удалась.
+    try { fs.rmSync(out, { recursive: true, force: true }); } catch { /* Причина отказа важнее уборки. */ }
+    throw error;
+  }
+  return { ok: true, sent: false, dryRun: true, nextAction: 'ask-user', mailFolder: out, letterFile: letter,
+    recipientsFile: letters, attachment, attachmentName: path.basename(attachment), bytes: payload.transcript.length,
+    encodedBytes: encoded, ...(attachmentWarning ? { attachmentWarning } : {}),
+    subject: subjectLine(name, payload.note), recipients, comment: composeComment(payload.note, frozen.body),
+    secretHints: secretHints([payload.transcript, Buffer.from(message, 'utf8')]),
+    summary: 'Письмо подготовлено, отправка не выполнялась. Покажи человеку тему, адресатов и размер вложения ' +
+      'и спроси, отправлять ли эти файлы этим адресатам. Папку нужно удалить после отправки: в ней лежит ' +
+      'полный журнал диалога.' };
+}
+
+// Подготовка письма не зависит от репозитория: недоступная ветка — как раз тот случай, когда она
+// нужна. Факты собираются заново, а человек видит готовое письмо до всякой отправки. Журнал берётся
+// и без --file: при отсутствующем назначении снимка нет, и подставлять путь было бы неоткуда.
+async function mailRoute(options, journal) {
+  const payload = readPayload(options, journal);
+  // Письмо несёт тот же журнал тем же байтом, а хуков у почтового обхода нет вовсе: строгие шаблоны
+  // выполняются здесь явно — иначе обходной путь стал бы каналом для того, что блокируется в ветке.
+  assertJournalGuard(JOURNAL_FILE, payload.transcript);
+  const selected = chooseRun(payload, options, journal.session || null);
+  const frozen = await collectFacts(payload, selected, journal.session || null);
+  return { ...mailPlan(payload, frozen, recipientsOf(options.to)),
+    ...(frozen.issues.length ? { contextIssues: frozen.issues } : {}) };
+}
+
+async function previewReview(options, journal, { owner, target, label, turn }) {
   function waitingPreview(records) {
     const record = owner && records.find(row => row.owner === owner && row.review?.id);
     if (!record) return;
@@ -305,23 +547,42 @@ function previewReview(options, journal, { owner, target, label, turn }) {
     const prompt = renew ? askRecipient(record, target, label, cursor) : question(record);
     return { ...record.review.preview, dryRun: true, ...prompt };
   }
-  const waiting = withReviews(waitingPreview);
+  // Явная пересборка снимка состояния: прежний вопрос снимается, человек видит новый текст и
+  // подтверждает его заново. Молча обновить подтверждённый комментарий нельзя. Снимок при этом
+  // убирается: копия полного диалога не должна переживать отозванный вопрос.
+  function dropWaiting(records) {
+    const record = owner && records.find(row => row.owner === owner && row.review?.id);
+    if (!record) return;
+    if (!record.review.preview) fail('review-pending');
+    const { source, previewFile } = record.review;
+    delete record.review;
+    if (previewFile) releaseSnapshot(record, records, source, previewFile);
+  }
+  const waiting = withReviews(options.refresh ? dropWaiting : waitingPreview);
   if (waiting) return waiting;
 
   const payload = readPayload(options, journal);
   const original = hash(fs.realpathSync(payload.source));
-  const info = payloadInfo(payload);
+  const selected = chooseRun(payload, options, journal.session || null);
+  const frozen = await collectFacts(payload, selected, journal.session || null);
+  const info = payloadInfo(payload, frozen);
+  // Проверка коммита отклонит этот текст позже — значит и вопроса быть не должно: человек не обязан
+  // подтверждать публикацию, которая заведомо не пройдёт. То же касается самого журнала: он уйдёт
+  // в открытую ветку этим байтом, а строгие шаблоны по нему до этой правки не выполнялись вовсе.
+  assertMessageGuard(COMMENT_FILE, info.comment);
+  assertJournalGuard(JOURNAL_FILE, payload.transcript);
   let temporary;
   let retained = false;
   try {
     if (options.snapshot || (journal.file && fs.realpathSync(journal.file) === fs.realpathSync(payload.source))) {
       temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'rk-feedback-review-'));
       info.source = path.join(fs.realpathSync(temporary), path.basename(payload.source));
-      try { fs.writeFileSync(info.source, payload.buffers[0], { flag: 'wx', mode: 0o600 }); }
+      try { fs.writeFileSync(info.source, payload.transcript, { flag: 'wx', mode: 0o600 }); }
       catch { fail('snapshot-failed'); }
     }
     const source = hash(fs.realpathSync(info.source));
-    const digest = hash(JSON.stringify([source, ...payload.buffers.map(hash)]));
+    const digest = digestPayload(source, payload.transcript, payload.note);
+    const bodyDigest = hash(Buffer.from(frozen.body, 'utf8'));
     const preview = withReviews(records => {
       // Another call may have prepared the question while we were copying the file.
       const existing = waitingPreview(records);
@@ -334,9 +595,13 @@ function previewReview(options, journal, { owner, target, label, turn }) {
       if (turn) record.lastTurn = turn;
       if (temporary) record.snapshots.push(source);
       record.owner = owner;
-      record.review = { digest, source, preview: info };
+      // Путь снимка хранится в черновике: отзыв через --refresh обязан убрать файл, а не оставить
+      // копию полного диалога во временной папке навсегда.
+      record.review = { digest, source, body: frozen.body, bodyDigest, warnings: frozen.warnings,
+        previewFile: temporary ? info.source : null, preview: info };
       delete record.pending;
-      return { ...info, dryRun: true, ...askRecipient(record, target, label, questionCursor(journal)) };
+      return { ...info, dryRun: true, ...(frozen.issues.length ? { contextIssues: frozen.issues } : {}),
+        ...askRecipient(record, target, label, questionCursor(journal)) };
     });
     retained = preview.source === info.source;
     return preview;
@@ -354,13 +619,15 @@ async function continueReview(options, journal, { owner, target, label, turn, de
   });
   if (!prior?.id) fail('review-required');
   const amending = options['previous-note'] !== undefined || options['previous-note-file'] !== undefined;
-  const reviewedBuffers = amending ? [payload.buffers[0], ...readNote(options['previous-note'], options['previous-note-file'])] : payload.buffers;
-  if (prior.digest !== hash(JSON.stringify([source, ...reviewedBuffers.map(hash)]))) fail('review-mismatch');
-  const reply = prior.reply ?? `Отправить журнал в ${label}, ветка ${branch}`;
-  const digest = amending ? hash(JSON.stringify([source, ...payload.buffers.map(hash)])) : prior.digest;
+  const reviewedNote = amending ? readNote(options['previous-note'], options['previous-note-file']) : payload.note;
+  if (prior.digest !== digestPayload(source, payload.transcript, reviewedNote)) fail('review-mismatch');
+  // Снимок фактов публикуется тот, что человек видел в вопросе: он сверяется по сохранённому
+  // отпечатку и заново не собирается. Снимок прежней формы пересобирается через новую проверку.
+  if (typeof prior.body !== 'string' || hash(Buffer.from(prior.body, 'utf8')) !== prior.bodyDigest) fail('review-required');
+  const digest = amending ? digestPayload(source, payload.transcript, payload.note) : prior.digest;
   const loginAfter = prior.loginAfter?.digest === digest ? prior.loginAfter.confirmation : null;
-  const evidence = await journalEvidence(journal, prior.cursor, reply, { loginAfter, allowLogin: options['login-once'] });
-  const result = payloadInfo(payload);
+  const evidence = await journalEvidence(journal, prior.cursor, { loginAfter, allowLogin: options['login-once'] });
+  const result = payloadInfo(payload, prior);
   const prepared = withReviews(records => {
     const record = pending(records);
     if (record?.review.id !== prior.id) fail('review-required');
@@ -371,14 +638,15 @@ async function continueReview(options, journal, { owner, target, label, turn, de
     if (record.target !== target) return askRecipient(record, target, label, evidence.cursor);
     if (!evidence.confirmation || (options['login-once'] && !evidence.resumed)) return question(record);
     return { authorized: true, id: record.id, reviewId: prior.id, snapshot: record.snapshots.includes(source),
-      label, reply, cursor: evidence.cursor, confirmation: evidence.confirmation, resumed: evidence.resumed };
+      label, cursor: evidence.cursor, confirmation: evidence.confirmation, resumed: evidence.resumed,
+      note: payload.note, body: prior.body };
   });
   if (!prepared.authorized) {
     if (options.continue) return { ...result, ...prepared };
     fail(prepared.previousRecipient ? 'push-destination-changed' : 'recipient-confirmation-required', prepared);
   }
   let sent;
-  try { sent = await send(destination, prepared, payload.buffers, journal); }
+  try { sent = await send(destination, prepared, payload.transcript, journal); }
   catch (error) {
     if (['fetch-failed', 'push-failed'].includes(error.reason) && error.details?.cause === 'git-auth' &&
         !prepared.resumed && /^https?:\/\//i.test(destination)) {
@@ -431,7 +699,7 @@ function releaseSnapshot(record, records, source, file) {
 function finishReview(prepared, payload) {
   const file = fs.realpathSync(payload.source);
   const source = hash(file);
-  if (prepared.snapshot && !fs.readFileSync(file).equals(payload.buffers[0])) return;
+  if (prepared.snapshot && !fs.readFileSync(file).equals(payload.transcript)) return;
   withReviews(records => {
     const record = records.find(row => row.id === prepared.id);
     if (record && record.review?.source !== source) releaseSnapshot(record, records, source, file);
@@ -519,8 +787,9 @@ async function verifyPush(destination, target, commit, receipt) {
   });
 }
 
-async function send(destination, prepared, buffers, journal) {
-  assertNoBlockedSecrets(buffers);
+async function send(destination, prepared, transcript, journal) {
+  // Закрытый ключ блокирует отправку независимо от того, в каком из носителей он оказался.
+  assertNoBlockedSecrets([transcript, Buffer.from(composeComment(prepared.note, prepared.body), 'utf8')]);
   return withRemote(destination, async ({ alias, fetchedRef, transport, temporary, expired }) => {
     const inIndex = args => git(args, { env: { ...process.env, GIT_INDEX_FILE: path.join(temporary, 'index') } });
     const must = (result, step) => {
@@ -535,29 +804,40 @@ async function send(destination, prepared, buffers, journal) {
       return must(inIndex(['write-tree']), 'write-tree');
     };
     let tip = await readRemoteTip(alias, fetchedRef, transport);
-    const blobs = buffers.map(buffer => must(git(['hash-object', '-w', '--stdin'], { input: buffer }), 'hash-object'));
-    const stem = folder + '/' + slug(personalName()) + '_' + stamp(new Date());
-    const extensions = buffers.length === 2 ? ['.jsonl', '.md'] : ['.jsonl'];
+    const blob = must(git(['hash-object', '-w', '--stdin'], { input: transcript }), 'hash-object');
+    const stem = folder + '/' + entryStem();
 
     for (let attempt = 0; attempt < 2; attempt++) {
       const listed = new Set(tip ? must(git(['ls-tree', '-r', '-z', '--name-only', tip]), 'ls-tree').split('\0') : []);
-      let entries = extensions.map(extension => stem + extension);
-      for (let n = 2; entries.some(entry => listed.has(entry)); n++) {
-        entries = extensions.map(extension => stem + '-' + n + extension);
-      }
+      let entries = [stem + '.jsonl'];
+      for (let n = 2; listed.has(entries[0]); n++) entries = [stem + '-' + n + '.jsonl'];
 
       // Check exactly the outgoing files in a private index against the caller's HEAD.
       // Installed hooks run from the RocKit checkout and can load their usual policy.
       const currentHead = must(git(['rev-parse', 'HEAD']), 'rev-parse');
-      const staged = makeTree(currentHead, entries, blobs);
-      if (!inIndex(['hook', 'run', '--ignore-missing', 'pre-commit']).ok) fail('pre-commit-failed');
+      const staged = makeTree(currentHead, entries, [blob]);
+      // Машинная проверка выполняется здесь напрямую, а не только хуком: флаг --ignore-missing значит,
+      // что в копии без установленного хука проверка не состоялась бы вовсе, а в открытую ветку
+      // значение ушло бы навсегда.
+      assertJournalGuard(entries[0], transcript);
+      if (!inIndex(['hook', 'run', '--ignore-missing', 'pre-commit']).ok) {
+        fail('pre-commit-failed', {
+          journal: entries[0], blockers: guardProblems(entries[0], transcript.toString('utf8')),
+          summary: 'Хук pre-commit отклонил собираемый журнал. В blockers — сработавшие правила машинной ' +
+            'проверки; пустой список значит, что причину назвал сам хук, а не шаблоны набора.',
+        });
+      }
       if (must(inIndex(['write-tree']), 'write-tree') !== staged) fail('pre-commit-changed-index');
 
-      const tree = makeTree(tip, entries, blobs);
-      const message = 'обратная связь: ' + path.basename(entries[0], '.jsonl');
+      const tree = makeTree(tip, entries, [blob]);
+      const message = commitMessage(path.basename(entries[0], '.jsonl'), { note: prepared.note }, { body: prepared.body });
+      // Хук pre-commit видит только файл журнала: комментарий переехал в сообщение коммита, и его
+      // строгие шаблоны приходится вызывать здесь. Иначе то, что до запроса блокировал публикацию
+      // (glpat-, gh._, xox-, AKIA, закрытый ключ), ушло бы в общую ветку, откуда не вычищается.
+      assertMessageGuard(entries[0].replace(/\.jsonl$/, '.md'), message);
       const commit = must(git(['commit-tree', tree, ...(tip ? ['-p', tip] : []), '-m', message]), 'commit-tree');
       if (pushDestination() !== destination || recipientLabel(destination) !== prepared.label) fail('push-destination-changed');
-      const latestReply = await journalEvidence(journal, prepared.cursor, prepared.reply, { confirmation: prepared.confirmation });
+      const latestReply = await journalEvidence(journal, prepared.cursor, { confirmation: prepared.confirmation });
       if (latestReply.confirmation !== prepared.confirmation) fail('confirmation-no-longer-current', { sent: false });
       prepared.cursor = latestReply.cursor;
       if (expired()) fail('git-timeout', { step: 'before-push' });
@@ -601,6 +881,10 @@ async function main() {
       cancel: { type: 'boolean' },
       'verify-push': { type: 'string' },
       receipt: { type: 'string' },
+      run: { type: 'string' },
+      refresh: { type: 'boolean' },
+      'mail-plan': { type: 'boolean' },
+      to: { type: 'string' },
     } }));
   } catch {
     fail('invalid-arguments');
@@ -615,9 +899,31 @@ async function main() {
     options.send = options.continue;
   }
   if (options.send && (options['dry-run'] || options.snapshot || !options.file)) fail('invalid-arguments');
+  // Снимок состояния и выбранный запуск прикладываются при подготовке вопроса: публикация берёт уже
+  // замороженный текст, поэтому эти флаги не совмещаются с продолжением отправки.
+  if ((options.run !== undefined || options.refresh) && (options.send || options['verify-push'] !== undefined)) {
+    fail('invalid-arguments');
+  }
 
   const amending = options['previous-note'] !== undefined || options['previous-note-file'] !== undefined;
   if (amending && !options.send) fail('invalid-arguments');
+  // Адресата перебивает только письмо: у обычной публикации получателя задаёт назначение Git, поэтому
+  // «--to на всякий случай» означал бы, что человек ждёт письмо одному адресату, а готовится коммит
+  // в другой репозиторий. Молча игнорировать такой флаг нельзя.
+  if (options.to !== undefined && !options['mail-plan']) {
+    fail('invalid-arguments', { hint: 'адресата можно изменить только при подготовке письма (--mail-plan)' });
+  }
+  // Почтовая подготовка существует именно для недоступной ветки, поэтому идёт до чтения назначения
+  // Git и ничего не отправляет: она только складывает тему, тело и вложение во временную папку.
+  // Журнал берётся по сессии, когда --file не передан: при отсутствующем назначении снимка нет,
+  // и требовать путь к нему значило бы лишать обходного пути ровно тот сценарий, ради которого он сделан.
+  if (options['mail-plan']) {
+    if (options.send || options.cancel || options.snapshot || options['login-once'] !== undefined || options.refresh ||
+        options['dry-run'] || options['verify-push'] !== undefined || options.receipt !== undefined || amending) {
+      fail('invalid-arguments');
+    }
+    return mailRoute(options, sessionJournal());
+  }
   const destination = pushDestination();
   const label = recipientLabel(destination);
   if (!label || /[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/u.test(label)) fail('push-destination-unavailable');
@@ -634,6 +940,8 @@ async function main() {
 }
 
 main().then(result => console.log(JSON.stringify(result))).catch(error => {
-  console.log(JSON.stringify({ ok: false, reason: error.reason || 'unavailable', ...error.details }));
+  // Код причины — канонический и всегда последний: детали раскрываются до него, чтобы своё
+  // человекочитаемое пояснение (hint, summary) не могло заменить то, по чему отказ различают программно.
+  console.log(JSON.stringify({ ok: false, ...error.details, reason: error.reason || 'unavailable' }));
   process.exitCode = 1;
 });

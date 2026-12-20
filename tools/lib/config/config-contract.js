@@ -343,6 +343,25 @@ module.exports={
         },
         "additionalProperties": false
       },
+      "feedback": {
+        "type": "object",
+        "required": [
+          "mailRecipients"
+        ],
+        "properties": {
+          // Адрес как строка проверяет только форма языка контракта; правильность адреса и предел
+          // в 8 получателей считает получатель списка (rk-send-feedback), ему и видеть форму.
+          "mailRecipients": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "string",
+              "minLength": 3
+            }
+          }
+        },
+        "additionalProperties": false
+      },
       "mcpServersAlias": {
         "type": "object",
         "additionalProperties": {

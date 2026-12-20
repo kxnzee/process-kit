@@ -7,6 +7,7 @@ try{
   const result=call(['--json']);assert.equal(result.status,0,result.stderr);
   const catalog=JSON.parse(result.stdout);assert.deepEqual(Object.keys(catalog),Object.keys(commands));
   assert.ok(catalog.definition.usage.includes('inspect'));
+  assert.ok(catalog.action.usage.includes('--check-result'));
   const help=call(['--help']);assert.equal(help.status,0,help.stderr);
   assert.equal(catalog.definition.scope,'local-write');
   for(const flag of ['--process','--demo','--params','--json','--level','--team','--only','--root']){assert.ok(catalog.check.usage.includes(flag),flag+' missing from check metadata');assert.ok(help.stdout.includes(flag),flag+' missing from CLI help');}
@@ -16,8 +17,24 @@ try{
   const processes=call(['processes','--level','master']);assert.equal(processes.status,0,processes.stderr);assert.ok(!JSON.parse(processes.stdout).processes.some(p=>p.name==='example'));
   assert.ok(JSON.parse(call(['processes','--all']).stdout).processes.some(p=>p.name==='example'));
  });
+ execFileSync('git',['init','-b','master'],{cwd:tmp,stdio:'ignore'});
+ check('action --check-result checks JSON without invoking the action or writing its output',()=>{
+  const probe=spec=>spawnSync(process.execPath,[path.join(source,'tools/kit.js'),'action','--check-result','--stdin'],
+   {cwd:tmp,encoding:'utf8',input:JSON.stringify(spec)});
+  const spec={action:'example',value:{text:'sample'}};
+  const ok=probe(spec);
+  assert.equal(ok.status,0,ok.stderr);
+  assert.deepEqual(JSON.parse(ok.stdout),{status:'valid',action:'example',port:'text-record'});
+  const invalid=probe({...spec,value:{}});
+  assert.equal(invalid.status,1);
+  assert.match(invalid.stderr,/text/);
+  assert.equal(probe({...spec,resultFile:'outputs/2026-12-20_demo/result.json'}).status,1);
+  const denied=probe({...spec,action:'my-private'});
+  assert.equal(denied.status,1);
+  assert.match(denied.stderr,/владения/);
+  assert.ok(!fs.existsSync(path.join(tmp,'outputs','2026-12-20_demo')));
+ });
  check('public commands resolve entities, inspect config and complete a local process',()=>{
-  execFileSync('git',['init'],{cwd:tmp,stdio:'ignore'});
   write('inspect.json',JSON.stringify({process:'example',level:'master'}));
   const inspected=call(['definition','inspect',path.join(tmp,'inspect.json')]);assert.equal(inspected.status,0,inspected.stderr);assert.equal(JSON.parse(inspected.stdout).definition.status,'parsed');
   assert.equal(call(['check','--root',tmp,'--only','actions']).status,0);

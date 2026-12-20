@@ -176,6 +176,7 @@ try {
     const run = gitRunner(tmp);
     assert.equal(run('status', '--porcelain'), '', 'чистое дерево отдаёт пустой вывод, а не отказ');
     assert.equal(run('rev-parse', '--verify', 'refs/heads/refs-do-not-exist'), null, 'команда, которую не удалось выполнить, отдаёт null');
+    assert.equal(run('merge-base', '--is-ancestor', 'refs/heads/refs-do-not-exist', 'HEAD'), null, 'неизвестный коммит не доказывает расхождение истории');
     assert.equal(fs.existsSync(path.join(tmp, '.git', 'index.lock')), false, 'планирование не оставляет служебной блокировки индекса');
   });
 
@@ -200,6 +201,17 @@ try {
     });
     const plan = updatePlan(tmp);
     assert.deepEqual({ from: plan.from.tag, to: plan.to.tag }, { from: 'v2.1.0', to: 'v2.1.1' });
+    // Имитируем отказ только выбранной команды в копии с известным обновлением.
+    const run = gitRunner(tmp);
+    const without = command => (...args) => args[0] === command ? null : run(...args);
+    assert.throws(() => updatePlan(tmp, null, without('diff')), /список изменённых файлов/, 'при отказе diff нельзя предлагать слияние');
+    const unknown = releaseState(tmp, without('merge-base'));
+    assert.deepEqual([unknown.current, unknown.available, unknown.newer, unknown.behind], ['v2.1.0', 'v2.1.1', null, null]);
+    assert.match(unknown.note, /Не удалось сравнить историю/);
+    assert.throws(() => updatePlan(tmp, null, without('merge-base')), /порядок выпусков/);
+    const uncounted = releaseState(tmp, without('rev-list'));
+    assert.equal(uncounted.newer, true, 'выпуск новее даже при неизвестном числе коммитов');
+    assert.equal(uncounted.behind, null);
     assert.equal(plan.route.kind, 'shared-to-personal');
     const master = plan.configChanges.find(item => item.file === 'config/master/config.json');
     assert.ok(master, 'правка структуры общих настроек найдена');
@@ -713,6 +725,7 @@ try {
     takeRelease('refs/tags/v2.9.0');
     release('v2.10.0', 'Pull request #129: Общий сценарий: выпуск своей линией после командного выпуска', () => put('processes/info-povod/PROCESS.md', read('processes/info-povod/PROCESS.md') + '\nВыпуск добавил шаг для расходящейся линии.\n'));
     const split = updatePlan(tmp);
+    assert.equal(releaseState(tmp).newer, false, 'проверенное расхождение истории отличается от отказа Git');
     assert.equal(split.to.tag, 'v2.10.0', 'план прочитал новый общий выпуск');
     assert.equal(split.updateOffered, false, 'он не продолжает историю копии: предложения нет');
     assert.equal(split.route, null);

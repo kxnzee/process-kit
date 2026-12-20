@@ -111,11 +111,10 @@ const treeCache = new WeakMap(), textCache = new WeakMap();
 function head(git, ref) { return git('rev-parse', '--verify', `${ref}^{commit}`)?.trim() || null; }
 // Порядок коммитов различает три состояния: да, нет и «команду выполнить не удалось». Отказ git
 // не имеет права читаться как «обновлять нечего»: по такому ответу план не строится.
-function ancestorState(cwd, ancestor, descendant) {
-  if (!ancestor || !descendant) return null;
-  const result = spawnSync('git', ['merge-base', '--is-ancestor', ancestor, descendant], { cwd, env: GIT_READ_ONLY, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
-  if (result.error || result.status === null || result.status > 1) return null;
-  return result.status === 0;
+function isAncestor(git, ancestor, descendant) {
+  const result = ancestor && descendant ? git('merge-base', '--is-ancestor', ancestor, descendant) : null;
+  if (result === null) throw new Error('Не удалось определить порядок выпусков этой копии: состав обновления не рассчитан');
+  return result;
 }
 function firstParentSubjects(git, from, to) {
   if (!from || !to || from === to) return [];
@@ -519,7 +518,7 @@ function updatePlan(cwd, wanted, externalGit) {
   const offers = [offerOf('shared', SHARED_REF, shared)];
   if (team) offers.push(offerOf('team', teamRef, team));
   // Уровень несёт новый выпуск, только если его метка строже текущей: равный коммит новым не считается.
-  for (const item of offers) item.newerThanCopy = !!item.commit && item.commit !== fromCommit && ancestorState(cwd, fromCommit, item.commit) === true;
+  for (const item of offers) item.newerThanCopy = !!item.commit && item.commit !== fromCommit && isAncestor(git, fromCommit, item.commit);
   const newerOffers = offers.filter(item => item.newerThanCopy);
   // Старшинство и названная человеком цель тоже читают метки: тот же отказ отвечает сюда же, а не
   // долетает до перехватчика командной строки.
@@ -541,9 +540,8 @@ function updatePlan(cwd, wanted, externalGit) {
     ? { level: offers.find(item => item.commit && item.commit === custom.commit)?.level || 'custom', ref: wanted, tag: custom.tag, tagCommit: custom.commit }
     : { level: defaultOffer?.level || null, ref: defaultOffer?.ref || null, tag: defaultOffer?.tag || null, tagCommit: defaultOffer?.commit || null };
   // Обратный диапазон изменений физически не строится, поэтому порядок выпусков проверяется обязательно.
-  const forward = to.tagCommit ? ancestorState(cwd, fromCommit, to.tagCommit) : null;
-  const currentAlreadyHasTarget = !!to.tagCommit && ancestorState(cwd, to.tagCommit, headCommit) === true;
-  if (to.tagCommit && forward === null) throw new Error('Не удалось определить порядок выпусков этой копии: состав обновления не рассчитан');
+  const forward = to.tagCommit ? isAncestor(git, fromCommit, to.tagCommit) : null;
+  const currentAlreadyHasTarget = !!to.tagCommit && isAncestor(git, to.tagCommit, headCommit);
   // Жёсткий отказ остаётся за названной человеком целью: только она обещана ему как результат, и про неё
   // слышно, что она идёт в стороне от истории копии. Цель по умолчанию такой бывает, когда копия уже взяла
   // выпуск командного уровня, а общий уровень его слияние ещё не содержит: это не ошибка расчёта, а
@@ -576,7 +574,7 @@ function updatePlan(cwd, wanted, externalGit) {
   }
   const askSource = !wanted && new Set(newerOffers.map(item => item.tag).filter(Boolean)).size > 1;
   // Прочитанный уровень и «уровень не прочитан» — разные ответы: `null` ничего не утверждает о команде.
-  const teamSharesTarget = team?.available && to.tagCommit ? ancestorState(cwd, to.tagCommit, team.commit) : null;
+  const teamSharesTarget = team?.available && to.tagCommit ? isAncestor(git, to.tagCommit, team.commit) : null;
   // Маршрут называется по источнику цели, а не по тому, что командная ветка её уже содержит: выпуск
   // общего уровня приходит в личную копию напрямую, и называть его идущим с командного уровня нельзя.
   const routeKind = to.level === 'team' ? 'team-to-personal' : teamSharesTarget === false ? 'shared-to-team-and-personal' : 'shared-to-personal';
@@ -619,7 +617,9 @@ function updatePlan(cwd, wanted, externalGit) {
   } : null;
   const changelog = firstParentSubjects(git, fromCommit, to.tagCommit);
   const changelogKinds = changelog.reduce((all, item) => ({ ...all, [item.kind]: (all[item.kind] || 0) + 1 }), {});
-  const changedFiles = (git('diff', '--no-renames', '--name-only', '-z', fromCommit || headCommit, to.tagCommit)?.split('\0').filter(Boolean) || []);
+  const diff = git('diff', '--no-renames', '--name-only', '-z', fromCommit || headCommit, to.tagCommit);
+  if (diff === null) throw new Error('Не удалось получить список изменённых файлов. План обновления не рассчитан. Повторите проверку перед слиянием.');
+  const changedFiles = diff.split('\0').filter(Boolean);
   const changes = { bundle: false, settings: { changed: false, mcpServersChanged: false } };
   for (const [group, pattern] of GROUPS) changes[group] = changedFiles.filter(file => pattern.test(file));
   changes.other = changedFiles.filter(file => !GROUPS.some(([, pattern]) => pattern.test(file)) && file !== BUNDLE_FILE && file !== SETTINGS_FILE);

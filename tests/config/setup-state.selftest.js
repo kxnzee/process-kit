@@ -187,6 +187,8 @@ try{
    run('symbolic-ref','HEAD','refs/heads/master');
    fs.writeFileSync(path.join(cwd,'.git/HEAD'),'garbage\n');
    const broken=inspect(cwd);assert.equal(broken.personal.state,'unknown');assert.ok(broken.issues.includes('git-unavailable'));
+   assert.equal(broken.release.current,null);
+   assert.equal(broken.release.note,'Коммит копии недоступен');
    assert.ok(!broken.summary.includes('В открытой папке нет доступного коммита RocKit.'));
    assert.equal(inspect(path.join(cwd,'missing-folder')).issues[0],'git-unavailable');
   }finally{other.close();}
@@ -370,14 +372,19 @@ try{
       if(command==='git'&&args.includes('--git-common-dir'))throw Object.assign(new Error('PRIVATE_LOCAL'),{code:'ETIMEDOUT'});
       return run(command,args,options);
     };`);
+  git('tag','v3.0.0');
   try{
-   assert.equal(inspect(tmp).personalReady,true);
+   const before=inspect(tmp);
+   assert.equal(before.personalReady,true);
+   assert.equal(before.release.current,'v3.0.0');
    const run=spawnSync(process.execPath,['--require',path.join(tmp,'git-timeout.cjs'),'tools/lib/config/setup-state.js'],{cwd:tmp,encoding:'utf8'});
    assert.equal(run.status,1);
-   assert.deepEqual(JSON.parse(run.stdout).issues,['git-timeout']);
-   assert.equal(JSON.parse(run.stdout).personal.state,'unknown');
+   const status=JSON.parse(run.stdout);
+   assert.deepEqual(status.issues,['git-timeout']);
+   assert.equal(status.personal.state,'unknown');
+   assert.deepEqual(status.release,before.release,'a timeout checking storage must not hide the release');
    assert.doesNotMatch(run.stdout+run.stderr,/PRIVATE_LOCAL/);
-  }finally{git('remote','set-url','mine',profile.storage.repositoryUrl);write('config/my/config.json',working);}
+  }finally{git('tag','-d','v3.0.0');git('remote','set-url','mine',profile.storage.repositoryUrl);write('config/my/config.json',working);}
  });
  check('an unreadable committed profile never prompts conversion to local storage',()=>{
   const working=fs.readFileSync(myFile,'utf8');

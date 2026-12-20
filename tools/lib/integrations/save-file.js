@@ -19,7 +19,11 @@ function savePath(cwd, spec, byStep = false) {
 function matches(cwd, file, expected) {
   if (!expected || typeof file !== 'string') return false;
   const local = file.split('/').join(path.sep);
-  return local === expected || local === path.relative(cwd, expected);
+  const relative = path.relative(cwd, expected);
+  if (local === expected || local === relative) return true;
+  // Git may expand a Windows 8.3 working directory. Keep the input path below it exact.
+  if (process.platform !== 'win32' || local !== path.join(process.cwd(), relative)) return false;
+  return fs.realpathSync.native(process.cwd()) === fs.realpathSync.native(cwd);
 }
 
 function savedInput(cwd, file, spec) {

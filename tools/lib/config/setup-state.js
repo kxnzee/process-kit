@@ -57,12 +57,13 @@ function inspectCopy(cwd,result,releaseGit){
   const history=['log','diff-tree','merge-base'].includes(command);
   return readGit(cwd,args,{absent,maxBuffer:history?GIT_MAX_BUFFER:undefined});
  }
- let hasMy=false;
+ let hasMy=false,clientChanged=false;
  function finish(state){
   // Свежесть выпуска не влияет на готовность копии: это отдельный факт, а не причина отказа.
   // Готовая копия называет свой выпуск — установка и обновление должны отдавать одну и ту же версию.
   result.release=releaseState(cwd, releaseGit);
   result.personal.state=state;
+  if(clientChanged&&state!=='invalid')result.summary.push('Локальные изменения в блоках клиента .gigacode/settings.json сами по себе не мешают настройке. При личных привязках список серверов проекта может быть пустым.');
   if(state==='ready'){
    if(result.release.current)result.summary.push('Версия RocKit '+result.release.current+'.');
    else result.summary.push('Версия RocKit не определена: по меткам выпуска в истории копии назвать её не удалось.');
@@ -78,12 +79,15 @@ function inspectCopy(cwd,result,releaseGit){
    else result.summary.push(tasks+code?'Подключения объявлены. Доступ к системам ещё не проверен.':'Нет настроенных хранилищ задач и кода. Состояние серверов MCP не проверялось.');
   }
   if(result.configuration.state==='incomplete')result.summary.push('В настройках остались незаполненные поля: '+result.configuration.missing.length+'. Личная готовность не означает завершённую настройку подключений.');
-  if(result.issues.includes('open-existing-personal-copy')&&hasMy){
+  const otherCopy=result.issues.includes('open-existing-personal-copy')&&hasMy;
+  if(otherCopy||state==='invalid'){
+   result.protection={hooks:null,push:null};
+   result.connections={tasks:null,code:null,mcp:null,access:'not-checked'};
+  }
+  if(otherCopy){
    // Настройки открытой ветки ничего не говорят о готовности другой копии.
    result.personal.configPresent=null;
    if(result.configuration.state==='missing')result.configuration.state='unknown';
-   result.protection={hooks:null,push:null};
-   result.connections={tasks:null,code:null,mcp:null,access:'not-checked'};
    result.summary.push('Личная ветка my уже есть. Сейчас открыта другая ветка. Профиль, защита Git и подключения личной копии ещё не проверены. Создавать копию заново не нужно. Открыть её и проверить настройки?');
   }else if(!result.personalReady&&UNFINISHED[state])result.summary.push(UNFINISHED[state]);
   // Готовая копия уже назвала свою версию строкой выше: повторять её в анонсе нового выпуска
@@ -105,7 +109,7 @@ function inspectCopy(cwd,result,releaseGit){
  }
  result.personal.branch=branch==='my'?'personal':'other';
  hasMy=branch==='my'||git('show-ref','--verify','--quiet','refs/heads/my')!==null;
- if((branch==='my'||!hasMy)&&unstagedClientSettings(cwd,git))result.summary.push('Локальные изменения в блоках клиента .gigacode/settings.json сами по себе не мешают настройке. При личных привязках список серверов проекта может быть пустым.');
+ clientChanged=(branch==='my'||!hasMy)&&unstagedClientSettings(cwd,git);
  try{loadMaster(cwd);}catch{
   result.issues.push('shared-config-unavailable');
   result.summary.push('Не удалось проверить общие настройки этой копии. Личную настройку менять пока нельзя.');
@@ -167,10 +171,10 @@ function inspectCopy(cwd,result,releaseGit){
   result.issues.push('personal-config-invalid');
   if(error.code==='LOCAL_REPOSITORY_URL'){
    const saved=branch==='my'&&head?savedStorage((args,maxBuffer)=>readGit(cwd,args,{maxBuffer}),head):'unknown';
-   result.summary.push('В личном профиле при локальном хранении лишнее поле storage.repositoryUrl. '+
+   result.summary.push('В файле config/my/config.json при локальном хранении лишнее поле storage.repositoryUrl. '+
     (saved==='local'?'Сохранённый режим тоже локальный. Достаточно убрать только это поле и повторить проверку профиля.':
      'Перед исправлением нужно уточнить прежний режим хранения.')+
-    ' Повторная настройка и откат файлов целиком не нужны.');
+    ' Повторная настройка и откат файлов целиком не нужны. Защита Git и подключения ещё не проверены.');
   }
   return finish('invalid');
  }

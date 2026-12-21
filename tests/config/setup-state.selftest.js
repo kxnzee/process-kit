@@ -325,7 +325,12 @@ try{
   assert.equal(status.personal.state,'invalid');
   assert.deepEqual(status.issues,['personal-config-invalid']);
   assert.equal(status.known.storage,storage.mode??'unknown');
-  if(storage.mode==='local'&&storage.repositoryUrl)assert.match(status.summary.join(' '),/storage\.repositoryUrl/);
+  assert.deepEqual(status.protection,{hooks:null,push:null});
+  assert.equal(status.connections.mcp,null);
+  if(storage.mode==='local'&&storage.repositoryUrl){
+   assert.match(status.summary.join(' '),/config\/my\/config\.json.*storage\.repositoryUrl/);
+   assert.doesNotMatch(status.summary.join(' '),/settings\.json/);
+  }
   assert.ok(!JSON.stringify(status).includes('PRIVATE_REMOTE'));
   assert.equal(fs.readFileSync(myFile,'utf8'),working);
  }

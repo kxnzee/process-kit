@@ -139,7 +139,7 @@ async function check(cwd,{probe:withProbe=false,listFile=null,secretFile=null,cl
    if(available.length||!item.inSession){
     const state=item.inSession?'подключён':server.clientState==='failed'?'отключён':'состояние неизвестно';
     hints.push('Для «'+item.displayName+'» выбран '+item.server+' ('+state+'). Подтверждение запуска в проекте не требуется.'+
-     (server.clientState==='failed'?' Причина отключения неизвестна. Команда access apply выбирает подключение, но не запускает и не перезапускает сервер.':'')+
+     (server.clientState==='failed'?' Причина отключения неизвестна. Команда access apply сверяет состояние подключений по списку клиента и настраивает привязку, но не запускает и не перезапускает сервер.':'')+
      (available.length?' Другие работающие подключения по тому же адресу — '+available.join(', ')+'. Автоматического переключения нет. Выбор не изменён.':''));
    }
   }

@@ -155,7 +155,7 @@ approve('rk-bitbucket','rk-email','rk-jira','rk-onework','alternate');
   assert.equal(server.approval,'not-gated');
   assert.deepEqual(server.bindings[0].alternatives,['other']);
   assert.match(live.hints.join(' '),/выбран alternate .*не требуется.* other/);
-  assert.match(live.hints.join(' '),/access apply [^.]*не запускает и не перезапускает сервер/);
+  assert.match(live.hints.join(' '),/access apply сверяет состояние подключений [^.]*не запускает и не перезапускает сервер/);
   assert.doesNotMatch(live.hints.join(' '),/Запуск внешних серверов не подтверждён/);
  });
  write('config/my/config.json','{');

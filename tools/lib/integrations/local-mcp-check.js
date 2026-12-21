@@ -137,8 +137,9 @@ async function check(cwd,{probe:withProbe=false,listFile=null,secretFile=null,cl
    const available=item.unresolvedServers.length||item.listReason?[]:alternatives;
    (server.bindings??=[]).push({service:item.service,displayName:item.displayName,alternatives:available});
    if(available.length||!item.inSession){
-    const state=item.inSession?'подключён':server.clientState==='failed'?'отключён':'запуск не подтверждён';
+    const state=item.inSession?'подключён':server.clientState==='failed'?'отключён':'состояние неизвестно';
     hints.push('Для «'+item.displayName+'» выбран '+item.server+' ('+state+'). Подтверждение запуска в проекте не требуется.'+
+     (server.clientState==='failed'?' Причина отключения неизвестна. Команда access apply выбирает подключение, но не запускает и не перезапускает сервер.':'')+
      (available.length?' Другие работающие подключения по тому же адресу — '+available.join(', ')+'. Автоматического переключения нет. Выбор не изменён.':''));
    }
   }
@@ -157,9 +158,9 @@ async function check(cwd,{probe:withProbe=false,listFile=null,secretFile=null,cl
  if(files.length)hints.push('Ближайший шаг: распаковать архив поставки (rk-install-local-mcp) — нет файлов серверов: '+files.join(', ')+'.');
  if(absent.length)hints.push('Ближайший шаг: вернуть секции '+absent.join(', ')+' в .gigacode/settings.json — имена берёт справочник поставки этого уровня.');
  if(broken.length)hints.push('Ближайший шаг: сверить форму секций '+broken.join(', ')+' — проверка понимает локальный запуск node <путь>/dist/index.js и удалённый адрес httpUrl/url.');
- const unconfirmed=servers.filter(server=>server.status==='unconfirmed');
- if(unconfirmed.length)hints.push('Запуск внешних серверов не подтверждён ('+unconfirmed.map(server=>server.name).join(', ')+'). Причина не установлена.'+
-  ' Команда access apply настраивает привязки и не перезапускает серверы MCP.');
+ const unconfirmed=servers.filter(server=>server.status==='unconfirmed'&&!server.bindings);
+ if(unconfirmed.length)hints.push('Клиент не показал работающего подключения к внешним серверам: '+unconfirmed.map(server=>server.name).join(', ')+
+  '. Подтверждение запуска в проекте для них не требуется.');
  // Подтверждения и имена ключей относятся к секциям этой копии и берутся из её настроек, поэтому
  // разбираются до остальных выводов: в копии с нераспакованными файлами серверов человеку всё равно
  // нужно знать, под какими именами заводить доступы и какие секции ещё не подтверждены.
@@ -220,12 +221,13 @@ async function check(cwd,{probe:withProbe=false,listFile=null,secretFile=null,cl
 // команды access, а отсутствующий файл — отдельная строка отчёта, а не молчаливая «пустая сверка».
 function read(file,hints){try{return fs.readFileSync(file,'utf8');}catch{hints.push('Файл не читается: '+file+' — соответствующая сверка не выполнена.');return null;}}
 module.exports={check};
-const USAGE='node tools/kit.js mcp-check [--json] [--probe] [--list <файл вывода mcp list>] [--secrets <файл вывода mcp list-secrets>] [--cli <файл интерфейса клиента>]';
+const USAGE='node tools/kit.js mcp-check [--json | --reply] [--probe] [--list <файл вывода mcp list>] [--secrets <файл вывода mcp list-secrets>] [--cli <файл интерфейса клиента>]';
 if(require.main===module){(async()=>{
  const args=process.argv.slice(2),options={probe:false};
+ let format;
  for(let i=0;i<args.length;i++){
   const arg=args[i];
-  if(arg==='--json'&&args.indexOf(arg)===i)continue;
+  if((arg==='--json'||arg==='--reply')&&!format){format=arg;continue;}
   if(arg==='--probe'){options.probe=true;continue;}
   const key={'--list':'listFile','--secrets':'secretFile','--cli':'cli'};
   if(!Object.hasOwn(key,arg)||!args[i+1]||args[i+1].startsWith('--')){console.error(USAGE);process.exitCode=2;return;}
@@ -233,6 +235,6 @@ if(require.main===module){(async()=>{
  }
  if(process.exitCode)return;
  const result=await check(require('../core/paths').root(),options);
- console.log(JSON.stringify(result,null,2));
+ console.log(format==='--reply'?result.hints.join('\n'):JSON.stringify(result,null,2));
  if(result.status!=='completed')process.exitCode=1;
 })().catch(()=>{console.error('Не удалось проверить локальную установку MCP');process.exitCode=1;});}

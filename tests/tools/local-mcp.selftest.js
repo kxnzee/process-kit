@@ -142,7 +142,7 @@ approve('rk-bitbucket','rk-email','rk-jira','rk-onework','alternate');
   assert.ok(selected.servers.some(server=>server.name==='alternate'));
   assert.ok(!selected.servers.some(server=>server.name==='rk-jira'));
   assert.equal(selected.lifted.ready,status==='completed'?1:0);
-  assert.equal(selected.hints.some(hint=>hint.includes('access apply')),clientState==='Disconnected');
+  assert.equal(selected.hints.some(hint=>/alternate.*не требуется/.test(hint)),clientState==='Disconnected');
  }
  require('node:child_process').execFileSync('git',['init','-q','-b','my'],{cwd:tmp});
  process.env.GIGACODE_HOME=ctx.path.join(tmp,'profile');
@@ -155,7 +155,8 @@ approve('rk-bitbucket','rk-email','rk-jira','rk-onework','alternate');
   assert.equal(server.approval,'not-gated');
   assert.deepEqual(server.bindings[0].alternatives,['other']);
   assert.match(live.hints.join(' '),/выбран alternate .*не требуется.* other/);
-  assert.match(live.hints.join(' '),/access apply [^.]*не перезапускает серверы MCP/);
+  assert.match(live.hints.join(' '),/access apply [^.]*не запускает и не перезапускает сервер/);
+  assert.doesNotMatch(live.hints.join(' '),/Запуск внешних серверов не подтверждён/);
  });
  write('config/my/config.json','{');
  write('.gigacode/settings.json',JSON.stringify({mcpServers:{}}));

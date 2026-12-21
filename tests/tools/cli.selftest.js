@@ -28,6 +28,11 @@ try{
   assert.deepEqual(JSON.parse(json.stdout),JSON.parse(plain.stdout));
   assert.equal(call(['mcp-check','--list','--json']).status,2);
   assert.equal(call(['mcp-check','--json','--json']).status,2);
+  const reply=call([...args,'--reply']);
+  assert.equal(reply.status,plain.status);
+  assert.equal(reply.stdout.trim(),JSON.parse(plain.stdout).hints.join('\n'));
+  assert.equal(call([...args,'--reply','--json']).status,2);
+  assert.equal(call([...args,'--reply','--reply']).status,2);
   write('inspect.json',JSON.stringify({process:'example',level:'master'}));
   const inspected=call(['definition','inspect',path.join(tmp,'inspect.json')]);assert.equal(inspected.status,0,inspected.stderr);assert.equal(JSON.parse(inspected.stdout).definition.status,'parsed');
   assert.equal(call(['check','--root',tmp,'--only','actions']).status,0);

@@ -297,6 +297,24 @@ try{
   write('config/my/config.json',JSON.stringify(personal()));
   assert.equal(inspect(tmp).personalReady,true);
  });
+ function expectInvalidStorage(storage){
+  const working=JSON.stringify({...personal(),storage});
+  write('config/my/config.json',working);
+  const status=inspect(tmp);
+  assert.equal(status.personalReady,false);
+  assert.equal(status.personal.state,'invalid');
+  assert.deepEqual(status.issues,['personal-config-invalid']);
+  assert.equal(status.known.storage,storage.mode??'unknown');
+  assert.ok(!JSON.stringify(status).includes('PRIVATE_REMOTE'));
+  assert.equal(fs.readFileSync(myFile,'utf8'),working);
+ }
+ check('ambiguous storage fields do not imply a new local setup',()=>{
+  const repositoryUrl='https://private.invalid/PRIVATE_REMOTE';
+  expectInvalidStorage({mode:'local',repositoryUrl});
+  expectInvalidStorage({});
+  expectInvalidStorage({repositoryUrl});
+  write('config/my/config.json',JSON.stringify(personal()));
+ });
  check('new personal setup cannot enable repository storage even with an isolated remote',()=>{
   const url='https://private.invalid/PRIVATE_REMOTE';git('remote','add','mine',url);git('config','--local','branch.my.pushRemote','mine');
   write('config/my/config.json',JSON.stringify({...personal(),storage:{mode:'repository',repositoryUrl:url}}));
@@ -313,8 +331,10 @@ try{
   git('add','--','config/my/config.json');
   git('-c','commit.gpgsign=false','commit','--only','-m','Existing profile','--','config/my/config.json');
   assert.equal(inspect(tmp).personalReady,true);
-  write('config/my/config.json',JSON.stringify({...profile,storage:{mode:'repository'}}));
-  assert.deepEqual(inspect(tmp).issues,['personal-config-invalid']);
+  const {repositoryUrl}=profile.storage;
+  expectInvalidStorage({mode:'repository'});
+  expectInvalidStorage({repositoryUrl});
+  expectInvalidStorage({mode:'local',repositoryUrl});
   write('config/my/config.json',JSON.stringify(profile));
   const result=inspect(tmp);
   assert.equal(result.personalReady,true);
@@ -338,6 +358,27 @@ try{
   }
   assert.equal(inspect(tmp).personalReady,true);
  });
+ check('a timeout resolving a local repository is unknown, not a request to change push settings',()=>{
+  const working=fs.readFileSync(myFile,'utf8'),profile=JSON.parse(working);
+  const local=path.join(tmp,'local-repository');
+  git('init','--bare',local);
+  git('remote','set-url','mine',local);
+  write('config/my/config.json',JSON.stringify({...profile,storage:{mode:'repository',repositoryUrl:local}}));
+  write('git-timeout.cjs',`
+    const cp=require('node:child_process'),run=cp.execFileSync;
+    cp.execFileSync=(command,args,options)=>{
+      if(command==='git'&&args.includes('--git-common-dir'))throw Object.assign(new Error('PRIVATE_LOCAL'),{code:'ETIMEDOUT'});
+      return run(command,args,options);
+    };`);
+  try{
+   assert.equal(inspect(tmp).personalReady,true);
+   const run=spawnSync(process.execPath,['--require',path.join(tmp,'git-timeout.cjs'),'tools/lib/config/setup-state.js'],{cwd:tmp,encoding:'utf8'});
+   assert.equal(run.status,1);
+   assert.deepEqual(JSON.parse(run.stdout).issues,['git-timeout']);
+   assert.equal(JSON.parse(run.stdout).personal.state,'unknown');
+   assert.doesNotMatch(run.stdout+run.stderr,/PRIVATE_LOCAL/);
+  }finally{git('remote','set-url','mine',profile.storage.repositoryUrl);write('config/my/config.json',working);}
+ });
  check('an unreadable committed profile never prompts conversion to local storage',()=>{
   const working=fs.readFileSync(myFile,'utf8');
   write('config/my/config.json','{PRIVATE_INVALID');
@@ -348,7 +389,13 @@ try{
   assert.deepEqual(status.issues,['personal-storage-unavailable']);
   assert.ok(!JSON.stringify(status).includes('PRIVATE_INVALID'));
  });
- ready();
+ check('valid local settings remain usable when the committed profile is unreadable',()=>{
+  ready();
+  const status=inspect(tmp);
+  assert.equal(status.personalReady,true);
+  assert.equal(status.known.storage,'local');
+  assert.deepEqual(status.issues,[]);
+ });
  check('custom hooks and profile mismatch require specific repair',()=>{
   git('config','--local','core.hooksPath','PRIVATE_CUSTOM_PATH');let result=inspect(tmp);assert.ok(result.issues.includes('custom-hooks-path'));assert.ok(!JSON.stringify(result).includes('PRIVATE_CUSTOM_PATH'));git('config','--local','--unset','core.hooksPath');
   git('config','--local','user.name','Different');result=inspect(tmp);assert.ok(result.issues.includes('local-profile-mismatch'));assert.equal(result.known.profile,'configured');

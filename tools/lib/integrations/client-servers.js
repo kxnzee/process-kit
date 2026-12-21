@@ -11,7 +11,7 @@
 // сохранённого человеком.
 const fs = require('node:fs');
 const path = require('node:path');
-const { file, endpoint } = require('./client-settings');
+const { file, endpoints } = require('./client-settings');
 
 const APPROVALS_FILE = 'mcpApprovals.json';
 
@@ -25,7 +25,10 @@ function approvalsFile() {
 // Ключ записи — разрешённый путь копии; на Windows клиент хранит его в нижнем регистре.
 function projectKey(cwd) {
   const resolved = path.resolve(cwd);
-  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+  if (process.platform !== 'win32') return resolved;
+  // Git может вернуть длинное имя временной папки, а клиент — короткое (8.3).
+  try { return fs.realpathSync.native(resolved).toLowerCase(); }
+  catch { return resolved.toLowerCase(); }
 }
 
 function recordsOf(approvalsPath) {
@@ -63,30 +66,12 @@ function approvalOf(state, project, server, gated) {
   return record.status === 'rejected' ? 'rejected' : 'recorded';
 }
 
-function scriptOf(config) {
-  const args = Array.isArray(config?.args) ? config.args : [];
-  return args.length && typeof args[0] === 'string' ? args[0].replace(/\\/g, '/') : null;
-}
-
-// Имена и точки доступа из файла настроек клиента. Нечитаемый файл — отдельный ответ: без него
-// личных серверов не видно, и молчаливый список читался бы как «дублей нет».
-function inventory(cwd, { clientFile = null } = {}) {
-  const settingsFile = clientFile ? path.resolve(cwd, clientFile) : file();
+function inventory(cwd, { clientFile = null, profile = null } = {}) {
+  const settings = profile || endpoints(clientFile ? path.resolve(cwd, clientFile) : undefined);
   const approvalsPath = approvalsFile();
-  const approvals = recordsOf(approvalsPath);
-  const servers = new Map();
-  let readable = true;
-  try {
-    const data = JSON.parse(fs.readFileSync(settingsFile, 'utf8'));
-    for (const [name, config] of Object.entries(data?.mcpServers || {})) {
-      servers.set(name, { ...endpoint(config), script: scriptOf(config) });
-    }
-  } catch {
-    readable = false;
-  }
-  const state = { file: settingsFile, readable, servers, key: projectKey(cwd), approvals: { file: approvalsPath, ...approvals } };
-  state.approvalOf = (server, gated) => approvalOf(state.approvals, state.key, server, gated);
-  return state;
+  const approvals = { file: approvalsPath, ...recordsOf(approvalsPath) };
+  const key = projectKey(cwd);
+  return { ...settings, key, approvals, approvalOf: (server, gated) => approvalOf(approvals, key, server, gated) };
 }
 
 module.exports = { inventory, approvalOf, approvalsFile, projectKey };

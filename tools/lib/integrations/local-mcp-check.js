@@ -54,7 +54,7 @@ function probe(cwd,file,timeout=8000){return new Promise(resolve=>{
 // подключений, и честно получает «не проверено» вместо долгого ответа. Живых вызова два (список
 // серверов и список ключей), поэтому ожидающий здесь читатель вправе задать абсолютный дедлайн:
 // тогда остаток пересчитывается перед каждым вызовом, а не один раз на оба.
-async function check(cwd,{probe:withProbe=false,listFile=null,secretFile=null,cli=null,timeout=clientCli.WAIT,deadline=null}={}){
+async function check(cwd,{probe:withProbe=false,listFile=null,secretFile=null,cli=null,listing:provided=null,timeout=clientCli.WAIT,deadline=null}={}){
  // Вызов короче этого порога ничего не успевает узнать, поэтому честнее не делать его вовсе.
  const MIN_LIVE_MS = 1500;
  const budget = () => deadline === null ? timeout : Math.min(timeout, deadline - Date.now());
@@ -89,10 +89,10 @@ async function check(cwd,{probe:withProbe=false,listFile=null,secretFile=null,cl
  // Поднятые серверы берутся живым вызовом интерфейса клиента; сохранённый вывод (--list) перебивает
  // его там, где интерфейс поднимать нельзя. Отказ вызова — «состояние неизвестно», а не «серверы не
  // подняты»: имена и адреса секций при этом по-прежнему разобраны из настроек самой копии.
- const live=file?null:budget()<MIN_LIVE_MS?{ok:false,reason:'budget-exhausted',source:null}
+ const live=file||provided?null:budget()<MIN_LIVE_MS?{ok:false,reason:'budget-exhausted',source:null}
   :clientCli.list(cwd,{cli,timeout:budget()});
- const listing=saved!==null?{file:listFile,...mcpList.parse(saved)}
-  :live&&live.ok?{file:'живой ответ клиента',...mcpList.parse(live.output)}:null;
+ const listing=provided||(saved!==null?{file:listFile,...mcpList.parse(saved)}
+  :live&&live.ok?{file:'живой ответ клиента',...mcpList.parse(live.output)}:null);
  const lifted=listing?mcpList.byName(listing):new Map();
  const listOrigin=listing&&(listing.file==='живой ответ клиента'?'признак взят из живого ответа клиента и описывает момент запроса':
   'признак взят из сохранённого вывода "mcp list" и живую сессию не описывает');
@@ -166,7 +166,7 @@ async function check(cwd,{probe:withProbe=false,listFile=null,secretFile=null,cl
    else hints.push('Все '+verdict.declared+' объявленных ссылок $secret: найдены в списке ключей клиента; заведены ли значения — сверка не проверяет.');
   }
  }
- else if(refs.size){
+ else if(refs.size&&!provided){
   const declared=[...new Set([...refs.values()].flat())];
   // Имена ключей объявляет сама копия ссылками `$secret:`, заведены ли они под этими именами —
   // отвечает живой список клиента. При уже известном отказе интерфейса второй вызов не делается.

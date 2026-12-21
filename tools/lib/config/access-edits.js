@@ -2,31 +2,56 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
-const { execFileSync } = require('node:child_process');
+const { readGit } = require('../git/read');
 const { isDeepStrictEqual } = require('node:util');
 const { atomic, hash } = require('../runtime/run-storage');
 const { currentTurn, sameTurn } = require('../integrations/gigacode-turn');
 
-function stateFile(cwd, session) {
-  const dir = execFileSync('git', ['rev-parse', '--absolute-git-dir'],
-    { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+function stateFile(cwd, session, hook = false) {
+  const dir = readGit(cwd, ['rev-parse', '--absolute-git-dir'], { hook, required: true, operation: 'locate-edit-protection' });
   return path.join(dir, 'rockit-access-' + hash(session) + '.json');
 }
 
+// Отсутствие записи нормально. Повреждённая запись не должна разрешать
+// повторную правку подключения или мешать редактированию посторонних полей.
+const INVALID = Symbol('invalid');
+function readState(file, valid) {
+  let value;
+  try { value = JSON.parse(fs.readFileSync(file, 'utf8')); }
+  catch (error) {
+    if (error.code === 'ENOENT') return null;
+    if (!(error instanceof SyntaxError)) throw new Error('Не удалось прочитать служебный файл ' + path.basename(file));
+  }
+  return valid(value) ? value : INVALID;
+}
+
+const names = values => Array.isArray(values) && values.every(value => typeof value === 'string');
+const validTurn = turn => typeof turn?.session === 'string' && Boolean(turn.session) &&
+  (typeof turn.message === 'string' || typeof turn.prompt === 'string');
+const validAccess = value => validTurn(value?.turn) && names(value.aliases) && names(value.servers);
+const validReviews = rows => Array.isArray(rows) && rows.every(row =>
+  row && typeof row === 'object' && !Array.isArray(row) && (row.lastTurn == null || validTurn(row.lastTurn)));
+
 // A connection managed by access apply must not be changed a second time by a
 // generic editor in the same model turn. Other fields and later tasks are independent.
-function remember(cwd, item) {
+function remember(cwd, ...items) {
   const turn = currentTurn(cwd);
   if (!turn) return;
   const file = stateFile(cwd, turn.session);
-  const old = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : null;
+  const old = readState(file, validAccess);
   const state = sameTurn(old?.turn, turn) ? old : { turn, aliases: [], servers: [] };
-  state.aliases = [...new Set([...state.aliases, item.service])];
-  state.servers = [...new Set([...state.servers, item.defaultServer, item.server, ...item.choices].filter(Boolean))];
+  if (old === INVALID) {
+    state.protectAll = true;
+    console.error('Повреждён служебный файл защиты подключений. До конца хода подключения можно менять только через access apply.');
+  }
+  state.aliases = [...new Set([...state.aliases, ...items.map(item => item.service)])];
+  const servers = items.flatMap(item => [item.defaultServer, item.server, ...item.choices]);
+  state.servers = [...new Set([...state.servers, ...servers].filter(Boolean))];
   atomic(file, state);
 }
 
-function managedEdit(event) {
+const managed = 'Это подключение обрабатывает access apply. Используйте nextAction последней сверки. Личные разрешения меняет клиент.';
+function editDenial(event) {
   const input = event.tool_input, cwd = event.cwd;
   if (!cwd || !event.session_id || typeof input?.file_path !== 'string') return false;
   const target = path.resolve(cwd, input.file_path);
@@ -44,28 +69,37 @@ function managedEdit(event) {
   if (typeof replacement !== 'string') return false;
   let before, after;
   try { before = JSON.parse(original); after = JSON.parse(replacement); } catch { return false; }
-  let file;
-  try { file = stateFile(cwd, event.session_id); } catch { return false; }
   const permissionsChanged = !personal && !isDeepStrictEqual(before?.permissions, after?.permissions);
-  if (!permissionsChanged && !fs.existsSync(file)) return false;
+  const key = personal ? 'mcpNames' : 'mcpServers';
+  if (!permissionsChanged && isDeepStrictEqual(before?.[key], after?.[key])) return false;
+  let file;
+  try { file = stateFile(cwd, event.session_id, true); } catch (error) { return error.message; }
+  let state;
+  try { state = readState(file, validAccess); } catch (error) { return error.message; }
+  if (state === INVALID) return 'Повреждена запись защиты подключений. Повторите сверку через access apply.';
+  if (!permissionsChanged && !state) return false;
   const turn = currentTurn(cwd, event.session_id);
-  const state = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : null;
   if (!sameTurn(state?.turn, turn)) {
     if (!permissionsChanged || !turn) return false;
-    const reviews = path.join(path.dirname(file), 'rockit-feedback-reviews.json');
-    return fs.existsSync(reviews) && JSON.parse(fs.readFileSync(reviews, 'utf8')).some(row => sameTurn(row.lastTurn, turn));
+    let reviews;
+    try { reviews = readState(path.join(path.dirname(file), 'rockit-feedback-reviews.json'), validReviews); }
+    catch (error) { return error.message; }
+    if (reviews === INVALID) return 'Повреждена запись проверки обратной связи. Разрешения меняет только клиент.';
+    return reviews?.some(row => sameTurn(row.lastTurn, turn)) && managed;
   }
-  if (permissionsChanged) return true;
-  const key = personal ? 'mcpNames' : 'mcpServers';
+  if (permissionsChanged || state.protectAll) return managed;
   return (personal ? state.aliases : state.servers).some(name =>
-    !isDeepStrictEqual(before?.[key]?.[name], after?.[key]?.[name]));
+    !isDeepStrictEqual(before?.[key]?.[name], after?.[key]?.[name])) && managed;
 }
+
+function managedEdit(event) { return Boolean(editDenial(event)); }
 
 if (require.main === module) {
   const event = JSON.parse(fs.readFileSync(0, 'utf8'));
-  if (event.hook_event_name === 'PreToolUse' && managedEdit(event)) {
+  const reason = event.hook_event_name === 'PreToolUse' && editDenial(event);
+  if (reason) {
     console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny',
-      permissionDecisionReason: 'Это подключение обрабатывает access apply. Используйте nextAction последней сверки. Личные разрешения меняет клиент.' } }));
+      permissionDecisionReason: reason } }));
   }
 }
 module.exports = { remember, managedEdit };

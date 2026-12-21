@@ -2,6 +2,7 @@
 // Единственный источник фактов о метках выпуска: и проверка готовности копии, и план обновления читают
 // метки отсюда и получают одну форму ответа — {tag, commit} либо null. Сетевых обращений нет.
 const { execFileSync } = require('node:child_process');
+const { GIT_TIMEOUT_MS } = require('./read');
 
 const SHARED_REF = 'refs/remotes/origin/master';
 // Выпуск помечается тройкой чисел со знаком v. Метка сборки, служебная или недописанная метка не должна
@@ -15,7 +16,10 @@ const GIT_READ_ONLY = { ...process.env, GIT_OPTIONAL_LOCKS: '0', GIT_NO_LAZY_FET
 function gitRunner(cwd) {
   return (...args) => {
     const argv = args[0] === 'status' ? ['--no-optional-locks', ...args] : args;
-    try { return execFileSync('git', argv, { cwd, env: GIT_READ_ONLY, stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 512 * 1024 * 1024 }).toString(); } catch { return null; }
+    try {
+      return execFileSync('git', argv, { cwd, env: GIT_READ_ONLY, stdio: ['ignore', 'pipe', 'pipe'],
+        timeout: GIT_TIMEOUT_MS, killSignal: 'SIGKILL', maxBuffer: 512 * 1024 * 1024 }).toString();
+    } catch { return null; }
   };
 }
 

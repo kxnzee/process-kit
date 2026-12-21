@@ -36,14 +36,18 @@ function endpoint(config){
  const urls=/^https?:\/\/\S+$/i.test(direct||'')?[{key:'httpUrl',url:safeUrl(direct)}]:urlsOf(config);
  return {url:urls[0]?.url||null,urlKey:urls[0]?.key||null,urls:urls.map(item=>item.url)};
 }
+function scriptOf(config){
+ const script=Array.isArray(config?.args)?config.args[0]:null;
+ return typeof script==='string'?script.replace(/\\/g,'/'):null;
+}
 function endpoints(clientFile=file()){
  try{
   const data=JSON.parse(fs.readFileSync(clientFile,'utf8'));
   const servers=new Map();
   for(const [name,config]of Object.entries(data&&data.mcpServers&&typeof data.mcpServers==='object'?data.mcpServers:{})){
-   servers.set(name,{...endpoint(config),script:null});
+   servers.set(name,{...endpoint(config),script:scriptOf(config)});
   }
   return {file:clientFile,servers,readable:true};
  }catch{return {file:clientFile,servers:new Map(),readable:false};}
 }
-module.exports={file,endpoints,endpoint,urlsOf,safeUrl};
+module.exports={file,endpoints,endpoint,scriptOf,urlsOf,safeUrl};

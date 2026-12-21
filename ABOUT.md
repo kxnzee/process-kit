@@ -94,11 +94,6 @@ outputs/
 
 ## Обновление
 
-Если в копии осталась прежняя метка `v2.2.0` на коммите `8365c89`, сначала
-[сверьте и сохраните её](.gigacode/references/update-copy.md#замена-прежней-метки-v220).
-История прежней версии входит в `v2.2.3`. Для такой копии пропустите промежуточные
-выпуски и выберите `v2.2.3` или более поздний выпуск, включающий этот коммит.
-
 Чтобы обновить общую часть, получите выбранный выпуск вместе с `origin/master`.
 Явная ссылка на `master` нужна и в копии, склонированной только с веткой команды.
 Сливайте тег после успешной проверки, что он входит в историю `origin/master`. Метку берут
@@ -109,6 +104,9 @@ git fetch --tags --no-prune-tags origin "refs/heads/master:refs/remotes/origin/m
 git merge-base --is-ancestor refs/tags/<выбранный выпуск> origin/master &&
 git merge refs/tags/<выбранный выпуск>
 ```
+
+Если Git отклонил замену метки, перед слиянием
+[разрешите конфликт меток](.gigacode/references/update-copy.md#конфликт-меток).
 
 Что изменится в этом выпуске, какие сценарии придётся проверить заново и нужно ли обновляться
 сейчас — разбирает скилл [`rk-update`](.gigacode/skills/rk-update/SKILL.md) по команде
@@ -376,9 +374,10 @@ git push -u origin master-<короткое-имя>
 ## Выпуск тега
 
 ```bash
-git checkout master && git pull
-git tag -a v0.2.0 -m "v0.2.0: что изменилось"
-git push origin v0.2.0
+tag='<метка выпуска>'
+git checkout master && git pull &&
+git tag -a -m "$tag — что изменилось" -- "$tag" &&
+git push origin "refs/tags/$tag"
 ```
 
 ## Создание командной ветки

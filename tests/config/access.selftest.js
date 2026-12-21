@@ -88,6 +88,11 @@ try{
   assert.equal(shell.state,null);
   assert.ok(mcpList.parse('• ● -jira: Pending approval').unknownNames.has('-jira'));
   assert.ok(mcpList.parse('• ● Jira Personal: Pending approval').unknownNames.has('Jira Personal'));
+  for(const quotedName of ['"one"',"'one'"]){
+   assert.equal(parse(['✓ one: Connected','• ● '+quotedName+': Unknown']).state,null);
+  }
+  assert.equal(parse(['✓ one: Connected','• ● "one personal": Unknown']).state,'ready');
+  assert.ok(mcpList.parse('• ● "one personal": Unknown').unknownNames.has('one personal'));
   assert.equal(parse(['✓ one: node bridge.js && node other.js (stdio) - Connected']).state,null);
   assert.equal(parse(['✓ one: https://one.invalid (streamablehttp) - Connected','  transport: streamable-http']).state,'ready');
   const unknownCommand=mcpList.parse('✓ one: Connected\n• ● two: sh -c "node bridge.js --token=MARKER" (stdio) - Unknown');
@@ -96,10 +101,12 @@ try{
   assert.equal(parse(['✓ one: node bridge.js --config settings.json (stdio) - Connected']).state,'ready');
   const quoted='  url: "https://two.invalid"';
   assert.equal(parse(['✓ one: Connected',quoted]).url,'https://two.invalid');
+  assert.equal(parse(['✓ one: Connected','  httpUrl: "https://one.invalid"']).url,'https://one.invalid');
+  assert.equal(parse([first,'  httpUrl: https://one.invalid/path']).state,'ready');
   for(const rows of [[first,quoted],[quoted,first]]){
    assert.equal(parse(['✓ one: Connected',...rows]).state,null);
   }
-  for(const name of ['url','address','адрес']){
+  for(const name of ['url','httpUrl','address','адрес']){
    for(const prefix of ['✓ unrelated: Connected','• ● unrelated: Unknown']){
     for(const value of ['Pending approval','https://other.invalid (http) - Pending approval']){
      assert.ok(mcpList.parse(prefix+'\n  '+name+': '+value).unknownNames.has(name));

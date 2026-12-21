@@ -131,6 +131,7 @@ try {
     for (const names of [{}, { [alias]: 'one' }]) {
       for (const output of ['● rk-jira: Unknown\n✗ one: Disconnected', '? rk-jira: Connected\n✗ one: Disconnected',
         '⚠ rk-jira: Unknown\n✗ one: Disconnected', '❌ rk-jira: Unknown\n✗ one: Disconnected',
+        '• ● "rk-jira": Unknown\n✗ one: Disconnected',
         '✗ one: Disconnected\n• ● rk-jira: Unknown', '✗ rk-jira: Connected\n✗ one: Disconnected', '✗ rk-jira: Unknown\n✗ one: Disconnected',
         '✗ one: Disconnected\n  rk-jira Unknown', 'rk-jira [Unknown]\n✗ one: Disconnected',
         '✗ one: Disconnected\n  rk-jira: 503', '✗ one: Disconnected\n• rk-jira: Unknown', '✗ one: Disconnected\n  rk-jira: Unknown']) {
@@ -235,7 +236,8 @@ try {
   check('conflicting addresses and approval outside the project stop changes before writing', () => {
     announced('one'); initClient({ one: { httpUrl: url } });
     const first = '✓ one: ' + url + ' (http) - Connected', second = '✓ one: https://other.invalid (http) - Connected';
-    for (const rows of [[first, second], [second, first], ['● one: Pending approval']]) {
+    for (const rows of [[first, second], [second, first], [first, '  httpUrl: https://other.invalid'],
+      [second, '  httpUrl: ' + url], ['● one: Pending approval']]) {
       reset();
       write('mcp.txt', ['✗ rk-jira: Disconnected', ...rows].join('\n'));
       const before = [read(mine), read(project)];

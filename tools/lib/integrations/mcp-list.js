@@ -49,7 +49,7 @@ function parse(text){
   if(!rest||!/^[✓✗✔✘√×●]$/.test(mark)){
    // Явные подробности не прерывают запись. После неизвестной строки принадлежность
    // следующего адреса неясна, поэтому он не должен участвовать в автопривязке.
-   const address=line.match(/^\s*(?:[•*-]\s+)?(?:(url|address|адрес)\s*:\s*|(?=["']?https?:\/\/))(.*)$/i);
+   const address=line.match(/^\s*(?:[•*-]\s+)?(?:(url|httpUrl|address|адрес)\s*:\s*|(?=["']?https?:\/\/))(.*)$/i);
    if(address){
     const [,field,value]=address;
     const point=value.match(/^(["']?)(https?:\/\/[^\s"']+)\1(?:\s+\(([a-z-]+)\))?$/i);
@@ -82,7 +82,8 @@ function parse(text){
     const named=!!((mark||bare)&&label&&(line.includes(':')||label!==full)&&!/[\[\]()]/.test(label));
     const exact=named&&(!rest||/^[.@-]/.test(label))?label:name;
     const command=/[=;&|<>]|\s--?[\w]/.test(full);
-    const safeName=command?name:exact;
+    // Парные кавычки могут оформлять имя в выводе клиента. Исходную метку тоже учитываем.
+    const safeName=command?name:exact?.replace(/^(["'])(.+)\1$/u,'$2');
     if(safeName&&!address)unknownNames.add(safeName);
     if(!command&&full)unknownNames.add(full);
     if(!command&&label){

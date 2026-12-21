@@ -105,9 +105,6 @@ git merge-base --is-ancestor refs/tags/<выбранный выпуск> origin/
 git merge refs/tags/<выбранный выпуск>
 ```
 
-Если Git отклонил замену метки, перед слиянием
-[разрешите конфликт меток](.gigacode/references/update-copy.md#конфликт-меток).
-
 Что изменится в этом выпуске, какие сценарии придётся проверить заново и нужно ли обновляться
 сейчас — разбирает скилл [`rk-update`](.gigacode/skills/rk-update/SKILL.md) по команде
 `node tools/kit.js update-plan`; порядок и границы согласий задаёт
@@ -374,9 +371,10 @@ git push -u origin master-<короткое-имя>
 ## Выпуск тега
 
 ```bash
-git checkout master && git pull
-git tag -a v0.2.0 -m "v0.2.0: что изменилось"
-git push origin v0.2.0
+tag='<метка выпуска>'
+git checkout master && git pull &&
+git tag -a -m "$tag — что изменилось" -- "$tag" &&
+git push origin "refs/tags/$tag"
 ```
 
 ## Создание командной ветки

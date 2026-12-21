@@ -1,0 +1,92 @@
+name: Publish RocKit v2.2.0 from Repomix 18
+on:
+  push:
+    branches:
+      - codex/publish-v2.2.0-825c105
+permissions: {}
+env:
+  TARGET: '825c105f8820a96ec02fba1e232d5bf22980fb86'
+  OLD_TAG: '15f86079ca92b4f76f026ef1b21db637f2ec658b'
+  TAG: 'v2.2.0'
+jobs:
+  publish:
+    if: github.repository == 'kxnzee/process-kit' && github.event.created && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Verify the commit and replace only v2.2.0
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api repos/kxnzee/process-kit/actions/runs/50752822240 |
+            jq -e --arg sha "$TARGET" '.head_sha == $sha and .workflow_id == 407467881 and .conclusion == "success"'
+          git init -q --bare release.git
+          cd release.git
+          git remote add origin https://github.com/kxnzee/process-kit.git
+          git config credential.helper '!gh auth git-credential'
+          ref="refs/tags/$TAG"
+          git fetch --no-tags origin refs/heads/codex/v2.2.0-repomix-18 "$ref:$ref"
+          test "$(git rev-parse FETCH_HEAD)" = "$TARGET"
+          test "$(git rev-parse "$ref")" = "$OLD_TAG"
+          git merge-base --is-ancestor "$ref" "$TARGET"
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' tag -a -f "$TAG" "$TARGET" -m 'RocKit 2.2.0 — Repomix 18 из контура и исправление теста повторного сохранения настроек'
+          git push --no-follow-tags --force-with-lease="$ref:$OLD_TAG" origin "$ref:$ref"
+          test "$(git ls-remote origin "$ref" | cut -f1)" = "$(git rev-parse "$ref")"
+  check-tag:
+    needs: publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - name: Launch checks for the updated tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/kxnzee/process-kit/commits/$TAG" --jq .sha)" = "$TARGET"
+          gh workflow run check.yml --repo kxnzee/process-kit --ref "$TAG"
+  verify-archive:
+    needs: publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    permissions: {}
+    steps:
+      - name: Compare GitHub tag ZIP with the verified commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init -q --bare verify.git
+          git -C verify.git fetch -q --no-tags --depth=1 https://github.com/kxnzee/process-kit.git "$TARGET"
+          git -C verify.git archive --format=zip "$TARGET" > expected.zip
+          python3 - <<'PY'
+          import io, os, time, urllib.request, zipfile
+          def contents(archive, prefix):
+              with zipfile.ZipFile(archive) as z:
+                  entries = [p for p in z.namelist() if not p.endswith('/')]
+                  files = {(p.split('/', 1)[1] if prefix else p): z.read(p) for p in entries}
+                  if len(entries) != len(files):
+                      raise ValueError('duplicate files')
+                  return files
+          expected = contents('expected.zip', False)
+          url = 'https://github.com/kxnzee/process-kit/archive/refs/tags/' + os.environ['TAG'] + '.zip'
+          for i in range(5):
+              try:
+                  with urllib.request.urlopen(url,timeout=20) as response:
+                      files = contents(io.BytesIO(response.read()), True)
+                  if expected == files:
+                      print('Identical files:', len(files))
+                      break
+              except OSError as exc:
+                  print(str(exc))
+              time.sleep(8)
+          else:
+              raise RuntimeError('Could not verify tag ZIP')
+          PY

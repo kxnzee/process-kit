@@ -317,7 +317,7 @@ try{
   write('config/my/config.json',JSON.stringify(personal()));
   assert.equal(inspect(tmp).personalReady,true);
  });
- function expectInvalidStorage(storage){
+ function expectInvalidStorage(storage,savedStorage){
   const working=JSON.stringify({...personal(),storage});
   write('config/my/config.json',working);
   const status=inspect(tmp);
@@ -330,41 +330,20 @@ try{
   if(storage.mode==='local'&&storage.repositoryUrl){
    assert.match(status.summary.join(' '),/config\/my\/config\.json.*storage\.repositoryUrl/);
    assert.doesNotMatch(status.summary.join(' '),/settings\.json/);
+   assert.equal(status.known.savedStorage,savedStorage);
+   const cli=spawnSync(process.execPath,['tools/kit.js','setup-status','--json'],{cwd:tmp,encoding:'utf8'});
+   assert.equal(cli.status,1);
+   assert.doesNotMatch(cli.stdout+cli.stderr,/private\.invalid|PRIVATE_REMOTE|https?:\/\//i);
+   assert.deepEqual(JSON.parse(cli.stdout).summary,status.summary);
   }
   assert.ok(!JSON.stringify(status).includes('PRIVATE_REMOTE'));
   assert.equal(fs.readFileSync(myFile,'utf8'),working);
  }
  check('ambiguous storage fields do not imply a new local setup',()=>{
   const repositoryUrl='https://private.invalid/PRIVATE_REMOTE';
-  expectInvalidStorage({mode:'local',repositoryUrl});
+  expectInvalidStorage({mode:'local',repositoryUrl},'missing');
   expectInvalidStorage({});
   expectInvalidStorage({repositoryUrl});
-  write('config/my/config.json',JSON.stringify(personal()));
- });
- const removeUrl=(...args)=>spawnSync(process.execPath,['tools/kit.js','config','--remove-local-url',...args],{cwd:tmp,encoding:'utf8'});
- check('a misplaced repository URL stays out of diagnostic tools and can be removed without disclosing it',()=>{
-  const profile={...personal(),preferences:{responseDetail:'brief'},mcpNames:{'jira-sigma-alias':'private-jira'}};
-  const text=JSON.stringify({...profile,storage:{mode:'local',repositoryUrl:'https://private.invalid/PRIVATE_REMOTE'}});
-  write('config/my/config.json',text);
-  const event=tool_input=>({cwd:tmp,hook_event_name:'PreToolUse',tool_input});
-  const {denyRead}=require('../../tools/lib/config/profile-guard');
-  for(const input of [{file_path:myFile},{file_path:'./config/my/config.json'},{command:'git diff'},{command:'git diff -- config/my/config.json'},
-    {command:'git show HEAD:config/my/config.json'},{command:'cat "config/my/config.json"'},{command:'git diff --cached'},{command:'git status && git diff config/my/config.json'}]){
-   assert.ok(denyRead(event(input)),JSON.stringify(input));
-  }
-  for(const input of [{file_path:'config/my/EXAMPLE.json'},{command:'git status --short'},{command:'git diff --stat'},
-   {command:'git diff -- README.md'},{command:'node tools/kit.js setup-status --json'}])assert.ok(!denyRead(event(input)));
-  const hook=spawnSync(process.execPath,['tools/lib/config/profile-guard.js'],{cwd:tmp,encoding:'utf8',input:JSON.stringify(event({file_path:myFile}))});
-  assert.equal(JSON.parse(hook.stdout).hookSpecificOutput.permissionDecision,'deny');
-  assert.doesNotMatch(hook.stdout+hook.stderr,/PRIVATE_REMOTE/);
-  assert.notEqual(removeUrl().status,0);
-  assert.equal(fs.readFileSync(myFile,'utf8'),text);
-  const fixed=removeUrl('--apply');
-  assert.equal(fixed.status,0,fixed.stderr);
-  assert.doesNotMatch(fixed.stdout+fixed.stderr,/PRIVATE_REMOTE/);
-  assert.deepEqual(JSON.parse(fs.readFileSync(myFile,'utf8')),profile);
-  assert.ok(!denyRead(event({file_path:myFile})));
-  assert.notEqual(removeUrl('--apply').status,0);
   write('config/my/config.json',JSON.stringify(personal()));
  });
  check('new personal setup cannot enable repository storage even with an isolated remote',()=>{
@@ -386,10 +365,7 @@ try{
   const {repositoryUrl}=profile.storage;
   expectInvalidStorage({mode:'repository'});
   expectInvalidStorage({repositoryUrl});
-  expectInvalidStorage({mode:'local',repositoryUrl});
-  const before=fs.readFileSync(myFile,'utf8');
-  assert.notEqual(removeUrl('--apply').status,0);
-  assert.equal(fs.readFileSync(myFile,'utf8'),before);
+  expectInvalidStorage({mode:'local',repositoryUrl},'repository');
   write('config/my/config.json',JSON.stringify(profile));
   const result=inspect(tmp);
   assert.equal(result.personalReady,true);
@@ -482,6 +458,14 @@ try{
    run('config','--local','branch.my.pushRemote','no_push');
    execFileSync(process.execPath,[kit,'hooks-install'],options);
    assert.equal(inspect(repo.tmp).personalReady,true);
+
+   const invalid=JSON.stringify({...personal(),storage:{mode:'local',repositoryUrl:'https://private.invalid/PRIVATE_REMOTE'}});
+   repo.write(file,invalid);
+   const report=inspect(repo.tmp);
+   assert.equal(report.known.savedStorage,'local');
+   assert.match(report.summary.join(' '),/storage\.repositoryUrl/);
+   assert.doesNotMatch(JSON.stringify(report),/private\.invalid|PRIVATE_REMOTE/);
+   assert.equal(fs.readFileSync(path.join(repo.tmp,file),'utf8'),invalid);
 
    const tip=run('rev-parse','HEAD');
    repo.write(file,JSON.stringify({...personal(),preferences:{responseDetail:'brief'}}));

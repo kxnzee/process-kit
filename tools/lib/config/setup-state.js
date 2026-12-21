@@ -153,6 +153,7 @@ function inspectCopy(cwd,result,releaseGit){
    const legacyStorage=storage?.mode==='repository'||gaps.todo(storage?.mode)||gaps.todo(storage?.repositoryUrl);
    if(branch==='my'&&head&&legacyStorage){
     const saved=savedStorage((args,maxBuffer)=>readGit(cwd,args,{maxBuffer}),head);
+    result.known.savedStorage=saved;
     if(saved==='unknown'){
      result.issues.push('personal-storage-unavailable');
      result.summary.push('Не удалось определить способ хранения по ранее сохранённым личным настройкам.');
@@ -170,10 +171,16 @@ function inspectCopy(cwd,result,releaseGit){
   if(error instanceof GitReadError)throw error;
   result.issues.push('personal-config-invalid');
   if(error.code==='LOCAL_REPOSITORY_URL'){
-   const saved=branch==='my'&&head?savedStorage((args,maxBuffer)=>readGit(cwd,args,{maxBuffer}),head):'unknown';
+   const saved=result.known.savedStorage??(branch==='my'&&head?savedStorage((args,maxBuffer)=>readGit(cwd,args,{maxBuffer}),head):'unknown');
+   result.known.savedStorage=saved;
+   const history={
+    local:'Сохранённый режим тоже локальный.',
+    missing:'В исходном коммите личного профиля ещё нет.',
+    repository:'Ранее профиль хранился в репозитории. Нужно уточнить, планировалась ли смена режима.',
+    unknown:'Прежний режим хранения пока не удалось подтвердить.'
+   };
    result.summary.push('В файле config/my/config.json при локальном хранении лишнее поле storage.repositoryUrl. '+
-    (saved==='local'?'Сохранённый режим тоже локальный. Достаточно убрать только это поле и повторить проверку профиля.':
-     'Перед исправлением нужно уточнить прежний режим хранения.')+
+    history[saved]+(saved==='local'||saved==='missing'?' Достаточно убрать это поле и повторить проверку профиля.':'')+
     ' Повторная настройка и откат файлов целиком не нужны. Защита Git и подключения ещё не проверены.');
   }
   return finish('invalid');
@@ -218,7 +225,7 @@ function inspectCopy(cwd,result,releaseGit){
  if(result.issues.length)return finish('incomplete');
  result.personalReady=true;return finish('ready');
 }
-module.exports={inspect,savedStorage};
+module.exports={inspect};
 if(require.main===module){
  const args=process.argv.slice(2);
  if(args.length>1||(args.length===1&&args[0]!=='--json')){console.error('Использование: node tools/kit.js setup-status [--json]');process.exitCode=2;}

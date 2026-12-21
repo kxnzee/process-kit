@@ -105,6 +105,9 @@ git merge-base --is-ancestor refs/tags/<выбранный выпуск> origin/
 git merge refs/tags/<выбранный выпуск>
 ```
 
+Если Git отклонил замену метки, перед слиянием
+[разрешите конфликт меток](.gigacode/references/update-copy.md#конфликт-меток).
+
 Что изменится в этом выпуске, какие сценарии придётся проверить заново и нужно ли обновляться
 сейчас — разбирает скилл [`rk-update`](.gigacode/skills/rk-update/SKILL.md) по команде
 `node tools/kit.js update-plan`; порядок и границы согласий задаёт

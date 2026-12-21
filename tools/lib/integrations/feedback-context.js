@@ -191,6 +191,9 @@ function setupLines(cwd, team) {
   let state;
   try { state = require('../config/setup-state').inspect(cwd); }
   catch { return [`${capitalise(MISSING)}: проверка настройки копии не ответила.`]; }
+  if (state.issues.includes('open-existing-personal-copy') && state.protection.hooks === null) {
+    return ['Личная ветка существует, но сейчас открыта другая. Настройки личной копии ещё не проверены.', teamLine(team)];
+  }
   const lines = [`Копия: личная ${state.personalReady ? 'готова' : 'не готова'} ` +
     `(состояние: ${word(PERSONAL_STATE, state.personal?.state)}, личная ветка: ${word(PERSONAL_BRANCH, state.personal?.branch)}).`,
     `Git-допуск: ${state.protection?.hooks ? 'установлен' : 'не установлен'}; защита личной отправки: ` +

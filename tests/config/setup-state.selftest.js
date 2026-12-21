@@ -275,6 +275,11 @@ try{
   git('switch','master');let result=inspect(tmp);assert.equal(result.personal.state,'outside-personal');
   fs.unlinkSync(myFile);result=inspect(tmp);assert.ok(result.issues.includes('open-existing-personal-copy'));
   assert.match(result.summary.join(' '),/ветка my уже есть/);
+  assert.equal(result.personal.configPresent,null);
+  assert.equal(result.configuration.state,'unknown');
+  assert.deepEqual(result.protection,{hooks:null,push:null});
+  assert.deepEqual(result.connections,{tasks:null,code:null,mcp:null,access:'not-checked'});
+  assert.match(result.summary.join(' '),/ещё не проверены/);
   assert.doesNotMatch(result.summary.join(' '),/Настройка личной копии не завершена/);
   git('switch','--detach','HEAD');result=inspect(tmp);
   assert.ok(result.issues.includes('open-existing-personal-copy'));

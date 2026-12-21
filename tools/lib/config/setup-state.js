@@ -78,8 +78,14 @@ function inspectCopy(cwd,result,releaseGit){
    else result.summary.push(tasks+code?'Подключения объявлены. Доступ к системам ещё не проверен.':'Нет настроенных хранилищ задач и кода. Состояние серверов MCP не проверялось.');
   }
   if(result.configuration.state==='incomplete')result.summary.push('В настройках остались незаполненные поля: '+result.configuration.missing.length+'. Личная готовность не означает завершённую настройку подключений.');
-  if(result.issues.includes('open-existing-personal-copy')&&hasMy)result.summary.push('Личная ветка my уже есть. Создавать копию заново не нужно. Открыть её и проверить настройки?');
-  else if(!result.personalReady&&UNFINISHED[state])result.summary.push(UNFINISHED[state]);
+  if(result.issues.includes('open-existing-personal-copy')&&hasMy){
+   // Настройки открытой ветки ничего не говорят о готовности другой копии.
+   result.personal.configPresent=null;
+   if(result.configuration.state==='missing')result.configuration.state='unknown';
+   result.protection={hooks:null,push:null};
+   result.connections={tasks:null,code:null,mcp:null,access:'not-checked'};
+   result.summary.push('Личная ветка my уже есть. Сейчас открыта другая ветка. Профиль, защита Git и подключения личной копии ещё не проверены. Создавать копию заново не нужно. Открыть её и проверить настройки?');
+  }else if(!result.personalReady&&UNFINISHED[state])result.summary.push(UNFINISHED[state]);
   // Готовая копия уже назвала свою версию строкой выше: повторять её в анонсе нового выпуска
   // значит называть одно число двумя разными словами. Для неготовых состояний «открыт» остаётся.
   if(result.release.newer)result.summary.push('Доступен новый выпуск '+result.release.available+(state==='ready'?'':', открыт '+(result.release.current||'без метки'))+'. Что изменится и стоит ли обновляться — покажет скилл '+UPDATE_SKILL+'.');
@@ -98,8 +104,8 @@ function inspectCopy(cwd,result,releaseGit){
   return finish('unknown');
  }
  result.personal.branch=branch==='my'?'personal':'other';
- if(unstagedClientSettings(cwd,git))result.summary.push('Локальные изменения в блоках клиента .gigacode/settings.json сами по себе не мешают настройке. При личных привязках список серверов проекта может быть пустым.');
  hasMy=branch==='my'||git('show-ref','--verify','--quiet','refs/heads/my')!==null;
+ if((branch==='my'||!hasMy)&&unstagedClientSettings(cwd,git))result.summary.push('Локальные изменения в блоках клиента .gigacode/settings.json сами по себе не мешают настройке. При личных привязках список серверов проекта может быть пустым.');
  try{loadMaster(cwd);}catch{
   result.issues.push('shared-config-unavailable');
   result.summary.push('Не удалось проверить общие настройки этой копии. Личную настройку менять пока нельзя.');

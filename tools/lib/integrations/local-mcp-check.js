@@ -139,7 +139,7 @@ async function check(cwd,{probe:withProbe=false,listFile=null,secretFile=null,cl
    if(available.length||!item.inSession){
     const state=item.inSession?'подключён':server.clientState==='failed'?'отключён':'запуск не подтверждён';
     hints.push('Для «'+item.displayName+'» выбран '+item.server+' ('+state+'). Подтверждение запуска в проекте не требуется.'+
-     (available.length?' Другие работающие подключения по тому же адресу — '+available.join(', ')+'. Выбор не изменён.':''));
+     (available.length?' Другие работающие подключения по тому же адресу — '+available.join(', ')+'. Автоматического переключения нет. Выбор не изменён.':''));
    }
   }
  }

@@ -793,17 +793,18 @@ try {
     const withBlocks = value => JSON.stringify({ ...value, permissions: blocks }, null, 2) + '\n';
     const tracked = () => git('show', `HEAD:${SETTINGS_FILE}`);
     const stashRef = () => { try { return git('rev-parse', '-q', '--verify', 'refs/stash') || null; } catch { return null; } };
-    // Заголовок записи берут в тот же вывод: без `%s` проверки на текст записи сравнивали бы подстроку
-    // со строкой «stash@{0} <коммит>», где текста нет, и «чужая запись не тронута» не прошла бы никогда.
-    const stashList = () => git('stash', 'list', '--format=%gd %H %s').split('\n').filter(Boolean);
-    const stashRefOf = oid => (stashList().find(line => line.split(' ')[1] === oid) || '').split(' ')[0];
-    // Сокрытие и возврат теми же командами, что предписывает пункт 14 методики: своя запись ищется по
-    // своему коммиту, а не снимается верхней из стека.
-    // Идентичные снимки за одну секунду должны различаться по номеру попытки.
-    let attempt = 0;
+    const stashList = () => git('stash', 'list', '--format=%H%x00%gd%x00%s')
+      .split('\n').filter(Boolean).map(line => {
+        const [oid, ref, message] = line.split('\0');
+        return { oid, ref, message };
+      });
+    const stashRefOf = oid => stashList().find(entry => entry.oid === oid)?.ref;
+    let stashNo = 0;
     const hideBlocks = message => {
       const before = stashRef();
-      git('stash', 'push', '-q', '-m', message + ' #' + (++attempt), '--', SETTINGS_FILE);
+      // Без номера два одинаковых снимка за одну секунду могут получить один и тот же OID.
+      stashNo += 1;
+      git('stash', 'push', '-q', '-m', `${message} #${stashNo}`, '--', SETTINGS_FILE);
       const after = stashRef();
       return { before, after, created: after !== before };
     };
@@ -970,8 +971,8 @@ try {
     const returned = JSON.parse(read(SETTINGS_FILE));
     assert.deepEqual(returned.permissions, blocks, 'блоки клиента вернулись в рабочем файле');
     assert.equal(returned.probeRelease, 'v2.14.0', 'возврат не затёр правку выпуска');
-    assert.ok(stashList().every(line => !line.includes('rk-update:')), 'запись скрытия снята со стека после возврата');
-    assert.ok(stashList().some(line => line.includes('правку человека')), 'чужая запись стека не тронута');
+    assert.ok(stashList().every(({ message }) => !message.includes('rk-update:')), 'запись скрытия снята со стека после возврата');
+    assert.ok(stashList().some(({ message }) => message.includes('правку человека')), 'чужая запись стека не тронута');
     assert.ok(!read(povod).endsWith('правка человека\n'), 'применена своя запись, а не правка человека');
     const calm = updatePlan(tmp);
     assert.equal(calm.own.hiddenSettings.found, false, 'после возврата план больше не ждёт возврата');
@@ -1003,7 +1004,7 @@ try {
     // обычная откатка (`checkout -- <файл>`) на таком пути отказывает.
     git('checkout', '-q', 'HEAD', '--', SETTINGS_FILE);
     git('stash', 'drop', messy.ref);
-    assert.ok(stashList().some(line => line.includes('правку человека')), 'разбор размолвки не тронул чужую запись');
+    assert.ok(stashList().some(({ message }) => message.includes('правку человека')), 'разбор размолвки не тронул чужую запись');
     // Человеческие заголовки шагов живёт в одном месте: методика цитирует их дословно.
     const method = fs.readFileSync(path.join(tmp, '.gigacode', 'references', 'update-copy.md'), 'utf8').replace(/\s+/g, ' ');
     assert.ok(method.includes(`\`${STEP_TITLES[STEPS.hideSettings]}\``), 'методика цитирует заголовок шага скрытия');

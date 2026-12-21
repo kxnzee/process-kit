@@ -13,6 +13,9 @@ function loadMaster(cwd){
  for(const alias of Object.keys(master.mcpServersAlias||{}))if(!alias.endsWith(ALIAS_SUFFIX))throw new Error(`${FILES.master}: ключ mcpServersAlias «${alias}» должен заканчиваться на ${ALIAS_SUFFIX}`);
  return master;
 }
+function hasLocalUrl(my){
+ return my?.storage?.mode==='local'&&!!my.storage.repositoryUrl;
+}
 function isBindingName(server){
  return typeof server==='string'&&!!server.trim()&&!/^TODO/i.test(server);
 }
@@ -25,7 +28,7 @@ function loadConfig(cwd,levels=['master','team','my']){
  if(my){for(const key of Object.keys(my))if(!['schemaVersion','teamId','taskStores','codeStores','defaults','preferences','profile','storage','mcpNames'].includes(key))throw new Error('Неизвестное личное поле '+key);if(my.teamId!==null&&my.teamId!==undefined&&(typeof my.teamId!=='string'||!my.teamId.trim()||my.teamId==='TODO'))throw new Error('Неверный my.teamId');if(my.preferences!==undefined&&!object(my.preferences))throw new Error('preferences: нужен объект');}
  if(my&&[my.profile.name,my.profile.email].some(value=>/^TODO/.test(value)))throw new Error('profile: нужны подтверждённые имя и email');
  if(my?.storage?.mode==='repository'&&(!my.storage.repositoryUrl||/^TODO/.test(my.storage.repositoryUrl)))throw new Error('В режиме repository не указан адрес личного репозитория (storage.repositoryUrl).');
- if(my?.storage?.mode==='local'&&my.storage.repositoryUrl)throw Object.assign(new Error('В режиме local поле storage.repositoryUrl должно отсутствовать.'),{code:'LOCAL_REPOSITORY_URL'});
+ if(hasLocalUrl(my))throw Object.assign(new Error('В режиме local поле storage.repositoryUrl должно отсутствовать.'),{code:'LOCAL_REPOSITORY_URL'});
  const team=!levels.includes('team')||my&&Object.hasOwn(my,'teamId')&&my.teamId===null?null:read(FILES.team);
  if(team){validateValue(schemas.team,team);for(const key of Object.keys(team))if(!['schemaVersion','team','taskStores','codeStores','defaults','mcpNames'].includes(key))throw new Error('Неизвестное командное поле '+key);if(!object(team.team)||typeof team.team.id!=='string'||!team.team.id.trim()||typeof team.team.name!=='string'||!Array.isArray(team.team.owners))throw new Error('team: нужны id, name, owners');}
  if(team&&!/^[a-z0-9]+$/.test(team.team.id))throw new Error('Неверный team.id');
@@ -201,18 +204,44 @@ function resolveProcess(cwd,name,params={},overrides=params){
  visit(name,params,0);
  return {ready:missing.length===0,process:name,configFiles:[...configFiles],connections,paramOrigins,legacySettings:[...configFiles].filter(file=>/^config\/(master|team|my)\/processes\//.test(file)),readFiles:[...new Set(connections.map(item=>item.adapterFile))],missing,note:'Доступность MCP-инструментов проверяется отдельно в среде агента.'};
 }
-module.exports={FILES,loadMaster,loadConfig,isBindingName,selectedStore,selectedResource,querySpec,requireQueryRoles,instanceRef,requiredFields,adapterName,resolveService,isAlias,similarAliases,similarNames,resolveStore,resolveProcess};
+module.exports={FILES,hasLocalUrl,loadMaster,loadConfig,isBindingName,selectedStore,selectedResource,querySpec,requireQueryRoles,instanceRef,requiredFields,adapterName,resolveService,isAlias,similarAliases,similarNames,resolveStore,resolveProcess};
+
+// Исправление не требует показывать агенту исходный файл или адрес.
+function removeLocalUrl(cwd){
+ const {currentBranch,readGit}=require('../git/read');
+ const {atomic,lock}=require('../runtime/run-storage');
+ const {savedStorage}=require('./setup-state');
+ const file=inside(cwd,FILES.my);
+ const release=lock(inside(cwd,'config/my'),true,'.access.lock');
+ try{
+  const original=fs.readFileSync(file,'utf8'),my=JSON.parse(original);
+  if(currentBranch(cwd)!=='my'||my?.schemaVersion!==2||!hasLocalUrl(my))return false;
+  const head=readGit(cwd,['rev-parse','--verify','HEAD^{commit}'],{required:true});
+  const mode=savedStorage((args,maxBuffer)=>readGit(cwd,args,{maxBuffer}),head);
+  if(mode!=='local'&&mode!=='missing')return false;
+  if(currentBranch(cwd)!=='my'||readGit(cwd,['rev-parse','--verify','HEAD^{commit}'])!==head||
+     fs.readFileSync(inside(cwd,FILES.my),'utf8')!==original)return false;
+  delete my.storage.repositoryUrl;
+  atomic(file,my);
+  return true;
+ }finally{release();}
+}
 
 if(require.main===module){
  try{
   const args=process.argv.slice(2);
-  if(args[0]==='--migrate-process-settings'&&(args.length===1||args.length===2&&args[1]==='--apply')){
+  if(args[0]==='--remove-local-url'&&args.length===2&&args[1]==='--apply'){
+   let changed=false;
+   try{changed=removeLocalUrl(process.cwd());}catch{ /* Диагностика профиля не раскрывает его содержимое. */ }
+   if(changed)console.log('Удалено лишнее поле storage.repositoryUrl. Повторите setup-status.');
+   else{console.error('Не удалось подтвердить безопасное удаление поля. Проверьте ветку, режим хранения и состояние профиля через setup-status.');process.exitCode=1;}
+  }else if(args[0]==='--migrate-process-settings'&&(args.length===1||args.length===2&&args[1]==='--apply')){
    const result=require('./migrate-process-settings').migrate(process.cwd(),{apply:args[1]==='--apply'});console.log(JSON.stringify(result,null,2));if(!result.ready)process.exitCode=1;
   }else if(args[0]==='--rollback-process-settings'&&args.length===2)console.log(JSON.stringify(require('./migrate-process-settings').rollback(process.cwd(),args[1]),null,2));
   else if(args.length===1&&args[0]==='--json')console.log(JSON.stringify(loadConfig(process.cwd()),null,2));
   else if(args[0]==='--process'&&args[1]&&(args.length===2||args.length===4&&args[2]==='--params')){
    const params=args[2]?JSON.parse(fs.readFileSync(args[3],'utf8')):{};
    const result=resolveProcess(process.cwd(),args[1],params);console.log(JSON.stringify(result,null,2));if(!result.ready)process.exitCode=1;
-  }else throw new Error('Использование: node tools/kit.js config --json | --process <имя> [--params <JSON-файл>] | --migrate-process-settings [--apply] | --rollback-process-settings <id>');
+  }else throw new Error('Использование: node tools/kit.js config --json | --remove-local-url --apply | --process <имя> [--params <JSON-файл>] | --migrate-process-settings [--apply] | --rollback-process-settings <id>');
  }catch(error){console.error(error.message);process.exitCode=1;}
 }

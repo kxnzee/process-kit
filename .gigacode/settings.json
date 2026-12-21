@@ -72,6 +72,16 @@
   "hooks": {
     "PreToolUse": [
       {
+        "matcher": "^(Read|ReadFile|read_file|read_many_files|Grep|grep_search|Bash|Shell|run_shell_command)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node tools/lib/config/profile-guard.js",
+            "timeout": 2000
+          }
+        ]
+      },
+      {
         "matcher": "^(Edit|Write|edit|write_file)$",
         "hooks": [
           {

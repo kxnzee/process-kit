@@ -214,7 +214,7 @@ function inspectCopy(cwd,result,releaseGit){
  if(result.issues.length)return finish('incomplete');
  result.personalReady=true;return finish('ready');
 }
-module.exports={inspect};
+module.exports={inspect,savedStorage};
 if(require.main===module){
  const args=process.argv.slice(2);
  if(args.length>1||(args.length===1&&args[0]!=='--json')){console.error('Использование: node tools/kit.js setup-status [--json]');process.exitCode=2;}

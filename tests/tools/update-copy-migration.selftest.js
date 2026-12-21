@@ -6,13 +6,17 @@
 const ctx = require('../fixture')({ prefix: 'pk update copy migration ' });
 const { fs, path, assert, check, tmp } = ctx;
 const { spawnSync, execFileSync } = require('node:child_process');
-const { updatePlan, STEPS, PHASES, gitRunner } = require('../../tools/lib/git/update-plan');
+const { updatePlan, STEPS, STEP_TITLES, RESTORE_NOW_TITLE, PHASES, gitRunner } = require('../../tools/lib/git/update-plan');
+const { SETTINGS_FILE } = require('../../tools/lib/config/gigacode-settings');
 const { releaseState } = require('../../tools/lib/git/release-state');
 const seedPublication = require('../fixture').seedPublication;
 
 const profile = { name: 'Проверка Миграции', email: 'probe@example.invalid' };
 const OWN = 'my-update-probe';
 const git = (...args) => execFileSync('git', args, { cwd: tmp, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' } }).trim();
+// Подменяем только проверяемую команду. Остальные получают штатный разбор статуса
+// с ведущими пробелами и кодов выхода Git при проверке истории.
+const rawGit = gitRunner(tmp);
 const kit = (args, input) => { const r = spawnSync(process.execPath, [path.join(tmp, 'tools/kit.js'), ...args], { cwd: tmp, encoding: 'utf8', input }); return { out: (r.stdout || '').trim(), err: (r.stderr || '').trim(), status: r.status }; };
 const put = (file, text) => { const full = path.join(tmp, file); fs.mkdirSync(path.dirname(full), { recursive: true }); fs.writeFileSync(full, text); };
 const read = file => fs.readFileSync(path.join(tmp, file), 'utf8');
@@ -57,6 +61,8 @@ const AGENT_ASKS = {
   [STEPS.config]: 'сверить настройки копии',
   [STEPS.protection]: 'заново установить защиту коммита и отправки',
   [STEPS.unpack]: 'заново распаковать архив серверов доступа и проверить запуск',
+  [STEPS.hideSettings]: 'спрятать блоки клиента на время слияния',
+  [STEPS.restoreSettings]: 'вернуть блоки клиента после слияния и сверить их содержимым',
 };
 // Состав читают по сущностям копии: имя и что с ней стало. Формулировки готовы в плане (`entities`).
 function tellEntities(plan) {
@@ -105,6 +111,9 @@ function takeRelease(ref) {
   try { git('merge', '-q', '--no-edit', '--no-verify', ref); return; } catch { /* дальше — по списку размолвок */ }
   const conflicted = git('diff', '--name-only', '--diff-filter=U').trim().split('\n').filter(Boolean);
   assert.ok(conflicted.length, `слияние ${ref} не выполнилось — и не из-за размолвки`);
+  // Конфиг подключений здесь не разбирается: `--theirs` выбросил бы блоки клиента, ради сохранения
+  // которых файл и прячут. Такие размолвки решаются отдельно (пункт 14 методики).
+  assert.ok(!conflicted.includes(SETTINGS_FILE), 'размолвку конфигурационного файла подключений `--theirs` не решает');
   for (const file of conflicted) { git('checkout', '--theirs', '--', file); git('add', '--', file); }
   git('commit', '-q', '--no-verify', '--no-edit');
 }
@@ -760,15 +769,262 @@ try {
     assert.deepEqual({ current: unreadable.current, available: unreadable.available, newer: unreadable.newer }, { current: null, available: null, newer: false },
       'на отказе ни текущий выпуск, ни новый не выдумываются');
     assert.ok(unreadable.note.includes('не прочитаны'), 'человек слышит про непрочитанные метки, а не про отсутствие нового выпуска');
-    // Тот же отказ на пути плана: план — читающая команда и не имеет права падать. Ветку, коммит и
-    // состояние дерева план читает по-настоящему, иначе проверялся бы отказ ветки, а не отказ меток.
-    const planTagsUnreadable = (...args) => (['symbolic-ref', 'rev-parse', 'status'].includes(args[0]) ? git(...args) : null);
+    // Тот же отказ на пути плана: план — читающая команда и не имеет права падать. Ветку, коммит,
+    // состояние дерева и форму конфигурационного файла план читает по-настоящему, иначе проверялся бы
+    // отказ ветки или отказ формы, а не отказ меток.
+    const planTagsUnreadable = (...args) => (['symbolic-ref', 'rev-parse', 'status', 'ls-tree'].includes(args[0]) ? rawGit(...args) : null);
     const refused = updatePlan(tmp, null, planTagsUnreadable);
     assert.equal(refused.updateOffered, false, 'отказ читается как «предложения нет», а не как падение команды или «обновлять нечего»');
     assert.ok(refused.hints.some(hint => hint.includes('Метки выпуска не прочитаны')), 'причина отказа названа в подсказке плана');
     assert.deepEqual(changesKeys(refused), offeredChanges, 'план на отказе отвечает тем же набором групп состава');
     assert.ok(emptyChanges(refused.changes), 'и на отказе состав пуст по всем группам');
     assert.equal(refused.mergeCheck.checked, false, 'предпроверку слияния без прочитанных меток не проводят');
+  });
+
+  check('сценарий 17: правку блоков клиента прячут на время слияния и возвращают по адресу', () => {
+    // Живое состояние копии: клиент дописал блок разрешений в унаследованный конфигурационный файл
+    // подключений. Сохранить такую правку человеку нечем — коммит отклоняет подготовленный файл, пока в
+    // нём есть локальные разрешения, — поэтому обновление обязано спрятать её на время слияния и вернуть
+    // после. Проверка готовности называет это состояние штатным, и план обязан вести себя так же.
+    const shared = JSON.parse(read(SETTINGS_FILE));
+    const blocks = { allow: ['Bash(git status *)'], deny: [] };
+    const withBlocks = value => JSON.stringify({ ...value, permissions: blocks }, null, 2) + '\n';
+    const tracked = () => git('show', `HEAD:${SETTINGS_FILE}`);
+    const stashRef = () => { try { return git('rev-parse', '-q', '--verify', 'refs/stash') || null; } catch { return null; } };
+    // Заголовок записи берут в тот же вывод: без `%s` проверки на текст записи сравнивали бы подстроку
+    // со строкой «stash@{0} <коммит>», где текста нет, и «чужая запись не тронута» не прошла бы никогда.
+    const stashList = () => git('stash', 'list', '--format=%gd %H %s').split('\n').filter(Boolean);
+    const stashRefOf = oid => (stashList().find(line => line.split(' ')[1] === oid) || '').split(' ')[0];
+    // Сокрытие и возврат теми же командами, что предписывает пункт 14 методики: своя запись ищется по
+    // своему коммиту, а не снимается верхней из стека.
+    // Идентичные снимки за одну секунду должны различаться по номеру попытки.
+    let attempt = 0;
+    const hideBlocks = message => {
+      const before = stashRef();
+      git('stash', 'push', '-q', '-m', message + ' #' + (++attempt), '--', SETTINGS_FILE);
+      const after = stashRef();
+      return { before, after, created: after !== before };
+    };
+    const applyBlocks = captured => {
+      const ref = stashRefOf(captured.after);
+      assert.ok(ref, 'запись скрытия найдена в стеке по своему коммиту');
+      try { git('stash', 'apply', ref); return { ref, clean: true }; } catch { return { ref, clean: false }; }
+    };
+    kit(['hooks-install']);
+    assert.equal(updatePlan(tmp).own.dirty, false, 'перед правкой блоков клиента дерево копии чисто');
+    // Выпуск, который этот файл не трогает: прятать нечего, слияние проходит поверх правки, и правка
+    // остаётся на месте — проверяется фактическое слияние, а не обещание плана.
+    release('v2.13.0', 'Pull request #132: Общий сценарий: выпуск при правке блоков клиента в конфигурации', () => put('processes/info-povod/PROCESS.md', read('processes/info-povod/PROCESS.md') + '\nВыпуск добавил шаг при правке блоков клиента.\n'));
+    put(SETTINGS_FILE, withBlocks(shared));
+    const quiet = updatePlan(tmp);
+    assert.equal(quiet.updateOffered, true, 'новый выпуск есть');
+    assert.deepEqual(quiet.own.settings, { client: true, unsaveable: false, unshapeable: false, untracked: false, staged: false, blocking: false }, 'план различает правку только блоков клиента');
+    assert.equal(quiet.own.dirty, false, 'правка блоков клиента не считается несохранённой — её сохранить нельзя');
+    assert.equal(quiet.mergeOffered, true, 'слияние предлагается, несмотря на правку блоков клиента');
+    assert.ok(!quiet.install.some(item => item.step === STEPS.hideSettings), 'выпуск не трогает файл — холостого цикла сокрытия нет');
+    assert.ok(!quiet.install.some(item => item.step === STEPS.save), 'сохранять человеку нечего');
+    assert.ok(quiet.hints.some(hint => hint.includes('блоки клиента')), 'план объясняет, что это за правка');
+    assert.ok(!quiet.hints.some(hint => hint.includes('несохранённые правки')), 'требования сохранить не звучит');
+    // Пустой вывод дерева («путь не отслеживается») отличается и от записи о файле, и от отказа: у
+    // такой правки своя форма ответа, она не требует сохранения и не мешает слиянию.
+    const absentFromTree = updatePlan(tmp, null, (...args) => (args[0] === 'ls-tree' && args.includes(SETTINGS_FILE) ? '' : rawGit(...args)));
+    assert.deepEqual({ untracked: absentFromTree.own.settings.untracked, dirty: absentFromTree.own.dirty }, { untracked: true, dirty: false },
+      'пустой вывод дерева — путь не отслеживается, сохранения не требуется');
+    assert.equal(absentFromTree.mergeOffered, true, 'неотслеживаемый файл не отменяет предложение слияния');
+    assert.ok(absentFromTree.hints.some(hint => hint.includes('нет в дереве этой ветки')), 'план называет неотслеживаемый путь своими словами');
+    assert.ok(!absentFromTree.hints.some(hint => hint.includes('несохранённые правки')), 'и для него требования сохранить не звучит');
+    const unreadableTree = updatePlan(tmp, null, (...args) => (args[0] === 'ls-tree' && args.includes(SETTINGS_FILE) ? null : rawGit(...args)));
+    assert.deepEqual({ untracked: unreadableTree.own.settings.untracked, blocking: unreadableTree.own.settings.blocking }, { untracked: false, blocking: true },
+      'отказ прочесть дерево не выдаётся за неотслеживаемый путь');
+    const spoken = dialogue.length;
+    tellPlan(quiet);
+    assert.ok(dialogue.slice(spoken).some(line => line.text.includes('Обновить копию до этой версии')), 'предложение слияния прозвучало');
+    assert.ok(!dialogue.slice(spoken).some(line => line.text.includes('сохранить свои правки')), 'человека не просят сохранять то, что не сохраняется');
+    // Смешанная правка (общие ключи вместе с блоками клиента) сохранению не поддаётся по той же причине,
+    // поэтому план ведёт её тем же агентским путём и не требует невозможного.
+    put(SETTINGS_FILE, JSON.stringify({ ...shared, permissions: blocks, newSharedKey: true }, null, 2) + '\n');
+    const mixed = updatePlan(tmp);
+    assert.equal(mixed.own.settings.unsaveable, true, 'правка вне блоков при наличии разрешений — тоже агентская');
+    assert.equal(mixed.own.dirty, false, 'несохраняемая правка этого файла не считается несохранённой');
+    assert.equal(mixed.mergeOffered, true, 'она не блокирует слияние');
+    assert.ok(mixed.hints.some(hint => hint.includes('общие ключи')), 'план называет смешанную правку и её исход');
+    // Выполнимость требования «сохрани» проверяется настоящим коммитом, а не `--no-verify`: защита
+    // отклоняет подготовленный файл по одному наличию локальных разрешений.
+    git('add', '--', SETTINGS_FILE);
+    let rejected = null;
+    try { execFileSync('git', ['commit', '-q', '-m', 'Смешанная правка настроек'], { cwd: tmp, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }); }
+    catch (error) { rejected = `${error.stdout || ''}${error.stderr || ''}`; }
+    git('reset', '-q', '--', SETTINGS_FILE);
+    assert.ok(rejected !== null, 'такую правку действительно нечем сохранить — коммит её отклоняет');
+    assert.match(rejected, /permissions/, 'отказ называет причиной локальные разрешения');
+    // Та же правка общих ключей без блоков клиента остаётся обычной сохраняемой: она блокирует слияние.
+    put(SETTINGS_FILE, JSON.stringify({ ...shared, onlySharedKey: true }, null, 2) + '\n');
+    const blocking = updatePlan(tmp);
+    assert.equal(blocking.own.dirty, true, 'изменение общего ключа — сохраняемая правка');
+    assert.equal(blocking.mergeOffered, false, 'пока сохраняемое не сохранено, слияния не предлагают');
+    assert.deepEqual(blocking.install[0].step, STEPS.save, 'первым остаётся шаг сохранения');
+    takeRelease('refs/tags/v2.13.0');
+    assert.equal(releaseState(tmp).current, 'v2.13.0', 'слияние не задевает файл настроек и проходит поверх его правки');
+    assert.equal(JSON.parse(read(SETTINGS_FILE)).onlySharedKey, true, 'несохранённая правка общих ключей после слияния на месте');
+    git('checkout', '-q', 'HEAD', '--', SETTINGS_FILE);
+    // Чужая запись в стеке: возврат обязан вернуть свою правку и не тронуть чужую. Правка берётся из
+    // отслеживаемого файла, чтобы не добавлять в свою ветку второй коммит — слияние предлагают только
+    // при единственном собственном сохранении.
+    const povod = 'processes/info-povod/PROCESS.md';
+    put(povod, `${read(povod)}правка человека\n`);
+    git('stash', 'push', '-q', '-m', 'правку человека', '--', povod);
+    // Различимость двух исходов поиска — обе половины: живая команда и чужая запись в стеке дают
+    // «своих записей нет», а не «список не прочитан». Без этой половины ассерт на нечитаемость ничего
+    // не стоит — он проходил бы и на всегда падающей команде.
+    const foreign = updatePlan(tmp);
+    assert.equal(foreign.own.hiddenSettings.readable, true, 'живая команда читает список стека');
+    assert.equal(foreign.own.hiddenSettings.found, false, 'чужая запись стека не считается спрятанной правкой блоков клиента');
+    // Выпуск меняет общие ключи конфигурационного файла: только тогда слияние задевает файл, и скрытие нужно.
+    release('v2.14.0', 'Pull request #133: Общие настройки: выпуск меняет конфигурационный файл подключений', () => put(SETTINGS_FILE, JSON.stringify({ probeRelease: 'v2.14.0', ...shared }, null, 2) + '\n'));
+    put(SETTINGS_FILE, withBlocks(shared));
+    const hidden = updatePlan(tmp);
+    assert.equal(hidden.mergeOffered, true, 'правка блоков клиента не мешает предложить слияние');
+    const hider = hidden.install.find(item => item.step === STEPS.hideSettings);
+    const retaker = hidden.install.find(item => item.step === STEPS.restoreSettings);
+    assert.deepEqual([hider?.actor, hider?.phase], ['agent', PHASES.beforeMerge], 'скрытие выполняет агент, и оно предшествует слиянию');
+    assert.deepEqual([retaker?.actor, retaker?.phase], ['agent', PHASES.afterMerge], 'возврат — отдельный шаг после слияния, а не обещание внутри шага скрытия');
+    assert.ok((hider?.reason || '').includes('выпуск меняет этот файл'), 'причина скрытия различает выпуск, который трогает файл');
+    // Просьба сохранить не ставится перед сокрытием: иначе в копии с прочими правками человек уперётся
+    // в отказ коммита раньше, чем агент успеет спрятать то, что сохранить нельзя.
+    put('notes.md', 'правку своей копии\n');
+    const ordered = updatePlan(tmp);
+    const hideIndex = ordered.install.findIndex(item => item.step === STEPS.hideSettings);
+    const saveIndex = ordered.install.findIndex(item => item.step === STEPS.save);
+    assert.equal(ordered.own.dirty, true, 'прочие несохранённые правки по-прежнему считаются');
+    assert.ok(hideIndex >= 0 && saveIndex > hideIndex, 'сокрытие идёт раньше просьбы сохранить');
+    fs.rmSync(path.join(tmp, 'notes.md'));
+    const captured = hideBlocks('rk-update: v2.14.0');
+    assert.ok(captured.created, 'скрытие создало собственную запись стека');
+    assert.equal(JSON.parse(read(SETTINGS_FILE)).permissions, undefined, 'правка ушла из рабочего дерева');
+    const repeated = hideBlocks('rk-update: повтор');
+    assert.equal(repeated.created, false, 'повтор скрытия при уже чистой правке не создаёт запись');
+    assert.equal(repeated.after, captured.after, 'ссылка стека не изменилась — возврата вслепую не готовится');
+    // Своя запись в стеке, а блоки снова в рабочем файле: возврата до слияния здесь не хватает —
+    // выпуск перезаписывает эти блоки, и на грязном файле `git merge` откажет. План обязан спрятать
+    // правку заново, соединив содержимое с прежней записью, иначе первая запись осиротеет.
+    put(SETTINGS_FILE, withBlocks(shared));
+    const twice = updatePlan(tmp);
+    assert.equal(twice.own.hiddenSettings.found, true, 'своя запись видна и при грязной правке блоков клиента');
+    assert.equal(twice.own.hiddenSettings.count, 1, 'до нового сокрытия в стеке лежит одна своя запись');
+    assert.equal(twice.mergeOffered, true, 'правка блоков клиента по-прежнему не мешает предложить слияние');
+    const refold = twice.install.find(item => item.step === STEPS.hideSettings);
+    assert.deepEqual([refold?.actor, refold?.phase], ['agent', PHASES.beforeMerge], 'сокрытие поверх незакрытой записи идёт до слияния');
+    assert.match(refold?.reason || '', /подними её по пометке/, 'сокрытие соединяет содержимое с прежней записью');
+    assert.match(refold?.reason || '', /прежнюю запись сними только после сверки/, 'и снимает прежнюю запись, чтобы не осталось двух');
+    assert.match(twice.install.find(item => item.step === STEPS.restoreSettings).reason, /из оставшейся записи/, 'возврат указывает на новую запись вместо прежней');
+    assert.ok(twice.hints.some(hint => hint.includes('в одну новую запись')), 'подсказка описывает повторное сокрытие вместо возврата');
+    assert.ok(!twice.hints.some(hint => hint.includes('верни её до прочих шагов')), 'подсказка не зовёт возвращать блоки до такого слияния');
+    // Соединение выполняется теми же командами, что предписывает шаг: новая запись прячет блоки,
+    // прежняя снимается по своему коммиту, и остаётся ровно одна запись на одну правку.
+    const fold = hideBlocks('rk-update: v2.14.0');
+    assert.equal(fold.created, true, 'сокрытие поверх незакрытой записи создаёт новую запись');
+    git('stash', 'drop', '-q', stashRefOf(captured.after));
+    const refolded = updatePlan(tmp);
+    assert.deepEqual([refolded.own.hiddenSettings.found, refolded.own.hiddenSettings.count], [true, 1],
+      'после соединения в стеке одна своя запись — осиротевшей нет');
+    assert.ok(!refolded.install.some(item => item.step === STEPS.hideSettings), 'после соединения прятать больше нечего');
+    assert.equal(refolded.mergeOffered, true, 'на соединённом дереве слияние по-прежнему предлагается');
+    assert.ok(!git('status', '--porcelain', '--', SETTINGS_FILE), 'рабочий файл чист — на таком слияние проходит');
+    const interrupted = updatePlan(tmp);
+    assert.equal(interrupted.own.hiddenSettings.found, true, 'прерванное обновление находимо: план видит спрятанную запись');
+    assert.ok(!interrupted.install.some(item => item.step === STEPS.hideSettings), 'вторично прятать нечего');
+    assert.ok(interrupted.install.some(item => item.step === STEPS.restoreSettings), 'шаг возврата остаётся, пока содержимое не вернули');
+    // Время шага читается по фазе и заголовку: этот выпуск меняет тот же файл, поэтому возврат его
+    // ЖДЁТ. Вернуть блоки раньше — значит вернуть в рабочее дерево правку, которую выпуск
+    // перезаписывает, и `git merge` на грязном файле откажет вместо того, чтобы принести новые блоки.
+    const waiting = interrupted.install.find(item => item.step === STEPS.restoreSettings);
+    assert.deepEqual([waiting.phase, waiting.title], [PHASES.afterMerge, STEP_TITLES[STEPS.restoreSettings]], 'шаг возврата ждёт слияния, которое меняет этот файл');
+    assert.match(waiting.reason, /слияние на таком файле отказывает/, 'причина шага называет цену возврата до такого слияния');
+    // «Сверить нечем» отличается от «не возвращено»: методика обещает при нечитаемой стороне null.
+    // Рабочий файл удалён — сравнивать не с чем, а долг возврата остаётся.
+    fs.rmSync(path.join(tmp, SETTINGS_FILE));
+    const unreadableBack = updatePlan(tmp);
+    assert.equal(unreadableBack.own.hiddenSettings.found, true, 'запись при удалённом файле остаётся находимой');
+    assert.equal(unreadableBack.own.hiddenSettings.matchesWorktree, null, 'сверить возврат нечем — это null, а не «не возвращено»');
+    assert.ok(unreadableBack.hints.some(hint => hint.includes('сверить содержимое нечем')), 'план говорит про нечитаемость вместо вердикта о возврате');
+    assert.match(unreadableBack.install.find(item => item.step === STEPS.restoreSettings).reason, /сверить нечем/, 'шаг возврата называет, что сверку выполнить нечем');
+    git('checkout', '-q', 'HEAD', '--', SETTINGS_FILE);
+    takeRelease('refs/tags/v2.14.0');
+    // Сбой сразу после слияния: обновление слилось, а блоки остались в стеке. Пока долг не закрыт,
+    // выходит выпуск, который этот файл не трогает, — ждать такого слияния нечего, и план отдаёт шаг
+    // со временем «сейчас»: копия всё это время живёт без блоков клиента.
+    release('v2.14.1', 'Pull request #135: Общие документы: выпуск конфигурационный файл подключений не трогает', () => put('about/hidden-probe.md', 'правка без конфигурационного файла\n'));
+    const overdue = updatePlan(tmp);
+    assert.equal(overdue.mergeOffered, true, 'новый выпуск по-прежнему предлагают');
+    assert.equal(overdue.changes.settings.changed, false, 'и этот выпуск файл подключений не меняет');
+    const late = overdue.install.find(item => item.step === STEPS.restoreSettings);
+    assert.deepEqual([late.phase, late.title], [PHASES.now, RESTORE_NOW_TITLE], 'возврат долга не ждёт слияния, которое файла не касается');
+    assert.match(late.reason, /это слияние конфигурационный файл не меняет/, 'причина шага называет основание не ждать слияния');
+    // Возврат идёт по новой записи: прежняя снята ещё на шаге сокрытия, и по её коммиту в стеке уже
+    // ничего нет — возврат по ней был бы возвратом вслепую.
+    const back = applyBlocks(fold);
+    assert.ok(back.clean, 'возврат своей записи прошёл без размолвки');
+    git('stash', 'drop', back.ref);
+    const returned = JSON.parse(read(SETTINGS_FILE));
+    assert.deepEqual(returned.permissions, blocks, 'блоки клиента вернулись в рабочем файле');
+    assert.equal(returned.probeRelease, 'v2.14.0', 'возврат не затёр правку выпуска');
+    assert.ok(stashList().every(line => !line.includes('rk-update:')), 'запись скрытия снята со стека после возврата');
+    assert.ok(stashList().some(line => line.includes('правку человека')), 'чужая запись стека не тронута');
+    assert.ok(!read(povod).endsWith('правка человека\n'), 'применена своя запись, а не правка человека');
+    const calm = updatePlan(tmp);
+    assert.equal(calm.own.hiddenSettings.found, false, 'после возврата план больше не ждёт возврата');
+    assert.equal(calm.own.settings.client, true, 'правка блоков клиента осталась в рабочем дереве');
+    // Ветка размолвки возврата: выпуск изменил то же место файла, что и спрятанная правка.
+    git('checkout', '-q', 'HEAD', '--', SETTINGS_FILE);
+    release('v2.15.0', 'Pull request #134: Общие настройки: выпуск меняет то же место конфигурационного файла', () => put(SETTINGS_FILE, JSON.stringify({ probeRelease: 'v2.14.0', ...shared, tailKey: 'v2.15.0' }, null, 2) + '\n'));
+    put(SETTINGS_FILE, withBlocks(JSON.parse(tracked())));
+    const conflict = hideBlocks('rk-update: v2.15.0');
+    takeRelease('refs/tags/v2.15.0');
+    const messy = applyBlocks(conflict);
+    assert.equal(messy.clean, false, 'размолвку возврата не глушат молча');
+    assert.match(read(SETTINGS_FILE), /<<<<<<< /, 'файл остался с маркерами размолвки — её решают, а не считают возвращённым');
+    const leftover = updatePlan(tmp);
+    assert.equal(leftover.own.hiddenSettings.found, true, 'невозвращённая запись остаётся находимой для продолжения');
+    assert.equal(leftover.own.hiddenSettings.matchesWorktree, null, 'файл с маркерами размолвки — «сверить нечем», а не «не возвращено»');
+    assert.ok(leftover.hints.some(hint => hint.includes('спрятанная правка')), 'план напоминает о долге возврата до прочих шагов');
+    // Долг доходит до агента шагом, а не только подсказкой: сбой сразу после слияния оставляет копию
+    // именно в плане «обновлять нечего», где агент идёт по выданному списку шагов.
+    assert.deepEqual(leftover.install.map(item => item.step), [STEPS.restoreSettings], 'план без предложения держит шаг возврата');
+    assert.deepEqual(leftover.install.map(item => [item.phase, item.title]), [[PHASES.now, RESTORE_NOW_TITLE]],
+      'в плане без слияния шаг возврата звучит «сейчас», а не «после слияния»');
+    assert.match(leftover.install[0].reason, /слияния в этом плане нет/, 'причина шага называет отсутствие слияния');
+    const owedNoTags = updatePlan(tmp, null, (...args) => (['symbolic-ref', 'rev-parse', 'status', 'stash', 'show'].includes(args[0]) ? rawGit(...args) : null));
+    assert.ok(owedNoTags.install.some(item => item.step === STEPS.restoreSettings), 'тот же шаг доходит и до плана с непрочитанными метками');
+    assert.ok(owedNoTags.install.every(item => item.step !== STEPS.restoreSettings || item.phase === PHASES.now),
+      'и там шаг возврата не привязан к слиянию');
+    // Размолвка оставляет путь неразрешённым: к версии выпуска файл возвращают с явным коммитом,
+    // обычная откатка (`checkout -- <файл>`) на таком пути отказывает.
+    git('checkout', '-q', 'HEAD', '--', SETTINGS_FILE);
+    git('stash', 'drop', messy.ref);
+    assert.ok(stashList().some(line => line.includes('правку человека')), 'разбор размолвки не тронул чужую запись');
+    // Человеческие заголовки шагов живёт в одном месте: методика цитирует их дословно.
+    const method = fs.readFileSync(path.join(tmp, '.gigacode', 'references', 'update-copy.md'), 'utf8').replace(/\s+/g, ' ');
+    assert.ok(method.includes(`\`${STEP_TITLES[STEPS.hideSettings]}\``), 'методика цитирует заголовок шага скрытия');
+    assert.ok(method.includes(`\`${STEP_TITLES[STEPS.restoreSettings]}\``), 'методика цитирует заголовок шага возврата');
+    assert.ok(method.includes(`\`${RESTORE_NOW_TITLE}\``), 'методика цитирует заголовок шага возврата вне слияния');
+    // Отказ прочесть запись файла в дереве выпуска — не вердикт о его форме: льготу он не даёт, но и
+    // про «перестал быть обычным файлом» так не утверждают — правка остаётся сохраняемой.
+    put(SETTINGS_FILE, withBlocks(JSON.parse(tracked())));
+    // Разбор `-z` чувствителен к обрамлению: подмена обязана отдавать вывод без обрезки, иначе под
+    // проверку попадает искажённый путь вместо задуманного состояния файла.
+    const framed = rawGit('status', '--porcelain', '-z').split('\u0000');
+    assert.deepEqual(framed.slice(0, 2), [' M ' + SETTINGS_FILE, ''], 'подмена сохраняет обрамление вывода статуса');
+    const shapeUnreadable = updatePlan(tmp, null, (...args) => (args[0] === 'ls-tree' && args.includes(SETTINGS_FILE) ? null : rawGit(...args)));
+    assert.equal(shapeUnreadable.own.settings.unshapeable, false, 'непроверенную форму плана не выдаёт за потерю формы');
+    assert.deepEqual({ client: shapeUnreadable.own.settings.client, blocking: shapeUnreadable.own.settings.blocking }, { client: false, blocking: true },
+      'без записи дерева правка файла остаётся обычной сохраняемой');
+    // Паритет: отказ прочесть метки не меняет трактовку правки блоков клиента.
+    put(SETTINGS_FILE, withBlocks(JSON.parse(tracked())));
+    const planTagsUnreadable = (...args) => (['symbolic-ref', 'rev-parse', 'status', 'ls-tree'].includes(args[0]) ? rawGit(...args) : null);
+    const refused = updatePlan(tmp, null, planTagsUnreadable);
+    assert.equal(refused.own.dirty, false, 'отказ меток не меняет трактовку клиентской правки');
+    assert.equal(refused.own.hiddenSettings.readable, false, 'непрочитанный список спрятанных правок отличается от «записей нет»');
+    git('checkout', '-q', 'HEAD', '--', SETTINGS_FILE);
   });
 } finally {
   const file = path.join(tmp, 'outputs', 'update-copy-migration', 'dialogue.md');

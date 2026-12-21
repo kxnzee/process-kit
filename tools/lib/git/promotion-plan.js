@@ -8,7 +8,7 @@ const { execFileSync } = require('node:child_process');
 const { isDeepStrictEqual } = require('node:util');
 const { root } = require('../core/paths');
 const { owner } = require('../entities/process-model');
-const { SETTINGS_FILE, parseSettings, hasClientPermissions, clientOwnedOnly } = require('../config/gigacode-settings');
+const { SETTINGS_FILE, parseSettings, hasClientPermissions, clientBlocksShapeOk, clientBlocksOnlyEdit } = require('../config/gigacode-settings');
 function promotionPlan(cwd, targetRef) {
   if (!/^(?:origin\/)?(?:master|team-[a-z0-9]+)$/.test(targetRef)) throw new Error('Target must be master or team-<code>, optionally under origin/');
   const git = (...args) => execFileSync('git', args, {
@@ -63,8 +63,14 @@ function promotionPlan(cwd, targetRef) {
     if (equal(source, base) || equal(source, target)) continue;
     if (file === SETTINGS_FILE && source) {
       const baseContent = base ? git('show', `${baseCommit}:${file}`) : null;
-      // Правка только локальных блоков клиента не переносится ни на один уровень.
-      const onlyLocal = base?.mode === source.mode && clientOwnedOnly(baseContent, content);
+      // Причина отказа различает два разных состояния: файл потерял обычную форму и правку, которая
+      // задевает общие ключи. Без этой ветки рассогласованная форма звучала бы как «правятся общие ключи».
+      if (base && !clientBlocksShapeOk({ treeMode: base.mode, stat, cwd, file })) {
+        excluded.push({ path: file, reason: 'local GigaCode settings file lost its regular shape (link or file mode); restore it first' });
+        continue;
+      }
+      // Правка только блоков клиента не переносится ни на один уровень.
+      const onlyLocal = clientBlocksOnlyEdit({ treeMode: base?.mode, stat, cwd, file, beforeText: baseContent, afterText: content });
       if (onlyLocal) {
         excluded.push({ path: file, reason: 'local GigaCode settings (client permissions and server list)' });
         continue;

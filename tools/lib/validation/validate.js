@@ -24,7 +24,7 @@ const fs = require('fs');
 const path = require('path');
 const { processModel, parameter, NAME } = require('../entities/process-model');
 const { execFileSync } = require('child_process');
-const { SETTINGS_FILE, clientOwnedOnly } = require('../config/gigacode-settings');
+const { SETTINGS_FILE, clientBlocksOnlyEdit, worktreeModeMatchesTree } = require('../config/gigacode-settings');
 const { inside } = require('../core/safe-path');
 const { branchBase } = require('../git/branch-base');
 
@@ -305,11 +305,14 @@ function ruleLevels() {
     const raw=stat?.isFile()&&!stat.isSymbolicLink()?git(['hash-object','--no-filters','--',rel],ROOT):null;
     const actual=raw===expected?raw:stat?.isFile()&&!stat.isSymbolicLink()?git(['hash-object','--path',rel,'--',rel],ROOT):null;
     const entry=git(['ls-tree',baseline,'--',rel],ROOT),mode=entry?.split(' ')[0];
-    const sameMode=stat&&(mode==='100755')===!!(stat.mode&0o111);
-    const localClientSettings=rel===SETTINGS_FILE&&actual!==null&&actual!==expected&&sameMode&&
-      (mode==='100644'||mode==='100755')&&clientOwnedOnly(
-        git(['show',`${baseline}:${rel}`],ROOT),read(inside(ROOT,rel))
-      );
+    // Инвариант поставки: наследуемый конфигурационный файл подключений несётся `100644`. При `100755`
+    // сверка режима исполнителя была бы ложной в копиях, где этот бит не хранится, и льгота на блоки
+    // клиента терялась бы там навсегда.
+    if(rel===SETTINGS_FILE&&mode&&mode!=='100644')E('уровни',file,0,'унаследованный конфигурационный файл подключений должен несть режим 100644; иначе льгота на блоки клиента недоступна в копиях без прав исполнителя');
+    const sameMode=worktreeModeMatchesTree(stat,mode);
+    const localClientSettings=rel===SETTINGS_FILE&&actual!==null&&actual!==expected&&clientBlocksOnlyEdit(
+      {treeMode:mode,stat,cwd:ROOT,file:rel,beforeText:git(['show',`${baseline}:${rel}`],ROOT),afterText:read(inside(ROOT,rel))}
+    );
     if(!sameMode||actual!==expected&&!localClientSettings)E('уровни',file,0,'унаследованный файл изменён или удалён; создайте свой вариант с префиксом');
   }
 

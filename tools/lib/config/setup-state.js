@@ -3,18 +3,16 @@
 const fs=require('node:fs'),path=require('node:path');
 const {readGit,currentBranch,GitReadError,GIT_MAX_BUFFER}=require('../git/read');
 const {inside}=require('../core/safe-path'),{loadConfig,loadMaster}=require('./config');
-const {SETTINGS_FILE,clientOwnedOnly}=require('./gigacode-settings');
+const {SETTINGS_FILE,clientBlocksOnlyEdit}=require('./gigacode-settings');
 const {branchBase}=require('../git/branch-base');
 const {releaseState,SKILL:UPDATE_SKILL}=require('../git/release-state');
 
 function unstagedClientSettings(cwd,git){
  if(git('diff','--cached','--quiet','--',SETTINGS_FILE)!==''||git('diff','--quiet','--',SETTINGS_FILE)==='')return false;
- const mode=git('ls-tree','HEAD','--',SETTINGS_FILE)?.split(' ')[0];
- if(!['100644','100755'].includes(mode))return false;
  try{
-  const file=inside(cwd,SETTINGS_FILE),stat=fs.lstatSync(file);
-  return stat.isFile()&&(mode==='100755')===!!(stat.mode&0o111)&&
-   clientOwnedOnly(git('show','HEAD:'+SETTINGS_FILE),fs.readFileSync(file,'utf8'));
+  const file=inside(cwd,SETTINGS_FILE);
+  return clientBlocksOnlyEdit({treeMode:git('ls-tree','HEAD','--',SETTINGS_FILE)?.split(' ')[0],stat:fs.lstatSync(file),cwd,file:SETTINGS_FILE,
+   beforeText:git('show','HEAD:'+SETTINGS_FILE),afterText:fs.readFileSync(file,'utf8')});
  }catch(error){if(error instanceof GitReadError)throw error;return false;}
 }
 // Только отсутствие файла в дереве коммита подтверждает первую настройку.
@@ -94,7 +92,7 @@ function inspectCopy(cwd,result,releaseGit){
   return finish('unknown');
  }
  result.personal.branch=branch==='my'?'personal':'other';
- if(unstagedClientSettings(cwd,git))result.summary.push('В .gigacode/settings.json изменились только локальные блоки клиента: разрешения и список серверов доступа. Файл не подготовлен к коммиту.');
+ if(unstagedClientSettings(cwd,git))result.summary.push('В .gigacode/settings.json изменились только блоки клиента: разрешения и список серверов доступа. Файл не подготовлен к коммиту.');
  const hasMy=branch==='my'||git('show-ref','--verify','--quiet','refs/heads/my')!==null;
  try{loadMaster(cwd);}catch{
   result.issues.push('shared-config-unavailable');

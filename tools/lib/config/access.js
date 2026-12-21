@@ -11,8 +11,9 @@
 // Значения доступов не читаются и не печатаются ниоткуда: из настроек берутся только имена, адреса
 // и переменные env с окончанием _URL (integrations/client-settings.js).
 const fs=require('node:fs'),path=require('node:path');
-const {workspaceRoot,currentBranch,GitReadError}=require('../git/read'),{inside}=require('../core/safe-path'),{loadConfig,loadMaster,isAlias}=require('../config/config');
+const {workspaceRoot,currentBranch,GitReadError}=require('../git/read'),{inside}=require('../core/safe-path'),{loadConfig,loadMaster,isAlias,isBindingName}=require('../config/config');
 const mcpList=require('../integrations/mcp-list');
+const {relativeScript}=mcpList;
 const clientSettings=require('../integrations/client-settings');
 const clientServers=require('../integrations/client-servers');
 
@@ -21,7 +22,15 @@ function survey(cwd,{listFile=null,liveList=null,service:scope=null,plan:process
  const master=loadMaster(cwd),config=loadConfig(cwd),settings=settingsOf(cwd);
  const listing=liveList||savedList||(listFile?{file:listFile,...mcpList.parse(fs.readFileSync(path.resolve(cwd,listFile),'utf8'))}:null);
  const hasClient=!!listing;
- const lifted=mcpList.byName(listing||{servers:[]});
+ const external=new Set(Object.values(config.mcpNames).map(binding=>binding.server));
+ const lifted=mcpList.byName(listing||{servers:[]},settings.servers,external);
+ // У новых кандидатов учитываем пробелы перед заглушкой, не меняя чтение старых имён.
+ const canBind=name=>isBindingName(name?.trimStart());
+ const ambiguousUrls=new Set(),ambiguousScripts=new Set();
+ for(const [name,row]of lifted){
+  if(!canBind(name))continue;
+  for(const url of row.conflictingUrls||[])ambiguousUrls.add(url);
+ }
  const unknownState=name=>listing?.unknownNames?.has(name)||lifted.get(name)?.state===null;
  // Имена и точки доступа личных серверов лежат в файле настроек клиента. Если он недоступен и
  // живого снимка нет, сравнивать не с чем: сопоставление пропускается открыто, а не молча как
@@ -32,14 +41,40 @@ function survey(cwd,{listFile=null,liveList=null,service:scope=null,plan:process
  // подключение, поэтому сведения о нём сливаются в одну запись. Имя из вывода клиента получает
  // адрес из файла настроек клиента: локальный stdio-сервер в выводе адреса не показывает.
  const machines=machinesOf(settings.servers,client.servers,lifted);
- const unresolved=[...machines.values()].filter(item=>item.inSession&&!addresses(item).length);
+ const eligible=[...machines.values()].filter(item=>canBind(item.server));
+ const unresolved=new Set(eligible.filter(item=>(item.inSession||unknownState(item.server))&&!addresses(item).length).map(item=>item.server));
  const services=[],aliases=master.mcpServersAlias||{};
  const defaults=new Set(Object.values(aliases).flatMap(entry=>addresses(settings.servers.get(entry.defaultServer))));
  const conflicts=new Set();
- if(init||scope)for(const item of machines.values()){
+ if(init||scope||listFile)for(const item of eligible){
   const profile=client.servers.get(item.server);
   if(!profile||settings.servers.has(item.server))continue;
-  if(!consistentEndpoint(item,profile,lifted.get(item.server)?.url,defaults))conflicts.add(item.server);
+  if(!consistentEndpoint(item,profile,lifted.get(item.server),defaults)){
+   conflicts.add(item.server);
+   // Чужой URL из ответа не отменяет совпадение исходного скрипта профиля.
+   if(profile.script&&!profile.url)ambiguousScripts.add(relativeScript(profile.script));
+  }
+ }
+ // Сохраняем неоднозначность до группировки нескольких имён с одной точкой доступа.
+ const withUrls=new Set();
+ for(const item of eligible)if(unknownState(item.server)||conflicts.has(item.server)||lifted.get(item.server)?.unknownCommand){
+  const urls=addresses(item);
+  if(urls.length)withUrls.add(item.server);
+  for(const url of urls)ambiguousUrls.add(url);
+  if(!urls.length&&item.script)ambiguousScripts.add(relativeScript(item.script));
+ }
+ // После объединения противоречивых строк у имени нет единственного пути запуска.
+ const rememberScript=row=>{
+  if(row.script&&!withUrls.has(row.name))ambiguousScripts.add(relativeScript(row.script));
+ };
+ for(const row of listing?.servers||[]){
+  if(canBind(row.name)&&(unknownState(row.name)||conflicts.has(row.name)))rememberScript(row);
+ }
+ for(const row of listing?.uncertain||[]){
+  if(!canBind(row.name))continue;
+  if(row.named&&!client.readable&&!machines.has(row.name)&&!row.conflictingUrls?.size)unresolved.add('строка '+row.lineNumber);
+  for(const url of row.conflictingUrls||[])ambiguousUrls.add(url);
+  rememberScript(row);
  }
  for(const [service,entry]of Object.entries(aliases)){
   // Эталон для сверки — адрес секции поставки, а не секция под её фактическим именем:
@@ -54,9 +89,9 @@ function survey(cwd,{listFile=null,liveList=null,service:scope=null,plan:process
   // Кандидаты — только совпавшие по адресу или по пути скрипта. Совпадение имени без адреса
   // кандидатом не считается: у meta и meta-anything имя похоже, а точка доступа другая.
   const byAccess=new Map();
-  for(const item of machines.values()){
-   if(conflicts.has(item.server))continue;
-   if(init&&(!client.servers.has(item.server)||settings.servers.has(item.server)||/^TODO/i.test(item.server)))continue;
+  for(const item of eligible){
+   if(conflicts.has(item.server)||lifted.get(item.server)?.unknownCommand)continue;
+   if(init&&(!client.servers.has(item.server)||settings.servers.has(item.server)))continue;
    if(item.server===fallback||!sameAccess(item,reference))continue;
    // Снимок описывает прошлый запуск. Он не должен добавлять адрес для записи.
    if(savedList&&!sameAccess(settings.servers.get(item.server)||client.servers.get(item.server),reference))continue;
@@ -68,7 +103,7 @@ function survey(cwd,{listFile=null,liveList=null,service:scope=null,plan:process
   const state=lifted.get(server)?.state,project=lifted.get(fallback);
   // Вернуться к проектному серверу можно только по выбору человека и по живой сверке.
   const unavailable=state==='failed'||!lifted.has(server);
-  if(scope===service&&liveList&&bound?.level==='my'&&unavailable&&readyDefault(project,reference)){
+  if(scope===service&&liveList&&bound?.level==='my'&&unavailable&&canBind(fallback)&&reference&&project?.state==='ready'){
    byAccess.set(fallback,machines.get(fallback));
   }
   const unique=Array.from(byAccess.values(),item=>({server:item.server,level:item.level,...pick(item),declared:item.declared,inSession:item.inSession}));
@@ -81,7 +116,10 @@ function survey(cwd,{listFile=null,liveList=null,service:scope=null,plan:process
   const usable=init||savedList||!ready.length?declared:ready;
   // Для удаления работающей проектной секции нужен живой ответ о запуске замены.
   const canReplaceDefault=item=>project?.state!=='ready'||(liveList&&item.inSession);
-  const unknownProject=own&&unknownState(fallback);
+  const points=addresses(reference);
+  const ambiguous=points.length?points.some(url=>ambiguousUrls.has(url)):
+   !!reference?.script&&ambiguousScripts.has(relativeScript(reference.script));
+  const unknownProject=own&&(unknownState(fallback)||ambiguous);
   const boundCandidate=bound&&usable.find(item=>item.server===bound.server&&canReplaceDefault(item));
   let decision='нет дубля';
   if(!matched)decision='сопоставление пропущено';
@@ -94,7 +132,8 @@ function survey(cwd,{listFile=null,liveList=null,service:scope=null,plan:process
   else if((scope===service||listFile)&&unknownState(server))decision='проверить статус клиента';
   else if(liveList&&state==='pending-approval'&&!ready.length)decision='ожидает подтверждения';
   else if(bound&&bindingKnown&&(!liveList||!ready.length))decision='привязка сохранена';
-  else if((scope===service||listFile)&&usable.some(item=>unknownState(item.server)))decision='проверить статус клиента';
+  // Не выбираем другую учётную запись только из-за непонятного ответа по первой.
+  else if((scope===service||listFile)&&ambiguous)decision='проверить статус клиента';
   else if(bound&&usable.length)decision='перепривязка: подтвердить замену';
   else if(usable.length===1)decision='автопривязка';
   else if(usable.length>1)decision='вопрос человеку';
@@ -105,7 +144,7 @@ function survey(cwd,{listFile=null,liveList=null,service:scope=null,plan:process
   if(init&&replacement&&(unknownProject||unknownState(replacement.server)))decision='проверить статус клиента';
   // Неизвестный адрес может скрывать второй вариант при недоступном профиле.
   const unresolvedServers=personal&&!client.readable&&reference&&['проверить подключение','автопривязка'].includes(decision)
-   ?unresolved.filter(item=>!ready.some(candidate=>candidate.server===item.server)).map(item=>item.server):[];
+   ?[...unresolved].filter(name=>!ready.some(candidate=>candidate.server===name)):[];
   if(scope===service)for(const name of conflicts){
    if(server===name||(!inSession&&sameAccess(machines.get(name),reference)))unresolvedServers.push(name);
   }
@@ -211,8 +250,10 @@ function survey(cwd,{listFile=null,liveList=null,service:scope=null,plan:process
 }
 
 // Сведения из профиля и сессии одного имени не должны объединять два контура.
-function consistentEndpoint(item,profile,live,defaults){
- const configured=addresses(profile);
+function consistentEndpoint(item,profile,row,defaults){
+ const configured=addresses(profile),live=row?.url;
+ if(profile.script&&mcpList.scriptMismatch(row,profile))return false;
+ if(mcpList.transportMismatch(row,profile))return false;
  if(live&&configured.length&&!configured.includes(live))return false;
  const matches=new Set(addresses(item).filter(url=>defaults.has(url)));
  if(live)matches.add(live);
@@ -220,18 +261,7 @@ function consistentEndpoint(item,profile,live,defaults){
 }
 
 function settingsOf(cwd){
- const file=inside(cwd,'.gigacode/settings.json'),servers=new Map();
- // Неразобранный файл — не «секций нет»: без этого различия сверка выдавала бы «нет дубля»
- // там, где сравнивать было не с чем (симметрично файлу настроек клиента).
- // Отсутствующий файл — тот же случай: секции поставки являются вместе с копией, и их отсутствие
- // означает повреждённую копию, а не осознанный отказ от серверов поставки.
- if(!fs.existsSync(file))return {servers,readable:false,file};
- let data={};
- try{data=JSON.parse(fs.readFileSync(file,'utf8'));}catch{return {servers,readable:false,file};}
- for(const [name,config]of Object.entries(data.mcpServers||{})){
-  servers.set(name,{...clientSettings.endpoint(config),script:clientSettings.scriptOf(config)});
- }
- return {servers,readable:true,file};
+ return clientSettings.endpoints(inside(cwd,'.gigacode/settings.json'));
 }
 // Одна запись на имя: проектная секция, строка файла клиента и поднятый в сессии сервер с одним
 // именем — одно подключение. Уровень остаётся там, где имя объявлено впервые, а поднятие в сессии
@@ -248,6 +278,8 @@ function machinesOf(sections,clientServers,lifted){
   const known=put(name,'поднят в сессии',entry);
   known.inSession=entry.state==='ready';
   if(entry.state)known.state=entry.state;
+  // Проектную секцию сопоставляем только по её собственной точке доступа.
+  if(sections.has(name))continue;
   if(isUrl(entry.url)&&!known.urls.includes(entry.url.trim())){
    known.urls.push(entry.url.trim());
    if(!known.url){known.url=entry.url.trim();known.urlKey='httpUrl';}
@@ -282,21 +314,10 @@ function accessOf(entry){
  const urls=addresses(entry);
  return urls.length?'url:'+JSON.stringify([...new Set(urls)].sort()):'script:'+relativeScript(entry.script||'');
 }
-function readyDefault(project,reference){
- if(!reference||project?.state!=='ready')return false;
- if(project.url&&!sameAccess(project,reference))return false;
- return !project.script||relativeScript(project.script)===relativeScript(reference.script||'');
-}
 function preferCandidate(candidate,previous,boundServer){
  if(candidate.inSession!==previous.inSession)return candidate.inSession;
  return candidate.server===boundServer;
 }
-function relativeScript(file){
- const value=normalize(file);
- const at=value.lastIndexOf('.gigacode/mcp/');
- return at<0?value:value.slice(at);
-}
-function normalize(file){return String(file||'').replace(/\\/g,'/').replace(/^\.\//,'');}
 function pick(entry){return entry?{url:entry.url||null,urlKey:entry.urlKey||null,script:entry.script||null,state:entry.state||null}:{};}
 
 module.exports={survey,settingsOf,machinesOf,sameAccess,addresses};

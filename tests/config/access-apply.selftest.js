@@ -130,6 +130,8 @@ try {
     initClient({ one: { httpUrl: url } });
     for (const names of [{}, { [alias]: 'one' }]) {
       for (const output of ['● rk-jira: Unknown\n✗ one: Disconnected', '? rk-jira: Connected\n✗ one: Disconnected',
+        '⚠ rk-jira: Unknown\n✗ one: Disconnected', '❌ rk-jira: Unknown\n✗ one: Disconnected',
+        '✗ one: Disconnected\n• ● rk-jira: Unknown', '✗ rk-jira: Connected\n✗ one: Disconnected', '✗ rk-jira: Unknown\n✗ one: Disconnected',
         '✗ one: Disconnected\n  rk-jira Unknown', 'rk-jira [Unknown]\n✗ one: Disconnected',
         '✗ one: Disconnected\n  rk-jira: 503', '✗ one: Disconnected\n• rk-jira: Unknown', '✗ one: Disconnected\n  rk-jira: Unknown']) {
         reset(names);
@@ -159,6 +161,7 @@ try {
     write(project, JSON.stringify({ mcpServers: { 'rk-jira': { httpUrl: url }, 'rk-jira-delta': { httpUrl: delta } } }));
     const prior = [read(mine), read(project)];
     for (const [one, status] of [
+      [{ httpUrl: url }, 'Connected\n  transport: http\n  url: ' + delta],
       [{ httpUrl: url }, delta + ' (http) - Connected'],
       [{ httpUrl: url }, 'https://other.invalid (http) - Connected'],
       [{ env: { SIGMA_URL: url, DELTA_URL: delta } }, 'Connected']
@@ -188,9 +191,135 @@ try {
     assert.deepEqual([read(mine), read(project)], before);
     assert.equal(call('--select', 'two').bindingWritten, 'two');
   });
+  check('placeholder names are never bound or offered even on explicit selection', () => {
+    reset(); announced('tOdO-jira'); initClient({ 'tOdO-jira': { httpUrl: url } });
+    write('mcp.txt', '✗ rk-jira: Disconnected\n✓ tOdO-jira: Connected');
+    const before = [read(mine), read(project)];
+    assert.deepEqual(init().bindingsWritten, {});
+    for (const result of [call(), call('--select', 'tOdO-jira'), call('--list', 'mcp.txt')]) {
+      assert.equal(result.bindingWritten, null);
+      assert.deepEqual(result.choices, []);
+      assert.deepEqual(result.removedSections, []);
+      assert.deepEqual([read(mine), read(project)], before);
+    }
+    announced('tOdO-jira', 'one');
+    write('mcp.txt', read('mcp.txt') + '\n✓ one: Connected');
+    assert.equal(call().bindingWritten, 'one');
+  });
+  check('a repeated client row cannot redirect a project candidate to another address', () => {
+    reset(); announced();
+    const first = '✓ unrelated: Connected', second = '✓ unrelated: ' + url + ' (http) - Connected';
+    const before = [read(mine), read(project)];
+    for (const pair of [[first, second], [second, first]]) {
+      write('mcp.txt', ['✗ rk-jira: Disconnected', ...pair].join('\n'));
+      assert.equal(call().bindingWritten, null);
+      assert.deepEqual([read(mine), read(project)], before);
+    }
+  });
+  check('a second row cannot turn a project script into an HTTP replacement', () => {
+    reset(); announced();
+    write(project, JSON.stringify({ mcpServers: { 'rk-jira': { httpUrl: url },
+      'rk-email': { command: 'node', args: ['.gigacode/mcp/mcp-email/dist/index.js'] } } }));
+    const before = [read(mine), read(project)];
+    write('mcp.txt', '✗ rk-jira: Disconnected\n✓ rk-email: Connected\n✓ rk-email: ' + url + ' (http) - Connected');
+    assert.equal(call().bindingWritten, null);
+    assert.deepEqual([read(mine), read(project)], before);
+  });
+  check('init does not switch accounts when a repeated row conflicts with the first profile', () => {
+    reset(); initClient({ one: { httpUrl: url }, two: { httpUrl: url } });
+    const before = [read(mine), read(project)];
+    write('mcp.txt', '✗ rk-jira: Disconnected\n✓ one: Connected\n✓ one: https://other.invalid (http) - Connected\n✓ two: Connected');
+    assert.deepEqual(init().bindingsWritten, {});
+    assert.deepEqual([read(mine), read(project)], before);
+  });
+  check('conflicting addresses and approval outside the project stop changes before writing', () => {
+    announced('one'); initClient({ one: { httpUrl: url } });
+    const first = '✓ one: ' + url + ' (http) - Connected', second = '✓ one: https://other.invalid (http) - Connected';
+    for (const rows of [[first, second], [second, first], ['● one: Pending approval']]) {
+      reset();
+      write('mcp.txt', ['✗ rk-jira: Disconnected', ...rows].join('\n'));
+      const before = [read(mine), read(project)];
+      for (const result of [init(), call(), call('--list', 'mcp.txt')]) {
+        assert.equal(result.nextAction, 'check-client');
+        assert.equal(result.approvalNeeded, undefined);
+        assert.equal(result.backup, undefined);
+        assert.deepEqual(result.removedSections, []);
+      }
+      assert.deepEqual([read(mine), read(project)], before);
+    }
+  });
+  check('an ambiguous account does not make another account the automatic choice', () => {
+    reset(); announced('one', 'two');
+    const before = [read(mine), read(project)];
+    write('mcp.txt', ['✗ rk-jira: Disconnected', '✓ one: ' + url + ' (http) - Connected',
+      '✓ one: https://other.invalid (http) - Connected', '✓ two: Connected'].join('\n'));
+    assert.equal(call().nextAction, 'check-client');
+    announced('two');
+    assert.equal(call().nextAction, 'check-client');
+    initClient({ two: { httpUrl: url } });
+    for (const pair of [['• ● one: ' + url + ' (http) - Unknown', '✓ two: Connected'],
+      ['✓ two: Connected', '• ● one: ' + url + ' (http) - Unknown']]) {
+      write('mcp.txt', ['✗ rk-jira: Disconnected', ...pair].join('\n'));
+      assert.equal(call().nextAction, 'check-client');
+      assert.equal(init().nextAction, 'check-client');
+    }
+    for (const pair of [[url, 'https://other.invalid'], ['https://other.invalid', url]]) {
+      write('mcp.txt', ['✗ rk-jira: Disconnected', '✓ one: ' + pair.join(', ') + ' (http) - Connected', '✓ two: Connected'].join('\n'));
+      assert.equal(call().nextAction, 'check-client');
+      assert.equal(init().nextAction, 'check-client');
+    }
+    const part = '• ● one: Unknown\n  url: ' + url, rest = '✗ rk-jira: Disconnected\n✓ two: Connected';
+    for (const pair of [[part, rest], [rest, part]]) {
+      write('mcp.txt', pair.join('\n'));
+      assert.equal(call().nextAction, 'check-client');
+      assert.equal(init().nextAction, 'check-client');
+    }
+    assert.deepEqual([read(mine), read(project)], before);
+  });
+  check('an unrelated unknown server with the same script and a different URL does not block binding', () => {
+    reset();
+    const local = address => ({ command: 'node', args: ['bridge.js'], env: { JIRA_URL: address } });
+    write(project, JSON.stringify({ mcpServers: { 'rk-jira': local(url) } }));
+    write('fictional-profile/settings.json', JSON.stringify({ mcpServers: { one: local(url), two: local('https://other.invalid') } }));
+    const before = [read(mine), read(project)];
+    for (const script of ['other.js', 'bridge.js.bak']) {
+      write('mcp.txt', '✗ rk-jira: Disconnected\n✓ one: node ' + script + ' (stdio) - Connected\n● two: Unknown');
+      assert.equal(call().bindingWritten, null);
+      assert.deepEqual([read(mine), read(project)], before);
+    }
+    write('mcp.txt', '✗ rk-jira: Disconnected\n✓ one: ' + url + ' (http) - Connected');
+    assert.equal(call().bindingWritten, null);
+    assert.deepEqual([read(mine), read(project)], before);
+    write('mcp.txt', '✗ rk-jira: Disconnected\n✓ one: Connected\n● two: Unknown');
+    assert.equal(call().bindingWritten, 'one');
+  });
+  check('conflicting command paths prevent automatic choice of a second script-only account', () => {
+    reset();
+    const script = '.gigacode/mcp/mcp-email/dist/index.js', mail = { command: 'node', args: [script] };
+    write(project, JSON.stringify({ mcpServers: { 'rk-email': mail } }));
+    initClient({ two: mail });
+    write('mcp.txt', ['✗ rk-email: Disconnected', '✓ one: node ' + script + ' (stdio) - Connected',
+      '✓ one: node other.js (stdio) - Connected', '✓ two: Connected'].join('\n'));
+    const before = [read(mine), read(project)];
+    assert.equal(init().nextAction, 'check-client');
+    initClient({ one: mail, two: mail });
+    write('mcp.txt', '✓ rk-email: Connected\n✓ one: node other.js (stdio) - Connected\n✓ two: Connected');
+    assert.equal(init().nextAction, 'check-client');
+    const remote = '✓ one: https://other.invalid (http) - Connected';
+    for (const pair of [[remote, '✓ one: Connected'], ['✓ one: Connected', remote]]) {
+      write('mcp.txt', ['✗ rk-email: Disconnected', ...pair, '✓ two: Connected'].join('\n'));
+      assert.equal(init().nextAction, 'check-client');
+      assert.deepEqual([read(mine), read(project)], before);
+    }
+    initClient({ one: mail });
+    write('mcp.txt', '✗ rk-email: Disconnected\n✓ one: Connected\n  transport: http');
+    assert.deepEqual(init().bindingsWritten, {});
+    assert.deepEqual([read(mine), read(project)], before);
+  });
   check('conflicting states or an unknown replacement prevent changes in both modes', () => {
     announced('one'); initClient({ one: { httpUrl: url } });
     for (const output of ['✗ rk-jira: Disconnected\n✓ rk-jira: Connected', '✓ rk-jira: Connected\n✗ rk-jira: Disconnected',
+      '✓ rk-jira: https://other.invalid (http) - Connected\n✗ one: Disconnected',
       '● rk-jira (http) - Unknown\n✗ one: Disconnected',
       '● rk-jira - Unknown\n✗ one: Disconnected', '✗ rk-jira: Disconnected\n? rk-jira: Connected', '✗ rk-jira: Disconnected\n● one: Unknown']) {
       reset(); write('mcp.txt', output);
@@ -225,6 +354,13 @@ try {
     const status = snapshotStatus();
     assert.equal(status.services.find(row => row.service === alias).decision, 'проверить статус клиента');
     assert.deepEqual(status.displacedSections, []);
+  });
+  check('a snapshot does not recommend cleanup with a mismatched client transport', () => {
+    reset();
+    write('fictional-profile/settings.json', JSON.stringify({ mcpServers: { one: { httpUrl: url } } }));
+    write('mcp.txt', '✗ rk-jira: Disconnected\n✓ one: node other.js (stdio) - Connected');
+    assert.deepEqual(snapshotStatus().displacedSections, []);
+    assert.deepEqual(call('--list', 'mcp.txt').removedSections, []);
   });
   check('a snapshot keeps the working project server even with a matching personal profile', () => {
     announced('one');
@@ -486,6 +622,18 @@ try {
       reset();
       write('mcp.txt', `✗ rk-jira: Failed\n✓ alternative: ${url} (http) - Connected\n✓ calendar: Connected`);
       const before = [read(mine), read(project)];
+      const plain = read('mcp.txt');
+      write('mcp.txt', plain.replace('calendar: Connected', 'calendar: uvx mcp-atlassian (stdio) - Connected'));
+      assert.equal(call().nextAction, 'check-profile');
+      assert.deepEqual([read(mine), read(project)], before);
+      write('mcp.txt', plain.replace('✓ calendar: Connected', '• ● calendar: Unknown'));
+      assert.equal(call().nextAction, 'check-profile');
+      assert.deepEqual([read(mine), read(project)], before);
+      write('mcp.txt', plain.replace('✓ calendar: Connected', '• node bridge.js --token=MARKER: failed'));
+      const unknownLine = call('--reply');
+      assert.equal(unknownLine.nextAction, 'check-profile');
+      assert.ok(!JSON.stringify(unknownLine).includes('MARKER'));
+      write('mcp.txt', plain);
       const blocked = call('--reply');
       assert.equal(blocked.nextAction, 'check-profile');
       assert.deepEqual(blocked.diagnostic, { profileReadable: false, matchingServers: ['alternative'], unresolvedServers: ['calendar'] });

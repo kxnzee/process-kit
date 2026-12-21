@@ -13,6 +13,9 @@ function loadMaster(cwd){
  for(const alias of Object.keys(master.mcpServersAlias||{}))if(!alias.endsWith(ALIAS_SUFFIX))throw new Error(`${FILES.master}: ключ mcpServersAlias «${alias}» должен заканчиваться на ${ALIAS_SUFFIX}`);
  return master;
 }
+function isBindingName(server){
+ return typeof server==='string'&&!!server.trim()&&!/^TODO/i.test(server);
+}
 function loadConfig(cwd,levels=['master','team','my']){
  require('../entities/entities').levels(levels,'requires.config');
  const files=[],read=(file,optional=true)=>{if(!fs.existsSync(inside(cwd,file))){if(optional)return null;throw new Error('Нет '+file);}files.push(file);const data=JSON.parse(fs.readFileSync(inside(cwd,file),'utf8'));if(!object(data)||data.schemaVersion!==2)throw new Error(file+': нужен schemaVersion 2');return data;};
@@ -32,7 +35,7 @@ function loadConfig(cwd,levels=['master','team','my']){
  function scan(value,scope){if(!value||typeof value!=='object')return;for(const [key,item]of Object.entries(value)){if(/token|password|passwd|secret|api[-_]?key|authorization/i.test(key))throw new Error('Секреты не хранятся в '+scope);if(scope==='team'&&/^(localPath|checkoutPath|workdir|cwd)$/i.test(key))throw new Error('Локальные пути компьютера не хранятся в team');scan(item,scope);}}
  scan(team,'team');scan(my,'my');
  for(const [where,data]of [['team',team],['my',my]])for(const [service,server]of Object.entries(data?.mcpNames||{})){
-  if(typeof server!=='string'||!server.trim()||/^TODO/i.test(server))throw new Error(where+'.mcpNames.'+service+': нужно имя поднятого сервера');
+  if(!isBindingName(server))throw new Error(where+'.mcpNames.'+service+': нужно имя поднятого сервера');
   result.mcpNames[service]={server,level:where};
  }
  for(const [slot,key]of [['taskStore','project'],['codeStore','repository']])if(my?.defaults?.[slot]&&my.defaults[slot]!==team?.defaults?.[slot]&&!Object.hasOwn(my.defaults,key))delete result.defaults[key];
@@ -198,7 +201,7 @@ function resolveProcess(cwd,name,params={},overrides=params){
  visit(name,params,0);
  return {ready:missing.length===0,process:name,configFiles:[...configFiles],connections,paramOrigins,legacySettings:[...configFiles].filter(file=>/^config\/(master|team|my)\/processes\//.test(file)),readFiles:[...new Set(connections.map(item=>item.adapterFile))],missing,note:'Доступность MCP-инструментов проверяется отдельно в среде агента.'};
 }
-module.exports={FILES,loadMaster,loadConfig,selectedStore,selectedResource,querySpec,requireQueryRoles,instanceRef,requiredFields,adapterName,resolveService,isAlias,similarAliases,similarNames,resolveStore,resolveProcess};
+module.exports={FILES,loadMaster,loadConfig,isBindingName,selectedStore,selectedResource,querySpec,requireQueryRoles,instanceRef,requiredFields,adapterName,resolveService,isAlias,similarAliases,similarNames,resolveStore,resolveProcess};
 
 if(require.main===module){
  try{

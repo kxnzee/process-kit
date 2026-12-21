@@ -12,6 +12,7 @@ const clientCli=require('./client-cli');
 const clientSecrets=require('./client-secrets');
 const clientServers=require('./client-servers');
 const mcpList=require('./mcp-list');
+const {serverMap,scriptOf}=require('./client-settings');
 // Имя инструмента без параметров для tools/call probe (только read-операции).
 // Если сервер его не предоставляет — probe не падает, а отмечает как «tools/call не тестируется».
 const CALL_PROBE_NAME='bitbucket_get_me';
@@ -93,14 +94,14 @@ async function check(cwd,{probe:withProbe=false,listFile=null,secretFile=null,cl
   :clientCli.list(cwd,{cli,timeout:budget()});
  const listing=provided||(saved!==null?{file:listFile,...mcpList.parse(saved)}
   :live&&live.ok?{file:'живой ответ клиента',...mcpList.parse(live.output)}:null);
- const lifted=listing?mcpList.byName(listing):new Map();
+ const lifted=listing?mcpList.byName(listing,serverMap(project),external):new Map();
  const listOrigin=listing&&(listing.file==='живой ответ клиента'?'признак взят из живого ответа клиента и описывает момент запроса':
   'признак взят из сохранённого вывода "mcp list" и живую сессию не описывает');
  if(!listing&&live&&!live.ok)hints.push('Список серверов клиента не получен: '+(clientCli.REASONS[live.reason]||live.reason)+
   ' — поднятые подключения не проверены. Передайте сохранённый вывод (--list <файл>) или задайте вход интерфейса (--cli <файл>, переменная '+clientCli.ENV+').');
  for(const name of [...names].sort()){
   const config=project[name],args=config?.args;
-  const arg=Array.isArray(args)&&typeof args[0]==='string'?args[0].replace(/\\/g,'/'):null;
+  const arg=scriptOf(config);
   if(!config){
    if(external.has(name))servers.push({name,status:lifted.get(name)?.state==='ready'?'external':'unconfirmed'});
    else servers.push({name,status:'missing',reason:'configuration'});

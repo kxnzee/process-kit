@@ -39,6 +39,110 @@ try{
   assert.deepEqual(localized.servers.map(server=>server.state),['ready','failed','failed',null,'ready']);
  });
 
+ check('MCP list rejects contradictory markers and merges repeated endpoints after URL continuations',()=>{
+  for(const mark of ['✗','✘','×']){
+   for(const status of ['Connected','Ready','Pending approval','Подключён']){
+    assert.equal(mcpList.parse(mark+' rk-jira: '+status).servers[0].state,null);
+   }
+  }
+  assert.equal(mcpList.byName(mcpList.parse('● _jira: Pending approval'),new Map()).get('_jira').state,null);
+  const parse=lines=>mcpList.byName(mcpList.parse(lines.join('\n'))).get('one');
+  const first='✓ one: Connected\n  url: https://one.invalid/path';
+  const second='✓ one: Connected\n  url: https://two.invalid/path';
+  const unknown='● one: https://one.invalid/path (http) - Unknown';
+  for(const lines of [[first,second],[second,first],[first,second,first],[first,second,unknown],[unknown,first,second]]){
+   assert.equal(parse(lines).state,null);
+   assert.equal(parse(lines).url,null);
+  }
+  assert.equal(parse(['✓ one: Connected','  transport: http','  url: https://one.invalid/path']).url,'https://one.invalid/path');
+  const unclear=parse(['✓ one: Connected','  two Unknown','  url: https://two.invalid/path']);
+  assert.equal(unclear.url,null);
+  assert.equal(unclear.state,null);
+  for(const rows of [[first,second],[second,first],[first,second,first]]){
+   const merged=parse(['✓ one: Connected',...rows.map(row=>row.split('\n')[1])]);
+   assert.equal(merged.state,null);
+   assert.equal(merged.url,null);
+  }
+  assert.ok(mcpList.parse('✗ rk-jira: Disconnected\n  transport: Unknown').unknownNames.has('transport'));
+  for(const rows of [['✓ one: https://one.invalid https://two.invalid (http) - Connected'],
+    ['✓ one: node calendar.js (stdio) - Connected\n  url: https://one.invalid (http)'],
+    ['✓ one: Connected\n  transport: stdio\n  url: https://one.invalid'],
+    ['✓ one: node calendar.js (stdio) - Connected','✓ one: https://one.invalid (http) - Connected']]){
+   assert.equal(parse(rows).state,null);
+   assert.equal(parse([...rows].reverse()).state,null);
+  }
+  for(const suffix of [';tenant=b',',alt',')v2']){
+   assert.equal(parse([first,first+suffix]).state,null);
+   assert.equal(parse([first,'✓ one: https://one.invalid/path'+suffix+' (http) - Connected']).state,null);
+  }
+  assert.equal(parse(['✓ one: https://one.invalid/(stdio)/jira (http) - Connected']).state,'ready');
+  assert.equal(parse(['✓ one: Connected','• ● unrelated: Unknown','  url: https://other.invalid']).state,'ready');
+  assert.equal(parse(['✓ one: Connected','  url: https://one.invalid/path?x=1,https://two.invalid']).state,null);
+  assert.equal(parse(['✓ one: node "C:/My Tools/bridge.js" (stdio) - Connected']).script,'C:/My Tools/bridge.js');
+  assert.equal(parse(['✓ one: node "C:/My Tools/bridge.js" (stdio) - Connected',
+   '✓ one: node "C:/Other Tools/bridge.js" (stdio) - Connected']).state,null);
+  assert.equal(mcpList.byName(mcpList.parse('● личный: Pending approval'),new Map()).get('личный').state,null);
+  assert.ok(mcpList.parse('● -jira: Pending approval').unknownNames.has('-jira'));
+  const shell=parse(['✓ one: sh -c "node bridge.js --token=MARKER" (stdio) - Connected']);
+  assert.equal(shell.script,null);
+  assert.equal(shell.state,null);
+  assert.ok(mcpList.parse('• ● -jira: Pending approval').unknownNames.has('-jira'));
+  assert.ok(mcpList.parse('• ● Jira Personal: Pending approval').unknownNames.has('Jira Personal'));
+  assert.equal(parse(['✓ one: node bridge.js && node other.js (stdio) - Connected']).state,null);
+  assert.equal(parse(['✓ one: https://one.invalid (streamablehttp) - Connected','  transport: streamable-http']).state,'ready');
+  const unknownCommand=mcpList.parse('✓ one: Connected\n• ● two: sh -c "node bridge.js --token=MARKER" (stdio) - Unknown');
+  assert.deepEqual(unknownCommand.unknown,['строка 2']);
+  assert.ok(!JSON.stringify(unknownCommand).includes('MARKER'));
+  assert.equal(parse(['✓ one: node bridge.js --config settings.json (stdio) - Connected']).state,'ready');
+  const quoted='  url: "https://two.invalid"';
+  assert.equal(parse(['✓ one: Connected',quoted]).url,'https://two.invalid');
+  for(const rows of [[first,quoted],[quoted,first]]){
+   assert.equal(parse(['✓ one: Connected',...rows]).state,null);
+  }
+  for(const name of ['url','address','адрес']){
+   for(const prefix of ['✓ unrelated: Connected','• ● unrelated: Unknown']){
+    for(const value of ['Pending approval','https://other.invalid (http) - Pending approval']){
+     assert.ok(mcpList.parse(prefix+'\n  '+name+': '+value).unknownNames.has(name));
+    }
+   }
+  }
+  const continued=mcpList.parse('• ● one: Unknown\n  url: invalid\n  url: invalid\n  url: https://one.invalid');
+  assert.equal(continued.uncertain.length,1);
+  assert.equal(parse(['✓ one: node other.ts (stdio) - Connected']).state,null);
+  assert.equal(parse(['✓ one: Connected','● -one: Pending approval']).state,'ready');
+  assert.equal(parse(['✓ one: Connected','• ● one personal: Pending approval']).state,'ready');
+  for(const marker of ['●','• ●']){
+   assert.ok(mcpList.parse(marker+' rk-jira - Подключение: ожидается').unknownNames.has('rk-jira'));
+   assert.ok(mcpList.parse(marker+' @jira: Pending approval').unknownNames.has('@jira'));
+  }
+  assert.ok(!JSON.stringify(mcpList.parse('• node bridge.js --token=MARKER: failed')).includes('MARKER'));
+  assert.ok(mcpList.parse('● Jira Personal (http) - Pending approval').unknownNames.has('Jira Personal'));
+  const uvx=mcpList.parse('✓ one: uvx mcp-atlassian (stdio) - Connected');
+  assert.equal(mcpList.byName(uvx,new Map()).get('one').state,null);
+  assert.equal(mcpList.byName(uvx,new Map(),new Set(['one'])).get('one').state,'ready');
+  const args=mcpList.parse('• node bridge.js --token=MARKER: failed');
+  assert.ok(![...args.unknownNames].some(name=>name.includes('MARKER')));
+  assert.equal(parse([first,'  • URL: https://two.invalid']).state,null);
+  assert.ok(mcpList.parse('● rk-jira — Подключение: ожидается').unknownNames.has('rk-jira'));
+  const other=mcpList.parse('✓ one: npx mcp-remote https://one.invalid (stdio) - Connected');
+  assert.equal(mcpList.byName(other,new Map(),new Set(['one'])).get('one').state,'ready');
+  assert.equal(mcpList.byName(other,new Map()).get('one').state,null);
+  assert.equal(other.servers[0].url,null);
+  const fields=['  url: https://one.invalid (sse)','  transport: http'];
+  for(const pair of [fields,[...fields].reverse()])assert.equal(parse(['✓ one: Connected',...pair]).state,null);
+  const nested=parse(['✓ one: https://one.invalid/mcp,backup=https://user:MARKER@two.invalid (http) - Connected']);
+  assert.equal(nested.state,null);
+  assert.ok(!JSON.stringify([...nested.conflictingUrls]).includes('MARKER'));
+  assert.ok(mcpList.parse('● rk-jira Подключение: ожидается').unknownNames.has('rk-jira'));
+  const spaced='C:/My Tools/.gigacode/mcp/mcp-email/dist/index.js';
+  assert.equal(parse(['✓ one: node '+spaced+' (stdio) - Connected']).script,spaced);
+  assert.equal(parse([first,'• URL: https://two.invalid']).state,null);
+  const hidden=mcpList.parse('? one: https://a.invalid,https://user:MARKER@b.invalid');
+  assert.ok(!JSON.stringify(hidden).includes('MARKER'));
+  assert.equal(parse([first,first]).state,'ready');
+  assert.equal(parse(['✓ one: Connected',first]).url,'https://one.invalid/path');
+ });
+
  check('MCP-002: a section without an address is not equal to a local server with a script',()=>{
   sections({'rk-bitbucket':{args:['.gigacode/mcp/bitbucket-mcp/dist/index.js']},'rk-email':{args:['.gigacode/mcp/mcp-email/dist/index.js']},'rk-jira':{httpUrl:'https://api.example.invalid/jira/mcp'}});
   const result=survey(tmp,{clientFile:CLIENT});
@@ -174,6 +278,7 @@ try{
  });
 
  check('MCP-006: saved mcp list output adds session candidates and flags servers without a service name',()=>{
+  sections({'rk-jira':{httpUrl:'https://api.example.invalid/jira/mcp'}});
   write('mcp-list.txt',['✓ rk-jira: https://api.example.invalid/jira/mcp (http) - Connected','✓ rk-unknown: https://api.example.invalid/unknown/mcp (http) - Connected'].join('\n'));
   const result=survey(tmp,{listFile:'mcp-list.txt',clientFile:CLIENT});
   assert.equal(service(result,'jira-sigma-alias').inSession,true);
@@ -343,7 +448,7 @@ try{
   // Личный сервер описан чистым адресом и совпадает с засорённым адресом секции: сверка не сломана.
   assert.deepEqual(bitbucket.candidates.map(item=>item.server),['my-bitbucket']);
   assert.equal(bitbucket.decision,'автопривязка');
-  // Разбор вывода клиента чистит и адрес, и сохраняемую сырую строку с неразобранными.
+  // Разбор вывода клиента очищает адрес и не сохраняет исходную строку.
   const parsed=mcpList.parse(`✓ rk-jira: https://ou:${MARKER}@api.example.invalid/jira/mcp?token=${MARKER} (http) - Connected`);
   assert.equal(parsed.servers[0].url,'https://api.example.invalid/jira/mcp');
   assert.ok(!JSON.stringify(parsed).includes(MARKER),'сохранённая строка клиента содержит значение из адреса');

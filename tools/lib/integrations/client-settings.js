@@ -40,14 +40,20 @@ function scriptOf(config){
  const script=Array.isArray(config?.args)?config.args[0]:null;
  return typeof script==='string'?script.replace(/\\/g,'/'):null;
 }
+function serverMap(sections){
+ const servers=new Map();
+ for(const [name,config]of Object.entries(sections&&typeof sections==='object'?sections:{})){
+  servers.set(name,{...endpoint(config),script:scriptOf(config)});
+ }
+ return servers;
+}
 function endpoints(clientFile=file()){
  try{
   const data=JSON.parse(fs.readFileSync(clientFile,'utf8'));
-  const servers=new Map();
-  for(const [name,config]of Object.entries(data&&data.mcpServers&&typeof data.mcpServers==='object'?data.mcpServers:{})){
-   servers.set(name,{...endpoint(config),script:scriptOf(config)});
-  }
+  const object=value=>value&&typeof value==='object'&&!Array.isArray(value);
+  if(!object(data)||('mcpServers' in data&&!object(data.mcpServers)))return {file:clientFile,servers:new Map(),readable:false};
+  const servers=serverMap(data.mcpServers);
   return {file:clientFile,servers,readable:true};
  }catch{return {file:clientFile,servers:new Map(),readable:false};}
 }
-module.exports={file,endpoints,endpoint,scriptOf,urlsOf,safeUrl};
+module.exports={file,endpoints,serverMap,endpoint,scriptOf,urlsOf,safeUrl};

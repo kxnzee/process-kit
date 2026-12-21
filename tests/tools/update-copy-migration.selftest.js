@@ -799,9 +799,11 @@ try {
     const stashRefOf = oid => (stashList().find(line => line.split(' ')[1] === oid) || '').split(' ')[0];
     // Сокрытие и возврат теми же командами, что предписывает пункт 14 методики: своя запись ищется по
     // своему коммиту, а не снимается верхней из стека.
+    // Идентичные снимки за одну секунду должны различаться по номеру попытки.
+    let attempt = 0;
     const hideBlocks = message => {
       const before = stashRef();
-      git('stash', 'push', '-q', '-m', message, '--', SETTINGS_FILE);
+      git('stash', 'push', '-q', '-m', message + ' #' + (++attempt), '--', SETTINGS_FILE);
       const after = stashRef();
       return { before, after, created: after !== before };
     };

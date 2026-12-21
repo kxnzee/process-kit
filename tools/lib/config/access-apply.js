@@ -131,10 +131,11 @@ async function configure(cwd, { service, select, cli, init, listFile }, survey, 
     }
     const listing = { file: listFile || 'живой ответ клиента',
       ...mcpList.parse(live ? live.output : fs.readFileSync(path.resolve(cwd, listFile), 'utf8')) };
-    // Успешный пустой ответ допускает настройку по профилю до запуска серверов.
-    if (!listing.servers.length && (!init || listing.unknown.length)) return { ...result, server: null, nextAction: 'check-client',
+    const unrecognized = () => ({ ...result, server: null, nextAction: 'check-client',
       decision: 'проверить статус клиента', listReason: 'unrecognized-list',
-      summary: 'Не удалось распознать список серверов. Настройки остались прежними.' };
+      summary: 'Не удалось распознать список серверов. Настройки остались прежними.' });
+    // Успешный пустой ответ допускает настройку по профилю до запуска серверов.
+    if (!listing.servers.length && (!init || listing.unknown.length)) return unrecognized();
     const inspect = () => survey(cwd, { liveList: live ? listing : null, savedList: live ? null : listing,
       service, profile, init }, 'my');
     const inventory = inspect();
@@ -142,6 +143,7 @@ async function configure(cwd, { service, select, cli, init, listFile }, survey, 
     if (init) {
       require('./access-edits').remember(cwd, ...inventory.services);
       if (!inventory.clientSettings.readable) return { ...result, nextAction: 'check-profile', clientSettings: inventory.clientSettings };
+      if (inventory.services.some(item => item.decision === 'проверить статус клиента')) return unrecognized();
       const automatic = inventory.services.filter(item => item.decision === 'автопривязка');
       const bindings = Object.fromEntries(automatic.map(item => [item.service, item.target]));
       saveBindings(bindings);
@@ -182,11 +184,14 @@ async function configure(cwd, { service, select, cli, init, listFile }, survey, 
           matchingServers: item.choices, unresolvedServers: item.unresolvedServers },
         clientSettings: inventory.clientSettings, summary: 'Недостаточно данных, чтобы однозначно определить подключение.' };
     }
-    if (item.decision === 'ожидает подтверждения') {
-      return { ...result, nextAction: 'request-approval', approvalNeeded: true, diagnostic: { server: item.server, serverState: 'pending-approval' },
-        summary: `GigaCode ожидает подтверждения подключения к ${system}.` };
+    function requestApproval() {
+      return { ...result, decision: 'ожидает подтверждения', nextAction: 'request-approval', approvalNeeded: true,
+        diagnostic: { server: result.configuredServer, serverState: 'pending-approval' },
+        summary: `GigaCode ожидает подтверждения подключения к ${system}.` +
+          (result.backup ? ` Резервная копия удалённой секции — ${result.backup}.` : '') };
     }
-    if (item.decision === 'проверить статус клиента') return { ...result, nextAction: 'check-client' };
+    if (item.decision === 'ожидает подтверждения' && !item.replacedDelivery) return requestApproval();
+    if (item.decision === 'проверить статус клиента') return unrecognized();
     if (item.decision === 'проверить подключение' || (!item.declared && !item.inSession && !item.choices.length)) {
       const local = await require('../integrations/local-mcp-check').check(cwd, { listing, cli });
       const entry = local.servers.find(row => row.name === item.server);
@@ -220,35 +225,44 @@ async function configure(cwd, { service, select, cli, init, listFile }, survey, 
         ...result, awaitingUserChoice: true };
     }
     result.nextAction = 'finish-setup';
-    if (item.approval !== 'unreadable' || item.inSession) {
-      result.approvalNeeded = !item.inSession && ['no-record', 'rejected'].includes(item.approval);
-    }
     const target = choosing ? select : item.target;
-    if (target) {
-      const selectedLabel = choosing && choicePrompt(cwd, item, system).choiceOptions?.find(option => option.server === target)?.label;
-      saveBindings({ [service]: target }, item.defaultServer);
-      result.configuredServer = target;
-      result.server = item.candidates.some(candidate => candidate.server === target && candidate.inSession) ? target : null;
+    const selectedLabel = choosing && choicePrompt(cwd, item, system).choiceOptions?.find(option => option.server === target)?.label;
+    if (target) saveBindings({ [service]: target }, item.defaultServer);
+    let effective = item;
+    if (target || item.replacedDelivery) {
+      unchanged();
+      effective = inspect().services.find(row => row.service === service);
+      if (effective?.server !== (target || item.server)) throw new SetupError('settings-changed', 'Привязка не сохранилась.');
+      result.configuredServer = effective.server;
+      result.server = effective.inSession ? effective.server : null;
+      result.approval = effective.approval;
       result.choices = [];
-      if (target === item.defaultServer) {
-        result.decision = 'выбран сервер поставки';
-        result.summary = `Для ${system} выбрано проектное подключение.`;
-        return result;
-      }
+    }
+    if (effective.decision === 'ожидает подтверждения') {
+      // До запроса согласия оставляем в проекте только нужные секции.
+      if (effective.replacedDelivery) removeSections([effective.replacedDelivery.section]);
+      return requestApproval();
+    }
+    if (effective.approval !== 'unreadable' || effective.inSession) {
+      result.approvalNeeded = !effective.inSession && ['no-record', 'rejected'].includes(effective.approval);
+    }
+    if (target && target === item.defaultServer) {
+      result.decision = 'выбран сервер поставки';
+      result.summary = `Для ${system} выбрано проектное подключение.`;
+      return result;
+    }
+    if (target) {
       result.decision = 'привязка сохранена';
       result.summary = selectedLabel ? `Подключение к ${system} настроено. Выбрано «${selectedLabel}».` :
         `Подключение к ${system} настроено.`;
-    }
-    if (!target && !item.replacedDelivery) {
+    } else {
       result.summary = item.inSession ? `Подключение к ${system} уже настроено.`
         : item.binding ? `Привязка к ${system} сохранена. Запуск сервера пока не подтверждён.`
         : `Для ${system} остаётся сервер поставки. Запуск пока не подтверждён.`;
-      return result;
+      if (!item.replacedDelivery) return result;
     }
-    unchanged();
-    const effective = inspect().services.find(row => row.service === service);
     const section = effective.replacedDelivery?.section;
-    if (!section || effective.server !== result.configuredServer) {
+    if (!section) {
       if (!effective.inSession) result.summary += ' Запуск выбранного сервера пока не подтверждён.';
       return result;
     }

@@ -22,6 +22,7 @@ function survey(cwd,{listFile=null,liveList=null,service:scope=null,plan:process
  const listing=liveList||savedList||(listFile?{file:listFile,...mcpList.parse(fs.readFileSync(path.resolve(cwd,listFile),'utf8'))}:null);
  const hasClient=!!listing;
  const lifted=mcpList.byName(listing||{servers:[]});
+ const unknownState=name=>listing?.unknownNames?.has(name)||lifted.get(name)?.state===null;
  // Имена и точки доступа личных серверов лежат в файле настроек клиента. Если он недоступен и
  // живого снимка нет, сравнивать не с чем: сопоставление пропускается открыто, а не молча как
  // «дублей нет».
@@ -78,8 +79,9 @@ function survey(cwd,{listFile=null,liveList=null,service:scope=null,plan:process
   const inSession=state==='ready';
   const approval=client.approvalOf(server,settings.servers.has(server));
   const usable=init||savedList||!ready.length?declared:ready;
-  // При повторной очистке сохранённая привязка сама по себе не подтверждает запуск.
-  const canReplaceDefault=item=>item.inSession||project?.state!=='ready';
+  // Для удаления работающей проектной секции нужен живой ответ о запуске замены.
+  const canReplaceDefault=item=>project?.state!=='ready'||(liveList&&item.inSession);
+  const unknownProject=own&&unknownState(fallback);
   const boundCandidate=bound&&usable.find(item=>item.server===bound.server&&canReplaceDefault(item));
   let decision='нет дубля';
   if(!matched)decision='сопоставление пропущено';
@@ -87,16 +89,20 @@ function survey(cwd,{listFile=null,liveList=null,service:scope=null,plan:process
   else if(init&&bound)decision=bindingKnown?'привязка сохранена':'привязка ведёт на неизвестное имя';
   else if(init&&usable.length>1)decision='вопрос человеку';
   else if(init&&usable.length===1)decision=canReplaceDefault(usable[0])?'автопривязка':'оставить сервер поставки';
-  else if(liveList&&inSession)decision=bound?'привязка сохранена':'оставить сервер поставки';
-  else if(liveList&&lifted.has(server)&&!state)decision='проверить статус клиента';
+  // Диагностическая сверка сохраняет вопрос о нескольких совпадениях, но не предлагает автозамену рабочего сервера.
+  else if(inSession&&(!listFile||bound||usable.length===1))decision=bound?'привязка сохранена':'оставить сервер поставки';
+  else if((scope===service||listFile)&&unknownState(server))decision='проверить статус клиента';
   else if(liveList&&state==='pending-approval'&&!ready.length)decision='ожидает подтверждения';
   else if(bound&&bindingKnown&&(!liveList||!ready.length))decision='привязка сохранена';
+  else if((scope===service||listFile)&&usable.some(item=>unknownState(item.server)))decision='проверить статус клиента';
   else if(bound&&usable.length)decision='перепривязка: подтвердить замену';
   else if(usable.length===1)decision='автопривязка';
   else if(usable.length>1)decision='вопрос человеку';
   else if(liveList&&(scope===service||bound||lifted.has(server)))decision='проверить подключение';
   else if(bound)decision='привязка ведёт на неизвестное имя';
   else if(unique.length)decision='кандидат не объявлен в настройках';
+  const replacement=decision==='автопривязка'?usable[0]:boundCandidate;
+  if(init&&replacement&&(unknownProject||unknownState(replacement.server)))decision='проверить статус клиента';
   // Неизвестный адрес может скрывать второй вариант при недоступном профиле.
   const unresolvedServers=personal&&!client.readable&&reference&&['проверить подключение','автопривязка'].includes(decision)
    ?unresolved.filter(item=>!ready.some(candidate=>candidate.server===item.server)).map(item=>item.server):[];
@@ -106,7 +112,7 @@ function survey(cwd,{listFile=null,liveList=null,service:scope=null,plan:process
   if(unresolvedServers.length)decision='недостаточно данных для сопоставления';
   const choices=personal?usable.map(item=>item.server):[];
   const target=decision==='автопривязка'||(decision==='перепривязка: подтвердить замену'&&choices.length===1)?choices[0]:null;
-  const keeper=personal&&matched&&(boundCandidate?.server||(decision==='автопривязка'?target:null));
+  const keeper=personal&&matched&&!unknownProject&&decision!=='проверить статус клиента'&&(boundCandidate?.server||(decision==='автопривязка'?target:null));
   services.push({
    service,
    displayName:entry.displayName||service,

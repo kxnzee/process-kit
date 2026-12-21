@@ -126,6 +126,24 @@ try {
     assert.equal(init().nextAction, 'check-client');
     assert.deepEqual([read(mine), read(project)], prior);
   });
+  check('init does not replace or clean up a project server with unknown status', () => {
+    initClient({ one: { httpUrl: url } });
+    for (const names of [{}, { [alias]: 'one' }]) {
+      for (const output of ['● rk-jira: Unknown\n✗ one: Disconnected', '? rk-jira: Connected\n✗ one: Disconnected',
+        '✗ one: Disconnected\n  rk-jira Unknown', 'rk-jira [Unknown]\n✗ one: Disconnected',
+        '✗ one: Disconnected\n  rk-jira: 503', '✗ one: Disconnected\n• rk-jira: Unknown', '✗ one: Disconnected\n  rk-jira: Unknown']) {
+        reset(names);
+        write('mcp.txt', output);
+        const before = [read(mine), read(project)];
+        const result = init();
+        assert.equal(result.nextAction, 'check-client');
+        assert.deepEqual(result.bindingsWritten, {});
+        assert.deepEqual(result.removedSections, []);
+        assert.equal(result.backup, undefined);
+        assert.deepEqual([read(mine), read(project)], before);
+      }
+    }
+  });
   check('init leaves ambiguous and previously selected connections unchanged', () => {
     initClient({ one: { httpUrl: url }, two: { httpUrl: url } });
     for (const [names, ready] of [[{}, ['one', 'two']], [{}, ['one']], [{}, []], [{ [alias]: 'three' }, ['one']]]) {
@@ -170,12 +188,87 @@ try {
     assert.deepEqual([read(mine), read(project)], before);
     assert.equal(call('--select', 'two').bindingWritten, 'two');
   });
-  check('a declared replacement can be saved before startup and approval without claiming a live connection', () => {
+  check('conflicting states or an unknown replacement prevent changes in both modes', () => {
+    announced('one'); initClient({ one: { httpUrl: url } });
+    for (const output of ['✗ rk-jira: Disconnected\n✓ rk-jira: Connected', '✓ rk-jira: Connected\n✗ rk-jira: Disconnected',
+      '● rk-jira (http) - Unknown\n✗ one: Disconnected',
+      '● rk-jira - Unknown\n✗ one: Disconnected', '✗ rk-jira: Disconnected\n? rk-jira: Connected', '✗ rk-jira: Disconnected\n● one: Unknown']) {
+      reset(); write('mcp.txt', output);
+      const before = [read(mine), read(project)];
+      assert.equal(init().nextAction, 'check-client');
+      assert.equal(call('--list', 'mcp.txt').nextAction, 'check-client');
+      assert.deepEqual([read(mine), read(project)], before);
+    }
+  });
+  check('unrecognized choices are checked before asking the user', () => {
+    reset(); announced('one', 'two');
+    write('mcp.txt', '✗ rk-jira: Disconnected\n● one: Unknown\n✗ two: Disconnected');
+    const before = [read(mine), read(project)];
+    for (const result of [call(), call('--select', 'one')]) {
+      assert.equal(result.nextAction, 'check-client');
+      assert.deepEqual(result.choices, []);
+    }
+    assert.deepEqual([read(mine), read(project)], before);
+  });
+  check('a tool count in the details does not override the status of a server named tools', () => {
+    reset({ [alias]: 'tools' }); announced('tools');
+    write('mcp.txt', '✓ tools: Connected\n✓ other: Connected\n  tools: 12');
+    assert.equal(call('--list', 'mcp.txt').server, 'tools');
+  });
+  function snapshotStatus() {
+    return JSON.parse(execFileSync(process.execPath, [path.join(source, 'tools/kit.js'),
+      'access', 'status', '--list', 'mcp.txt', '--json'], { cwd: tmp, env, encoding: 'utf8' }));
+  }
+  check('a snapshot does not recommend cleanup with an unknown replacement', () => {
+    reset(); announced('one');
+    write('mcp.txt', '✗ rk-jira: Disconnected\n● one: Unknown');
+    const status = snapshotStatus();
+    assert.equal(status.services.find(row => row.service === alias).decision, 'проверить статус клиента');
+    assert.deepEqual(status.displacedSections, []);
+  });
+  check('a snapshot keeps the working project server even with a matching personal profile', () => {
+    announced('one');
+    for (const ready of [['rk-jira'], ['rk-jira', 'one']]) {
+      reset(); list(...ready);
+      const before = [read(mine), read(project)];
+      const status = snapshotStatus();
+      assert.equal(status.services.find(row => row.service === alias).decision, 'оставить сервер поставки');
+      assert.deepEqual(status.displacedSections, []);
+      const result = call('--list', 'mcp.txt');
+      assert.equal(result.listSource, 'snapshot');
+      assert.equal(result.configuredServer, 'rk-jira');
+      assert.equal(result.bindingWritten, null);
+      assert.deepEqual(result.removedSections, []);
+      assert.deepEqual([read(mine), read(project)], before);
+    }
+  });
+  check('a snapshot alone cannot retire a working default after a previous binding', () => {
+    reset({ [alias]: 'one' }); announced('one'); list('rk-jira', 'one');
+    const before = [read(mine), read(project)];
+    assert.deepEqual(call('--list', 'mcp.txt').removedSections, []);
+    assert.deepEqual([read(mine), read(project)], before);
+    assert.deepEqual(call().removedSections, ['rk-jira']);
+  });
+  check('a new personal binding reports its own approval on the first call and on retry', () => {
+    reset(); announced('one'); list('one');
+    write('approvals.json', JSON.stringify({ [projectKey(tmp)]: {} }));
+    const first = call();
+    assert.equal(first.bindingWritten, 'one');
+    assert.deepEqual(first.removedSections, ['rk-jira']);
+    const again = call();
+    assert.equal(again.bindingWritten, null);
+    for (const result of [first, again]) {
+      assert.equal(result.server, 'one');
+      assert.equal(result.approval, 'not-gated');
+      assert.equal(result.approvalNeeded, false);
+    }
+  });
+  check('a declared personal replacement needs no approval but does not imply a live connection', () => {
     reset(); announced('one'); list();
     write('approvals.json', JSON.stringify({ [projectKey(tmp)]: {} }));
     const result = call();
-    assert.equal(result.approval, 'no-record');
-    assert.equal(result.approvalNeeded, true);
+    assert.equal(result.approval, 'not-gated');
+    assert.equal(result.approvalNeeded, false);
     assert.equal(result.bindingWritten, 'one');
     assert.equal(result.server, null);
     assert.equal(result.evidence, 'client');
@@ -209,6 +302,7 @@ try {
   });
   check('service returns to the live project default only after selection', () => {
     const other = { 'jira-delta-alias': 'other' };
+    write('approvals.json', JSON.stringify({ [projectKey(tmp)]: {} }));
     reset({ [alias]: 'one', ...other }); announced('one');
     write('mcp.txt', '✓ rk-jira: Connected');
     const before = [read(mine), read(project)];
@@ -227,6 +321,8 @@ try {
     assert.equal(chosen.nextAction, 'finish-setup');
     assert.equal(chosen.server, 'rk-jira');
     assert.equal(chosen.configuredServer, 'rk-jira');
+    assert.equal(chosen.approval, 'no-record');
+    assert.equal(chosen.approvalNeeded, false);
     assert.equal(chosen.bindingWritten, null);
     assert.equal(chosen.bindingFile, mine);
     assert.deepEqual(chosen.removedSections, []);
@@ -234,6 +330,11 @@ try {
     assert.deepEqual(JSON.parse(read(mine)), { ...JSON.parse(before[0]), mcpNames: other });
     assert.equal(call().server, 'rk-jira');
     assert.equal(read(project), before[1]);
+  });
+  check('a URL continuation is not the status of a server named url', () => {
+    reset({ [alias]: 'url' }); announced('url');
+    write('mcp.txt', '✓ rk-jira: Connected\n  url: ' + url);
+    assert.deepEqual(call().choices, ['rk-jira']);
   });
   check('returning to the project never redirects to a different team binding', () => {
     reset(); announced('one');
@@ -288,6 +389,23 @@ try {
     assert.deepEqual(result.choices, []);
     assert.deepEqual([read(mine), read(project)], before);
   });
+  check('live approval for a newly selected project server takes precedence over an old record', () => {
+    reset();
+    write(project, JSON.stringify({ ...settings, mcpServers: { ...settings.mcpServers, second: { httpUrl: url } } }));
+    write('mcp.txt', '✗ rk-jira: Disconnected\n● second: Pending approval');
+    write('approvals.json', JSON.stringify({ [projectKey(tmp)]: { second: { status: 'approved' } } }));
+    for (const expected of ['second', null]) {
+      const result = call();
+      assert.equal(result.bindingWritten, expected);
+      assert.equal(result.approval, 'recorded');
+      assert.equal(result.approvalNeeded, true);
+      assert.equal(result.nextAction, 'request-approval');
+      assert.equal(result.diagnostic.server, 'second');
+      assert.deepEqual(result.removedSections, expected ? ['rk-jira'] : []);
+      if (expected) assert.deepEqual(JSON.parse(read(result.backup)).mcpServers, { 'rk-jira': settings.mcpServers['rk-jira'] });
+      else assert.equal(result.backup, undefined);
+    }
+  });
   announced('one', 'two', 'three');
   check('only live choices are offered and a formerly ready choice cannot be applied', () => {
     reset(); list('one', 'two');
@@ -339,6 +457,7 @@ try {
     write('mcp.txt', `✓ calendar: node calendar.js (stdio) - Connected\n● rk-jira: ${url} (http) - Pending approval`);
     const result = call();
     assert.equal(result.nextAction, 'request-approval');
+    assert.equal(result.approvalNeeded, true);
     assert.equal(result.server, null);
     assert.deepEqual(result.choices, []);
     assert.deepEqual([read(mine), read(project)], before);

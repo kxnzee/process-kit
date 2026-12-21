@@ -10,7 +10,7 @@ const ANSI=/\u001b\[[0-9;]*m/g;
 // проходит ту же очистку от userinfo и запроса (см. integrations/client-settings.js).
 const {safeUrl}=require('./client-settings');
 function parse(text){
- const servers=[],unknown=[];
+ const servers=[],unknown=[],unknownNames=new Set(),states=new Map();
  let current=null;
  for(const raw of String(text||'').split(/\r?\n/)){
   const line=raw.replace(ANSI,'').trimEnd();
@@ -20,6 +20,13 @@ function parse(text){
    // Only an explicit URL continuation belongs to the preceding server. A new
    // or unknown status row must never donate its endpoint to another name.
    const address=line.match(/^\s+(?:(?:url|address|адрес)\s*:\s*)?(https?:\/\/[^\s,;)]+)\s*$/i);
+   // Строка с незнакомым маркером может стать пояснением предыдущего сервера.
+   // Сохраняем имя для сверки, не присваивая ему адрес или состояние.
+   const count=current&&/^\s{2,}tools:\s*\d+\s*$/i.test(line);
+   if(!address&&!count){
+    const named=line.match(/^\s*(?:[^\p{L}\p{N}\s]+\s*)?([A-Za-z0-9][A-Za-z0-9._-]*)/u);
+    if(named)unknownNames.add(named[1]);
+   }
    if(current&&address&&!current.url)current.url=safeUrl(address[1]);
    else if(current&&/^(?:\s{2,}[\wа-яё]|[-•]\s+)/iu.test(line))current.detail=(current.detail||'')+scrub(line).trim()+' ';
    else {current=null;unknown.push(scrub(line).trim());}
@@ -30,10 +37,13 @@ function parse(text){
   const transport=rest.match(/\(([a-z-]+)\)/i);
   const status=rest.split(/\s-\s/).pop();
   const state=/^[✗✘×]$/.test(mark)?'failed':mark==='●'&&!/pending approval/i.test(status)?null:stateOf(status);
+  // При противоречивых статусах выбор первой строки зависел бы от порядка вывода.
+  if(!state||(states.has(name)&&states.get(name)!==state))unknownNames.add(name);
+  states.set(name,state);
   current={name,url:url?safeUrl(url[0]):null,script:scriptOf(rest),transport:transport?transport[1]:null,state,line:scrub(line).trim()};
   servers.push(current);
  }
- return {servers,unknown};
+ return {servers,unknown,unknownNames};
 }
 // Сохраняемые строки вывода клиента (сырая строка, подробности, неразобранное) тоже чистятся:
 // значение, записанное прямо в адрес, не должно вернуться в отчёт через них.
@@ -54,7 +64,10 @@ function stateOf(text){
 }
 function byName(result){
  const map=new Map();
- for(const server of result.servers)if(!map.has(server.name))map.set(server.name,server);
+ for(const server of result.servers){
+  if(map.has(server.name))continue;
+  map.set(server.name,result.unknownNames?.has(server.name)?{...server,state:null}:server);
+ }
  return map;
 }
 module.exports={parse,byName};

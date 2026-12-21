@@ -4,10 +4,11 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { execFileSync, spawnSync } = require('node:child_process');
+const { isDeepStrictEqual } = require('node:util');
 const { root } = require('../core/paths');
 const { inside } = require('../core/safe-path');
 const { hash } = require('../runtime/run-storage');
-const { SETTINGS_FILE, parseSettings } = require('../config/gigacode-settings');
+const { SETTINGS_FILE, LOCAL_BLOCKS, parseSettings, hasClientPermissions, clientOwnedOnly, clientBlocksShapeProblem } = require('../config/gigacode-settings');
 const { parseFrontmatter } = require('../core/markdown');
 const { validReceipt } = require('../entities/process-release');
 // Круг перепроверки делят по владению определением — тем же правилом, которым пользуется остальной набор.
@@ -210,9 +211,11 @@ function requiresOf(text, key) {
 function textAt(cwd, git, commit, file) {
   let byCall = textCache.get(git);
   if (!byCall) textCache.set(git, byCall = new Map());
-  const key = `${commit}\u0000${file}`;
-  if (byCall.has(key)) return byCall.get(key);
+  // Ключом служит снимок содержимого, а не имя коммита: один и тот же блоб читается несколько раз,
+  // пока один и тот же коммит называют то ссылкой, то SHA.
   const oid = treeOf(git, commit).get(file);
+  const key = `${oid || 'missing'}\u0000${file}`;
+  if (byCall.has(key)) return byCall.get(key);
   let text = '';
   if (oid) { try { text = execFileSync('git', ['cat-file', 'blob', oid], { cwd, env: GIT_READ_ONLY, stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 64 * 1024 * 1024 }).toString(); } catch { text = ''; } }
   byCall.set(key, text);
@@ -376,6 +379,8 @@ function openRuns(cwd) {
 // отдельную подпись `title`. Русская строка не может быть ключом: её правка молча ломает потребителей.
 const STEPS = {
   save: 'save-local-changes',
+  hideSettings: 'hide-client-settings',
+  restoreSettings: 'return-client-settings',
   config: 'config-keys',
   accesses: 'access-values',
   protection: 'git-protection',
@@ -385,8 +390,12 @@ const STEPS = {
   runs: 'finish-open-runs',
   ready: 'copy-readiness-check',
 };
+// Человеческая форма одна на весь набор: «блоки клиента» — они же `permissions` и `mcpServers`
+// в конфигурационном файле подключений; первое название раскрывает методика обновления (§14).
 const STEP_TITLES = {
   [STEPS.save]: 'сохранить личные правки',
+  [STEPS.hideSettings]: 'спрятать блоки клиента на время слияния',
+  [STEPS.restoreSettings]: 'вернуть блоки клиента после слияния',
   [STEPS.config]: 'сверить настройки копии',
   [STEPS.accesses]: 'значения доступов',
   [STEPS.protection]: 'заново установить защиту коммита и отправки',
@@ -398,14 +407,158 @@ const STEP_TITLES = {
 };
 // Фаза — часть контракта: положение шага в массиве не несут смысла, а порядок внутри фазы лишь
 // подсказывает удобную последовательность. Потребитель выбирает шаги по фазе и идентификатору.
-const PHASES = { beforeMerge: 'before-merge', afterMerge: 'after-merge' };
-const BEFORE_MERGE = new Set([STEPS.save, STEPS.runs]);
-function installStep(step, actor, reason) {
-  return { step, title: STEP_TITLES[step], actor, phase: BEFORE_MERGE.has(step) ? PHASES.beforeMerge : PHASES.afterMerge, reason };
+// `now` — шаг, который не привязан к слиянию и выполняется сразу: так приходит долг возврата блоков
+// клиента, когда слияния в плане нет или оно этот файл не меняет. Без отдельного времени такой шаг
+// читался бы как «после слияния», то есть никогда.
+const PHASES = { beforeMerge: 'before-merge', afterMerge: 'after-merge', now: 'now' };
+const BEFORE_MERGE = new Set([STEPS.save, STEPS.hideSettings, STEPS.runs]);
+// Долг возврата переживает слияние, поэтому у шага две человеческие формы: обычная — когда прятать
+// и возвращать заставляет это слияние, и «сейчас» — когда ждать нечего.
+const RESTORE_NOW_TITLE = 'вернуть блоки клиента сейчас';
+function installStep(step, actor, reason, at) {
+  return { step, title: (at && at.title) || STEP_TITLES[step], actor, phase: (at && at.phase) || (BEFORE_MERGE.has(step) ? PHASES.beforeMerge : PHASES.afterMerge), reason };
 }
 function localDigest(cwd, file) {
   const full = inside(cwd, file);
   return fs.existsSync(full) ? hash(fs.readFileSync(full)) : null;
+}
+// Правка блоков клиента (`permissions`, `mcpServers`) в конфигурационном файле подключений — не
+// «несохранённые правки»: блоки ведёт клиент, они не переносятся между уровнями, а локальные
+// разрешения к тому же отклоняет коммит. Требовать такого сохранения от человека — значит требовать
+// невозможного. У файла пять исходов, и два из них ведёт агент: их прячут на время слияния и возвращают
+// после. `client` — изменены только блоки клиента; `unsaveable` — изменено и вне блоков, но в файле
+// есть локальные разрешения, а коммит отклоняет подготовленный файл по одному их наличию, поэтому
+// сохранить такую правку человеку нечем; `unshapeable` — файл перестал быть обычным файлом
+// унаследованной формы (стал ссылкой или разошёлся режим исполнителя): его нельзя ни спрятать, ни
+// сохранить, пока человек не вернёт ему обычную форму; `untracked` — этого пути нет в дереве ветки
+// (копия перешла на свой файл), прятать и сохранять такую правку нечем, она остаётся на месте;
+// `blocking` — обычная сохраняемая правка либо файл нельзя прочесть.
+function settingsEditState(cwd, git, headCommit) {
+  let stat = null, current = null;
+  try { stat = fs.lstatSync(inside(cwd, SETTINGS_FILE), { throwIfNoEntry: false }); } catch { stat = null; }
+  try { current = fs.readFileSync(inside(cwd, SETTINGS_FILE), 'utf8'); } catch { current = null; }
+  // Символическая ссылка на чужой путь и разошедшийся режим исполнителя льготой не считаются.
+  const listed = headCommit ? git('ls-tree', headCommit, '--', SETTINGS_FILE) : null;
+  // Три состояния ответа git (`release-tags.js:14-16`): вывод, пустой вывод и отказ. Пустой вывод —
+  // это «путь не отслеживается», а не «данных нет»; отказ — «данных нет», и вердикта о форме файла
+  // здесь нет: он уходит в обычный исход сохраняемой правки.
+  if (listed === null) return 'blocking';
+  if (listed === '') return 'untracked';
+  // Форма проверяется целиком: отказ прочитать путь или сам файл — не вердикт о форме. Такую правку
+  // план блокирует до сверки, а не просит «вернуть обычную форму» у файла, о котором ничего не известно.
+  const shape = clientBlocksShapeProblem({ treeMode: listed.split(' ')[0], stat, cwd, file: SETTINGS_FILE });
+  if (shape === 'unreadable') return 'blocking';
+  if (shape) return 'unshapeable';
+  if (clientOwnedOnly(textAt(cwd, git, headCommit, SETTINGS_FILE), current)) return 'client';
+  return hasClientPermissions(parseSettings(current)) ? 'unsaveable' : 'blocking';
+}
+// Единственный разбор рабочего дерева перед слиянием. HEAD читается по тому же SHA, что и остальной
+// план, иначе одно и то же дерево попадает в кэш дважды под разными именами. Пути блокирующих правок
+// наружу не отдаются: потребителю нужно их число, а имя правки `-z` искажает на переименованиях.
+function unsavedChanges(cwd, git, headCommit) {
+  const raw = git('status', '--porcelain', '-z');
+  if (raw === null) return null;
+  const settings = { client: false, unsaveable: false, unshapeable: false, untracked: false, staged: false, blocking: false };
+  let blockingCount = 0;
+  const entries = raw.split('\0');
+  for (let index = 0; index < entries.length; index += 1) {
+    const entry = entries[index];
+    if (!entry) continue;
+    const codes = entry.slice(0, 2), file = entry.slice(3);
+    // У переименования и копирования старый путь идёт следующим полем — без префикса статусов.
+    if (codes[0] === 'R' || codes[0] === 'C') index += 1;
+    if (file !== SETTINGS_FILE) { blockingCount += 1; continue; }
+    // Первый код описывает индекс: правка уже подготовлена к коммиту. Это отдельный исход, а не
+    // «данных нет» — невыполнившуюся команду статуса план узнаёт по ответу выше.
+    if (codes[0] !== ' ' && codes[0] !== '?') settings.staged = true;
+    else settings[settingsEditState(cwd, git, headCommit)] = true;
+  }
+  // Индекс с правкой настроек тоже блокирует слияние: подготовленное содержимое уйдёт в него, а
+  // снять подготовку может только человек — агент не распоряжается чужим замыслом коммита. Файл без
+  // обычной формы остаётся преградой по той же причине: слияние записало бы содержимое по чужому
+  // пути, а спрятать такую правку нельзя. Её исход называется отдельно — лечение у него своё.
+  // Неотслеживаемый путь преградой не считается: прятать и сохранять его нечем, а если выпуск
+  // приносит этот же путь, слияние откажется перезаписывать чужой файл само — план говорит о нём
+  // отдельной подсказкой, а не требованием сохранить.
+  if (settings.staged || settings.blocking || settings.unshapeable) blockingCount += 1;
+  return { blockingCount, settings };
+}
+// Спрятанную на время слияния правку план находит по пометке записи: прерванное обновление остаётся
+// находимым, а возврат — долгом, который план напоминает, даже когда рабочее дерево уже чистое.
+const HIDDEN_MARK = 'rk-update:';
+function hiddenClientSettings(cwd, git) {
+  // Разделитель полей раскрывает сам git (`%x00`): аргумент остаётся ASCII. Литеральный 0x00 Node
+  // отклоняет до порождения процесса, и поиск давал бы «список не прочитан» при любом стеке.
+  const listed = git('stash', 'list', '--format=%H%x00%gd%x00%s');
+  if (listed === null) return { readable: false, found: false, matchesWorktree: null };
+  const records = listed.split('\n').filter(Boolean).map(line => {
+    const [oid, ref, ...message] = line.split('\u0000');
+    return { oid, ref, message: message.join('\u0000') };
+  // git сам ставит перед сообщением префикс `On <ветка>: ` (или `WIP on <ветка>: `), поэтому пометку
+  // ищут вхождением: поиск с начала строки не нашёл бы ни одной записи, созданной предписанной командой.
+  }).filter(item => (item.message || '').includes(HIDDEN_MARK));
+  if (!records.length) return { readable: true, found: false, count: 0, matchesWorktree: null };
+  // Возврат сверяется содержимым, а не глазами: блоки клиента в записи и в рабочем файле. Вердикт
+  // отдаётся только по прочитанному: если одной из сторон нет (запись не открылась, рабочий файл не
+  // читается или его удалили), это `matchesWorktree: null` — «сверить нечем», а не «не возвращено».
+  const hiddenText = git('show', `${records[0].oid}:${SETTINGS_FILE}`);
+  let currentText = null;
+  try { currentText = fs.readFileSync(inside(cwd, SETTINGS_FILE), 'utf8'); } catch { currentText = null; }
+  if (hiddenText === null || hiddenText === '' || currentText === null) return { readable: true, found: true, count: records.length, matchesWorktree: null };
+  const [fromRecord, fromWorktree] = [parseSettings(hiddenText), parseSettings(currentText)];
+  // Содержимое есть, но оно не разбирается как конфигурация (например, файл остался с маркерами
+  // размолвки) — это тоже «сверить нечем»: вердикт о возврате здесь не выдаётся.
+  if (!fromRecord || !fromWorktree) return { readable: true, found: true, count: records.length, matchesWorktree: null };
+  const matchesWorktree = LOCAL_BLOCKS.every(key => isDeepStrictEqual(fromRecord[key], fromWorktree[key]));
+  return { readable: true, found: true, count: records.length, matchesWorktree };
+}
+// Долг возврата план напоминает в любом своём ответе — с предложением обновления, без него и при
+// непрочитанных метках: копия без блоков клиента живёт, пока запись не снята, а «обновлять нечего»
+// этого не отменяет. Размолвка возврата приводит именно туда — слияние уже состоялось.
+function hiddenDebtHints(hidden, { rehiding = false } = {}) {
+  if (!hidden.readable) return ['Список спрятанных правок не прочитан: сказать «блоки клиента возвращены» по такому ответу нельзя.'];
+  if (!hidden.found) return [];
+  return [rehiding
+    ? 'В копии лежит спрятанная правка блоков клиента от предыдущего обновления, и блоки снова в рабочем файле: сокрытие этого выпуска сложит их в одну новую запись, прежняя снимается после сверки содержимым — возвращать блоки до слияния здесь нечего.'
+    : hidden.matchesWorktree === true
+      ? 'В рабочем файле уже стоят блоки из спрятанной записи: запись осталась от прерванного возврата — убери её по пометке, сверив содержимое файла.'
+      : hidden.matchesWorktree === null
+        ? 'В копии лежит спрятанная правка блоков клиента от предыдущего обновления, а сверить содержимое нечем: рабочий файл или запись не прочитаны. Подними запись по пометке и сверь блоки руками — это не «правка потерялась», и сказать «возврат сверен» здесь нечего.'
+        : 'В копии лежит спрятанная правка блоков клиента от предыдущего обновления: верни её до прочих шагов и сверь блоки содержимым файла — это не «правка потерялась».'];
+}
+// Шаг возврата живёт рядом с долгом, а не только в плане с предложением: сбой сразу после слияния
+// оставляет копию на новом выпуске, предложения уже нет, а агент идёт строго по выданному шагу.
+// Дело у шага различается: пока содержимое не вернули — вернуть, когда оно уже совпало с записью —
+// снять осиротевшую запись. Причина шага и подсказка говорят об одном и том же состоянии.
+// Время шага различается тоже: прятать и возвращать заставляет слияние — шаг ждёт свою фазу; когда
+// же слияния в плане нет или оно файл не меняет, копия остаётся без блоков клиента до возврата и
+// ждать ей нечего — шаг приходит с фазой `now`.
+function hiddenRestoreStep(hidden, { hiding = false, mergeOffered = true, touchesFile = false } = {}) {
+  if (!hidden.found && !hiding) return null;
+  // Сокрытие поверх незакрытой записи оставляет в стеке одну новую запись со всем содержимым: возвращать
+  // надо её, а прежняя снимается ещё на шаге сокрытия.
+  const debt = hiding && hidden.found
+    ? 'объединённая правка уйдёт в новую запись этого сокрытия, прежняя снята на том же шаге: сразу после слияния верни блоки из оставшейся записи и сверь возврат содержимым файла; размолвку возврата покажу отдельно, файл наполовину возвращённым не оставлю'
+    : !hidden.found
+      ? 'сразу после слияния верни блоки клиента и сверь возврат содержимым файла; размолвку возврата покажу отдельно, файл наполовину возвращённым не оставлю'
+      : hidden.matchesWorktree === true
+        ? 'содержимое файла уже совпадает со спрятанной записью: снятие этой записи и есть долг прерванного возврата, правка не потерялась'
+        : hidden.matchesWorktree === null
+          ? 'предыдущее обновление спрятало блоки клиента, а сверить нечем: рабочий файл или запись не прочитаны; подними запись по пометке, верни блоки и сверь их руками, а вердикт «возврат сверен» без сверки не выдавай'
+          : 'предыдущее обновление спрятало блоки клиента и не вернуло их: подними эту запись по пометке, верни содержимое файла и сверь блоки сверкой, а не глазами';
+  // «После слияния» остаётся там, где слияние есть и задевает этот файл: и когда правку прячет это же
+  // слияние, и когда долг уже лежит в стеке. Возврат до такого слияния вернул бы в рабочее дерево
+  // правку, которую выпуск перезаписывает, — `git merge` на грязном файле отказывает, и план
+  // остановился бы ровно в том состоянии, ради которого шаг и заводился.
+  if (mergeOffered && touchesFile) {
+    return installStep(STEPS.restoreSettings, 'agent', hidden.found
+      ? `${debt}; верни блоки после слияния: возврат до него вернул бы в дерево правку, которую этот выпуск перезаписывает, и слияние на таком файле отказывает`
+      : debt);
+  }
+  // Почему возврат не ждёт слияния — два случая: слияния в плане нет либо этот выпуск файл не меняет.
+  const why = !mergeOffered ? 'слияния в этом плане нет' : 'это слияние конфигурационный файл не меняет';
+  return installStep(STEPS.restoreSettings, 'agent', `${debt}; верни блоки сейчас — ${why}, а копия живёт без блоков клиента`,
+    { title: RESTORE_NOW_TITLE, phase: PHASES.now });
 }
 // Сценарии, непроверенные уже сейчас: снимок допуска не совпадает с файлами копии. Это не следствие
 // обновления, поэтому список живёт и в плане без предложения — по нему отчитываются после слияния.
@@ -470,7 +623,13 @@ function updatePlan(cwd, wanted, externalGit) {
   // «предложения нет», чтобы у читателя состава не было отдельного случая. Про уровни здесь не
   // утверждается ничего: `{ shared: null }` значит «не прочитано», а не «ссылки нет».
   const withoutReleaseTags = (levels) => {
-    const worktreeNow = git('status', '--porcelain');
+    const now = unsavedChanges(cwd, git, headCommit);
+    const hidden = hiddenClientSettings(cwd, git);
+    const hints = ['Метки выпуска не прочитаны: git не выполнил запрос, поэтому состав обновления не рассчитан — это не «выпусков нет» и не «обновлять нечего»: получите метки из origin и перечитайте план'];
+    // Спрятанная правка остаётся долгом и в плане без предложения: её создаёт прошлое обновление,
+    // а без возврата копия живёт без блоков клиента.
+    hints.push(...hiddenDebtHints(hidden));
+    const restore = hiddenRestoreStep(hidden, { mergeOffered: false });
     return {
       version: 1, generatedFrom: 'local refs', networkUsed: false, updateOffered: false,
       branch,
@@ -480,14 +639,14 @@ function updatePlan(cwd, wanted, externalGit) {
       levels,
       teamUnreleased: null,
       sharedUnreleased: null,
-      own: { commits: null, dirty: worktreeNow === null ? null : !!worktreeNow.trim() }, mergeOffered: false,
+      own: { commits: null, dirty: now === null ? null : now.blockingCount > 0, settings: now === null ? null : now.settings, hiddenSettings: hidden }, mergeOffered: false,
       changelog: [], changelogKinds: {}, entities: [], unlistedFiles: 0, unlisted: [],
       changes: emptyChanges(),
       recheckAfterUpdate: [], alreadyUnverified: unverifiedNow(cwd), adapterRisks: [], adapterUnresolved: [], outsideSnapshot: [],
       mcp: { need: 'none', archiveChanged: false, approvalsOnly: false, note: 'предложения обновления нет — серверы доступа не трогаем' },
-      configChanges: [], openRuns: openRuns(cwd), install: [],
+      configChanges: [], openRuns: openRuns(cwd), install: restore ? [restore] : [],
       mergeCheck: { checked: false, reason: 'предложение обновления отсутствует — предпроверка слияния не проводится' },
-      hints: ['Метки выпуска не прочитаны: git не выполнил запрос, поэтому состав обновления не рассчитан — это не «выпусков нет» и не «обновлять нечего»: получите метки из origin и перечитайте план'],
+      hints,
     };
   };
   let shared, team, currentRelease;
@@ -507,10 +666,14 @@ function updatePlan(cwd, wanted, externalGit) {
   const fromCommit = currentRelease.commit || head(git, `refs/tags/${current.tag}^{}`);
   // Три состояния вместо «пустой вывод равен чистому»: невыполнившаяся команда не должна читаться ни
   // как чистое дерево, ни как «своих сохранений нет».
-  const worktree = git('status', '--porcelain');
-  if (worktree === null) throw new Error('Не удалось прочитать состояние рабочего дерева копии: обновление не рассчитано, сверь состояние репозитория');
+  const unsaved = unsavedChanges(cwd, git, headCommit);
+  if (unsaved === null) throw new Error('Не удалось прочитать состояние рабочего дерева копии: обновление не рассчитано, сверь состояние репозитория');
+  const hidden = hiddenClientSettings(cwd, git);
   const aheadCount = fromCommit ? git('rev-list', '--count', `${fromCommit}..${headCommit}`) : null;
-  const own = { commits: fromCommit ? (aheadCount === null ? null : Number(aheadCount.trim() || 0)) : null, dirty: !!worktree.trim() };
+  const own = {
+    commits: fromCommit ? (aheadCount === null ? null : Number(aheadCount.trim() || 0)) : null,
+    dirty: unsaved.blockingCount > 0, settings: unsaved.settings, hiddenSettings: hidden,
+  };
   // Цель берут с общего или командного уровня, и выбор источника меняет результат: план держит оба
   // предложения. По умолчанию предлагается тот выпуск, которого в копии ещё нет и который выше по
   // версии; когда оба уровня несут разный новый выпуск, источник выбирает человек.
@@ -552,6 +715,8 @@ function updatePlan(cwd, wanted, externalGit) {
   // Предложения нет — план не строится. Состав, шаги установки и предпроверка слияния считаются
   // только по реальной цели: пустой ответ не должен выглядеть как «всё чисто и обновляться можно».
   if (!to.tagCommit || currentAlreadyHasTarget || autoDiverged) {
+    // Долг возврата переживает отсутствие предложения: агент идёт по выданному шагу, а не по подсказке.
+    const restore = hiddenRestoreStep(hidden, { mergeOffered: false });
     return {
       version: 1, generatedFrom: 'local refs', networkUsed: false, updateOffered: false,
       branch,
@@ -566,11 +731,11 @@ function updatePlan(cwd, wanted, externalGit) {
       changes: emptyChanges(),
       recheckAfterUpdate: [], alreadyUnverified: unverifiedNow(cwd), adapterRisks: [], adapterUnresolved: [], outsideSnapshot: [],
       mcp: { need: 'none', archiveChanged: false, approvalsOnly: false, note: 'предложения обновления нет — серверы доступа не трогаем' },
-      configChanges: [], openRuns: openRuns(cwd), install: [],
+      configChanges: [], openRuns: openRuns(cwd), install: restore ? [restore] : [],
       mergeCheck: { checked: false, reason: 'предложение обновления отсутствует — предпроверка слияния не проводится' },
       hints: [autoDiverged ? 'Единственная цель по умолчанию идёт в стороне от истории копии — чаще всего общий выпуск, который ещё не содержит слияния командного: назови человеку отсутствие обновления и его причину, слияние не предлагай.'
         : to.tagCommit ? 'Предлагаемый выпуск уже входит в историю копии: обновлять нечего.'
-        : 'Нового помеченного выпуска в локальных ссылках копии нет: обновлять нечего.'],
+        : 'Нового помеченного выпуска в локальных ссылках копии нет: обновлять нечего.', ...hiddenDebtHints(hidden)],
     };
   }
   const askSource = !wanted && new Set(newerOffers.map(item => item.tag).filter(Boolean)).size > 1;
@@ -730,9 +895,26 @@ function updatePlan(cwd, wanted, externalGit) {
   const configs = configChanges(cwd, git, mergeBase, to.tagCommit);
   const running = openRuns(cwd);
   const install = [];
+  // Скрытие блоков клиента — последняя операция перед слиянием, поэтому его шаг стоит раньше просьбы
+  // сохранить: в смешанной правке человек иначе уперётся в отказ коммита. Прятать нужно только тогда,
+  // когда слияние задевает этот файл; иначе слияние проходит поверх правки и холостой цикл не нужен.
+  // Сокрытие планируется и когда в стеке уже лежит незакрытая запись: вернуть блоки до слияния здесь
+  // нечем (выпуск их перезапишет), а без сокрытия слияние отказывает на грязном файле. Новая запись
+  // прячет объединённое содержимое, прежняя снимается после сверки — двух записей на одну правку не
+  // остаётся, и осиротевшей записи после такого цикла не бывает.
+  const hideClientSettings = (unsaved.settings.client || unsaved.settings.unsaveable) && changes.settings.changed;
+  if (hideClientSettings) install.push(installStep(STEPS.hideSettings, 'agent', [unsaved.settings.unsaveable
+    ? 'в конфигурационном файле подключений изменены и блоки клиента, и общие ключи; на время слияния спрячу правку файла целиком'
+    : 'спрячу блоки клиента на время слияния: выпуск меняет этот файл, а спрашивать про такую правку не о чем — её ведёт клиент',
+    hidden.found ? 'в стеке уже лежит незакрытая запись этого файла: подними её по пометке и сверь блоки, а потом спрячь объединённое одной новой записью с пометкой по новой метке выпуска; прежнюю запись сними только после сверки содержимым, чтобы на одну правку не осталось двух записей' : '',
+  ].filter(Boolean).join('; ')));
   // Несохранённые правки не видны предпроверке слияния и не возвращаются откатом, поэтому их
-  // сохранение — первый шаг, обязанный предшествовать слиянию.
+  // сохранение — шаг, обязанный предшествовать слиянию.
   if (own.dirty) install.push(installStep(STEPS.save, 'human', 'несохранённые правки не участвуют в предпроверке слияния и не возвращаются откатом: сначала их нужно сохранить'));
+  // Возврат — отдельный шаг после слияния, а не обещание внутри шага скрытия: иначе прерванное
+  // обновление остаётся без напоминания, а «возврат сверен» неотделим от «агент так сказал».
+  const restore = hiddenRestoreStep(hidden, { hiding: hideClientSettings, mergeOffered: true, touchesFile: changes.settings.changed });
+  if (restore) install.push(restore);
   // Настройку ведёт агент: он сверяет ключи и поднимает серверы доступа. Человеку остаются только
   // значения доступов, перезапуск сессии и завершение своих прогонов; подтверждения — по согласию.
   if (configs.length) install.push(installStep(STEPS.config, 'agent', 'изменились ключи настроек или значения, выбирающие систему: сверку ведёт rk-init, значения доступа заводит человек'));
@@ -751,6 +933,15 @@ function updatePlan(cwd, wanted, externalGit) {
   install.push(installStep(STEPS.ready, 'agent', 'последним шагом после слияния проверить готовность копии и назвать только то, что требует действий'));
   const hints = [...hintsLater];
   if (own.dirty) hints.push('В копии есть несохранённые правки: предпроверка слияния их не учитывает, а откат не вернёт — слиться предложим только после сохранения.');
+  // Основание льготы — не «коммит отклоняет» (он касается только локальных разрешений), а то, что эти
+  // блоки ведёт клиент и между уровнями они не переносятся. Поэтому блок говорит о скрытии и
+  // возврате, а не о том, что человеку нужно что-то сделать до слияния.
+  if (unsaved.settings.client) hints.push('В копии изменён конфигурационный файл подключений — только блоки клиента: их ведёт клиент, они не переносятся между уровнями. На время слияния они будут спрятаны и возвращены сразу после; сохранять их человеку не нужно.');
+  if (unsaved.settings.unsaveable) hints.push('В конфигурационном файле подключений изменены и блоки клиента, и общие ключи. Сохранить такую правку нельзя: коммит отклоняет подготовленный файл, пока в нём есть локальные разрешения, а проверка готовности копии считает правку общих ключей расхождением с унаследованным файлом. На время слияния правку файла спрячу целиком и верну сразу после; общие ключи останется вернуть или перенести на свой уровень — это решает человек.');
+  if (unsaved.settings.unshapeable) hints.push('Конфигурационный файл подключений перестал быть обычным файлом унаследованной формы: он стал ссылкой или разошёлся режим исполнителя. Верни ему обычную форму — такую правку нельзя ни спрятать, ни сохранить, поэтому слияние пока не предлагаем. Обычное «сохрани личные правки» здесь не поможет.');
+  if (unsaved.settings.staged) hints.push('Правка конфигурационного файла подключений подготовлена к коммиту: сними подготовку с индекса. Локальные разрешения коммиту не отдаются, а неподготовленную правку агент спрячет и вернёт сам.');
+  if (unsaved.settings.untracked) hints.push('Конфигурационного файла подключений нет в дереве этой ветки: он остался у копии как свой файл. Такую правку не прячут и не сохраняют — она остаётся на месте; требовать её сохранения не нужно. Если приносимый выпуск добавляет этот же путь, слияние откажется перезаписывать неотслеживаемый файл: заведи правку в своём конфигурационном файле с личным префиксом, а этот путь убери.');
+  hints.push(...hiddenDebtHints(hidden, { rehiding: hideClientSettings }));
   if (own.commits === null) hints.push('Не удалось посчитать число своих сохранений поверх выпуска: назови его неизвестным, а не нулём.');
   if (askSource) hints.push('Более новый выпуск несут и общий уровень, и командный: назови человеку оба и спроси, с какого уровня обновляться.');
   if (!askSource && to.level === 'team') hints.push('Предлагаемый выпуск есть только на командном уровне: общий уровень его ещё не содержит.');
@@ -787,7 +978,7 @@ function updatePlan(cwd, wanted, externalGit) {
     hints,
   };
 }
-module.exports = { updatePlan, STEPS, PHASES, gitRunner };
+module.exports = { updatePlan, STEPS, STEP_TITLES, RESTORE_NOW_TITLE, PHASES, gitRunner };
 if (require.main === module) {
   const args = process.argv.slice(2);
   let wanted = null;

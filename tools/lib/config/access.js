@@ -27,9 +27,19 @@ function survey(cwd,{listFile=null,liveList=null,service:scope=null,plan:process
  // У новых кандидатов учитываем пробелы перед заглушкой, не меняя чтение старых имён.
  const canBind=name=>isBindingName(name?.trimStart());
  const ambiguousUrls=new Set(),ambiguousScripts=new Set();
+ const conflictingUrls=new Set(),conflictingNames=new Set();
  for(const [name,row]of lifted){
   if(!canBind(name))continue;
-  for(const url of row.conflictingUrls||[])ambiguousUrls.add(url);
+  if(!row.conflictingUrls?.size)continue;
+  for(const url of row.conflictingUrls)ambiguousUrls.add(url);
+  // При конфликте статусов или команд запуска набор адресов тоже может быть непустым.
+  // Разные адреса одного имени отмечаем отдельно, только для затронутых подключений.
+  const project=settings.servers.get(name);
+  if(row.conflictingUrls.size>1||(project?.urls.length&&
+     [...row.conflictingUrls].some(url=>!project.urls.includes(url)))){
+   conflictingNames.add(name);
+   for(const url of row.conflictingUrls)conflictingUrls.add(url);
+  }
  }
  const unknownState=name=>listing?.unknownNames?.has(name)||lifted.get(name)?.state===null;
  // Имена и точки доступа личных серверов лежат в файле настроек клиента. Если он недоступен и
@@ -73,7 +83,8 @@ function survey(cwd,{listFile=null,liveList=null,service:scope=null,plan:process
  for(const row of listing?.uncertain||[]){
   if(!canBind(row.name))continue;
   if(row.named&&!client.readable&&!machines.has(row.name)&&!row.conflictingUrls?.size)unresolved.add('строка '+row.lineNumber);
-  for(const url of row.conflictingUrls||[])ambiguousUrls.add(url);
+  if(!row.conflictingUrls?.size)continue;
+  for(const url of row.conflictingUrls)ambiguousUrls.add(url);
   rememberScript(row);
  }
  for(const [service,entry]of Object.entries(aliases)){
@@ -149,6 +160,12 @@ function survey(cwd,{listFile=null,liveList=null,service:scope=null,plan:process
    if(server===name||(!inSession&&sameAccess(machines.get(name),reference)))unresolvedServers.push(name);
   }
   if(unresolvedServers.length)decision='недостаточно данных для сопоставления';
+  let listReason;
+  if(decision==='проверить статус клиента'){
+   const addressConflict=conflictingNames.has(server)||conflictingNames.has(fallback)||
+    points.some(url=>conflictingUrls.has(url))||unique.some(item=>conflictingNames.has(item.server));
+   listReason=addressConflict?'conflicting-addresses':'unknown-server-status';
+  }
   const choices=personal?usable.map(item=>item.server):[];
   const target=decision==='автопривязка'||(decision==='перепривязка: подтвердить замену'&&choices.length===1)?choices[0]:null;
   const keeper=personal&&matched&&!unknownProject&&decision!=='проверить статус клиента'&&(boundCandidate?.server||(decision==='автопривязка'?target:null));
@@ -165,6 +182,7 @@ function survey(cwd,{listFile=null,liveList=null,service:scope=null,plan:process
    candidates:unique,
    unresolvedServers,
    decision,choices,target,
+   ...(listReason?{listReason}:{}),
    // С чем сверялось: имя секции поставки, её адрес (у локального сервера — переменная env вида
    // BITBUCKET_URL, она называется явно) или файл запуска. Без этого «нет дубля» не отличить от
    // «сверять было не с чем».

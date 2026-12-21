@@ -196,6 +196,6 @@ function inspectCopy(cwd,result,releaseGit){
 module.exports={inspect};
 if(require.main===module){
  const args=process.argv.slice(2);
- if(args.length){console.error('Использование: node tools/kit.js setup-status');process.exitCode=2;}
+ if(args.length>1||(args.length===1&&args[0]!=='--json')){console.error('Использование: node tools/kit.js setup-status [--json]');process.exitCode=2;}
  else{const state=inspect(process.cwd());console.log(JSON.stringify(state,null,2));if(!state.personalReady)process.exitCode=1;}
 }

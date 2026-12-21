@@ -131,11 +131,19 @@ async function configure(cwd, { service, select, cli, init, listFile }, survey, 
     }
     const listing = { file: listFile || 'живой ответ клиента',
       ...mcpList.parse(live ? live.output : fs.readFileSync(path.resolve(cwd, listFile), 'utf8')) };
-    const unrecognized = () => ({ ...result, server: null, nextAction: 'check-client',
-      decision: 'проверить статус клиента', listReason: 'unrecognized-list',
-      summary: 'Не удалось распознать список серверов. Настройки остались прежними.' });
+    function checkClient(listReason = 'unrecognized-list') {
+      const message = {
+        'conflicting-addresses': 'Для одного MCP-сервера указаны разные адреса. Проверьте адрес подключения.',
+        'unknown-server-status': 'Не удалось однозначно определить статус MCP-сервера. Уточните его состояние в GigaCode.',
+        'unrecognized-list': 'Не удалось распознать список серверов.'
+      }[listReason];
+      return { ...result, server: null, nextAction: 'check-client', decision: 'проверить статус клиента',
+        listReason, summary: message + ' Настройки остались прежними.' };
+    }
     // Успешный пустой ответ допускает настройку по профилю до запуска серверов.
-    if (!listing.servers.length && (!init || listing.unknown.length)) return unrecognized();
+    if (!listing.servers.length && (!init || listing.unknown.length)) {
+      return checkClient(listing.uncertain.some(row => row.named) ? 'unknown-server-status' : 'unrecognized-list');
+    }
     const inspect = () => survey(cwd, { liveList: live ? listing : null, savedList: live ? null : listing,
       service, profile, init }, 'my');
     const inventory = inspect();
@@ -143,7 +151,8 @@ async function configure(cwd, { service, select, cli, init, listFile }, survey, 
     if (init) {
       require('./access-edits').remember(cwd, ...inventory.services);
       if (!inventory.clientSettings.readable) return { ...result, nextAction: 'check-profile', clientSettings: inventory.clientSettings };
-      if (inventory.services.some(item => item.decision === 'проверить статус клиента')) return unrecognized();
+      const blocked = inventory.services.find(item => item.decision === 'проверить статус клиента');
+      if (blocked) return checkClient(blocked.listReason);
       const automatic = inventory.services.filter(item => item.decision === 'автопривязка');
       const bindings = Object.fromEntries(automatic.map(item => [item.service, item.target]));
       saveBindings(bindings);
@@ -191,7 +200,7 @@ async function configure(cwd, { service, select, cli, init, listFile }, survey, 
           (result.backup ? ` Резервная копия удалённой секции — ${result.backup}.` : '') };
     }
     if (item.decision === 'ожидает подтверждения' && !item.replacedDelivery) return requestApproval();
-    if (item.decision === 'проверить статус клиента') return unrecognized();
+    if (item.decision === 'проверить статус клиента') return checkClient(item.listReason);
     if (item.decision === 'проверить подключение' || (!item.declared && !item.inSession && !item.choices.length)) {
       const local = await require('../integrations/local-mcp-check').check(cwd, { listing, cli });
       const entry = local.servers.find(row => row.name === item.server);

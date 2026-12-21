@@ -123,7 +123,9 @@ try {
     initClient({ one: { httpUrl: url } });
     write('mcp.txt', 'status unavailable');
     const prior = [read(mine), read(project)];
-    assert.equal(init().nextAction, 'check-client');
+    const result = init();
+    assert.equal(result.nextAction, 'check-client');
+    assert.equal(result.listReason, 'unrecognized-list');
     assert.deepEqual([read(mine), read(project)], prior);
   });
   check('init does not replace or clean up a project server with unknown status', () => {
@@ -140,6 +142,8 @@ try {
         const before = [read(mine), read(project)];
         const result = init();
         assert.equal(result.nextAction, 'check-client');
+        assert.equal(result.listReason, 'unknown-server-status');
+        assert.match(result.summary, /статус MCP-сервера/);
         assert.deepEqual(result.bindingsWritten, {});
         assert.deepEqual(result.removedSections, []);
         assert.equal(result.backup, undefined);
@@ -243,10 +247,25 @@ try {
       const before = [read(mine), read(project)];
       for (const result of [init(), call(), call('--list', 'mcp.txt')]) {
         assert.equal(result.nextAction, 'check-client');
+        const conflict = rows.length > 1;
+        assert.equal(result.listReason, conflict ? 'conflicting-addresses' : 'unknown-server-status');
+        assert.match(result.summary, conflict ? /разные адреса/ : /статус MCP-сервера/);
+        assert.doesNotMatch(result.summary, /https?:|invalid/);
         assert.equal(result.approvalNeeded, undefined);
         assert.equal(result.backup, undefined);
         assert.deepEqual(result.removedSections, []);
       }
+      assert.deepEqual([read(mine), read(project)], before);
+    }
+  });
+  check('a quoted unknown server keeps its own diagnostic despite unrelated conflicting addresses', () => {
+    reset(); announced('one');
+    const before = [read(mine), read(project)];
+    for (const prefix of ['', '✓ other: https://a.invalid (http) - Connected\n  httpUrl: https://b.invalid\n✗ rk-jira: Disconnected\n✓ one: Connected\n']) {
+      write('mcp.txt', prefix + '• ● "rk-jira": Unknown');
+      const result = call('--list', 'mcp.txt', '--reply');
+      assert.equal(result.nextAction, 'check-client');
+      assert.equal(result.listReason, 'unknown-server-status');
       assert.deepEqual([read(mine), read(project)], before);
     }
   });

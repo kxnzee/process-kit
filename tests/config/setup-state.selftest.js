@@ -28,8 +28,10 @@ try{
   assert.ok(!result.summary.some(row=>row.includes('Версия RocKit')),'версию называет только готовая копия');
   assert.equal(result.known.storage,'unknown');
   assert.match(result.summary.join(' '),/только на этом компьютере/);
-  const cli=spawnSync(process.execPath,['tools/kit.js','setup-status'],{cwd:tmp,encoding:'utf8'});
-  assert.equal(cli.status,1,cli.stderr);assert.deepEqual(JSON.parse(cli.stdout),result);
+  for(const flags of [[],['--json']]){
+   const cli=spawnSync(process.execPath,['tools/kit.js','setup-status',...flags],{cwd:tmp,encoding:'utf8'});
+   assert.equal(cli.status,1,cli.stderr);assert.deepEqual(JSON.parse(cli.stdout),result);
+  }
  });
  check('an open release tag can be the base of a new personal copy',()=>{
   git('tag','release-fixture');
@@ -75,6 +77,9 @@ try{
   assert.deepEqual(sharedRefs(),refsBefore);
   for(const value of ['PRIVATE_PROFILE_NAME','private-profile@example.invalid'])assert.ok(!JSON.stringify(result).includes(value));
   const cli=spawnSync(process.execPath,['tools/kit.js','setup-status'],{cwd:tmp,encoding:'utf8'});assert.equal(cli.status,0,cli.stderr);assert.deepEqual(JSON.parse(cli.stdout),result);
+  const json=spawnSync(process.execPath,['tools/kit.js','setup-status','--json'],{cwd:tmp,encoding:'utf8'});
+  assert.equal(json.status,0,json.stderr);assert.equal(json.stdout,cli.stdout);
+  assert.equal(spawnSync(process.execPath,['tools/kit.js','setup-status','--json','--extra'],{cwd:tmp}).status,2);
   assert.deepEqual(watched(files()),watched(before));assert.deepEqual(sharedRefs(),refsBefore);
   assert.deepEqual(Object.keys(result).sort(),['version','personalReady','personal','known','protection','connections','configuration','release','issues','summary'].sort());
   assert.notEqual(spawnSync(process.execPath,['tools/kit.js','setup-status','--instructions'],{cwd:tmp}).status,0);

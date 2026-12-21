@@ -158,7 +158,8 @@ async function check(cwd,{probe:withProbe=false,listFile=null,secretFile=null,cl
  if(absent.length)hints.push('Ближайший шаг: вернуть секции '+absent.join(', ')+' в .gigacode/settings.json — имена берёт справочник поставки этого уровня.');
  if(broken.length)hints.push('Ближайший шаг: сверить форму секций '+broken.join(', ')+' — проверка понимает локальный запуск node <путь>/dist/index.js и удалённый адрес httpUrl/url.');
  const unconfirmed=servers.filter(server=>server.status==='unconfirmed');
- if(unconfirmed.length)hints.push('Запуск внешних серверов не подтверждён ('+unconfirmed.map(server=>server.name).join(', ')+'). Причина не установлена.');
+ if(unconfirmed.length)hints.push('Запуск внешних серверов не подтверждён ('+unconfirmed.map(server=>server.name).join(', ')+'). Причина не установлена.'+
+  ' Команда access apply настраивает привязки и не перезапускает серверы MCP.');
  // Подтверждения и имена ключей относятся к секциям этой копии и берутся из её настроек, поэтому
  // разбираются до остальных выводов: в копии с нераспакованными файлами серверов человеку всё равно
  // нужно знать, под какими именами заводить доступы и какие секции ещё не подтверждены.

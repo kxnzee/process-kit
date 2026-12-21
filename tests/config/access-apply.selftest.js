@@ -33,6 +33,27 @@ try {
   write('cli.js', "if(process.argv.slice(2).join(' ')!=='mcp list')process.exit(2);process.stdout.write(require('node:fs').readFileSync('mcp.txt'));");
   const announced = (...names) => write('fictional-profile/settings.json', JSON.stringify({ mcpServers: Object.fromEntries(
     names.map(name => [name, { env: { JIRA_URL: url, AUX_URL: 'https://' + name + '.invalid' } }])) }));
+  check('a removed project section leaves a choice only within the selected client endpoint', () => {
+    reset({ [alias]: 'one' });
+    write(project, JSON.stringify({ mcpServers: {} }));
+    const endpoint = { env: { JIRA_URL: url } };
+    const client = (one) => write('fictional-profile/settings.json', JSON.stringify({
+      mcpServers: { one, two: endpoint, three: { env: { JIRA_URL: 'https://delta.invalid' } } }
+    }));
+    client(endpoint);
+    list('two', 'three');
+    const before = [read(mine), read(project)];
+    const answer = call();
+    assert.equal(answer.nextAction, 'ask-user');
+    assert.deepEqual(answer.choices, ['two']);
+    assert.equal(call('--select', 'three').nextAction, 'refresh');
+    client({ env: { JIRA_URL: url, AUX_URL: 'https://delta.invalid' } });
+    assert.ok(!call().choices?.length);
+    assert.deepEqual([read(mine), read(project)], before);
+    client(endpoint);
+    assert.equal(call('--select', 'two').configuredServer, 'two');
+    assert.equal(JSON.parse(read(mine)).mcpNames[alias], 'two');
+  });
   announced('one', 'two', 'three');
   check('a working default wins even with a single ready alternative; no file changes', () => {
     reset(); list('rk-jira', 'one');

@@ -42,7 +42,7 @@ function parse(text){
  for(const raw of String(text||'').split(/\r?\n/)){
   lineNumber++;
   const line=raw.replace(ANSI,'').trimEnd();
-  if(!line.trim())continue;
+  if(!line.trim()||(!current&&!unclearRow&&line.trim()==='Configured MCP servers:'))continue;
   // Маркеров может быть несколько. Доверяем статусу только при одном штатном знаке.
   const row=line.match(/^([^\p{L}\p{N}_]*)([\p{L}\p{N}_][\p{L}\p{N}._-]*)(.*)$/su);
   const mark=row?.[1].trim(),name=row?.[2],rest=row?.[3].match(/^:\s+(\S.*)$/s)?.[1];

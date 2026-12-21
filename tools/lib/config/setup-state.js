@@ -36,10 +36,10 @@ const UNFINISHED={
  missing:'Личная копия ещё не создана. Она будет храниться только на этом компьютере. Выберите команду или продолжите без команды.',
  invalid:'Личные настройки не прошли проверку. До выяснения причины оставьте текущую копию без изменений.',
  incomplete:'Настройка личной копии не завершена. Ближайший шаг — устранить причину из issues.',
- 'outside-personal':'Личная копия создана в другой ветке. Настройка продолжится после её открытия.'
+ 'outside-personal':'Сейчас открыта другая ветка. Уточните, где находится личная копия.'
 };
 function inspect(cwd,releaseGit){
- const result={version:1,personalReady:false,personal:{state:'unknown',configPresent:null,branch:'unknown'},known:{profile:'unknown',team:'unknown',storage:'unknown'},protection:{hooks:false,push:false},connections:{tasks:0,code:0,access:'not-checked'},configuration:{state:'unknown',files:[],missing:[]},release:null,issues:[],summary:[]};
+ const result={version:1,personalReady:false,personal:{state:'unknown',configPresent:null,branch:'unknown'},known:{profile:'unknown',team:'unknown',storage:'unknown'},protection:{hooks:false,push:false},connections:{tasks:0,code:0,mcp:0,access:'not-checked'},configuration:{state:'unknown',files:[],missing:[]},release:null,issues:[],summary:[]};
  try{return inspectCopy(cwd,result,releaseGit);}
  catch(error){
   if(!(error instanceof GitReadError))throw error;
@@ -57,6 +57,7 @@ function inspectCopy(cwd,result,releaseGit){
   const history=['log','diff-tree','merge-base'].includes(command);
   return readGit(cwd,args,{absent,maxBuffer:history?GIT_MAX_BUFFER:undefined});
  }
+ let hasMy=false;
  function finish(state){
   // Свежесть выпуска не влияет на готовность копии: это отдельный факт, а не причина отказа.
   // Готовая копия называет свой выпуск — установка и обновление должны отдавать одну и ту же версию.
@@ -71,9 +72,14 @@ function inspectCopy(cwd,result,releaseGit){
   if(result.known.team==='selected')result.summary.push('Команда уже выбрана в личных настройках.');
   if(result.known.storage==='local')result.summary.push('В настройках указано локальное хранение.');
   if(result.known.storage==='repository'&&state==='ready')result.summary.push('Для личной копии ранее настроен отдельный репозиторий.');
-  if(state==='ready')result.summary.push(result.connections.tasks+result.connections.code?'Подключения объявлены; доступ к системам ещё не проверен.':'Подключения к системам пока не настроены.');
+  if(state==='ready'){
+   const {tasks,code,mcp}=result.connections;
+   if(mcp)result.summary.push('Сохранено привязок MCP — '+mcp+'. Запуск серверов и доступ к данным ещё не проверены.');
+   else result.summary.push(tasks+code?'Подключения объявлены. Доступ к системам ещё не проверен.':'Нет настроенных хранилищ задач и кода. Состояние серверов MCP не проверялось.');
+  }
   if(result.configuration.state==='incomplete')result.summary.push('В настройках остались незаполненные поля: '+result.configuration.missing.length+'. Личная готовность не означает завершённую настройку подключений.');
-  if(!result.personalReady&&UNFINISHED[state])result.summary.push(UNFINISHED[state]);
+  if(result.issues.includes('open-existing-personal-copy')&&hasMy)result.summary.push('Личная ветка my уже есть. Создавать копию заново не нужно. Открыть её и проверить настройки?');
+  else if(!result.personalReady&&UNFINISHED[state])result.summary.push(UNFINISHED[state]);
   // Готовая копия уже назвала свою версию строкой выше: повторять её в анонсе нового выпуска
   // значит называть одно число двумя разными словами. Для неготовых состояний «открыт» остаётся.
   if(result.release.newer)result.summary.push('Доступен новый выпуск '+result.release.available+(state==='ready'?'':', открыт '+(result.release.current||'без метки'))+'. Что изменится и стоит ли обновляться — покажет скилл '+UPDATE_SKILL+'.');
@@ -92,8 +98,8 @@ function inspectCopy(cwd,result,releaseGit){
   return finish('unknown');
  }
  result.personal.branch=branch==='my'?'personal':'other';
- if(unstagedClientSettings(cwd,git))result.summary.push('В .gigacode/settings.json изменились только блоки клиента: разрешения и список серверов доступа. Файл не подготовлен к коммиту.');
- const hasMy=branch==='my'||git('show-ref','--verify','--quiet','refs/heads/my')!==null;
+ if(unstagedClientSettings(cwd,git))result.summary.push('Локальные изменения в блоках клиента .gigacode/settings.json сами по себе не мешают настройке. При личных привязках список серверов проекта может быть пустым.');
+ hasMy=branch==='my'||git('show-ref','--verify','--quiet','refs/heads/my')!==null;
  try{loadMaster(cwd);}catch{
   result.issues.push('shared-config-unavailable');
   result.summary.push('Не удалось проверить общие настройки этой копии. Личную настройку менять пока нельзя.');
@@ -152,7 +158,11 @@ function inspectCopy(cwd,result,releaseGit){
   }
  }catch(error){
   if(error instanceof GitReadError)throw error;
-  result.issues.push('personal-config-invalid');return finish('invalid');
+  result.issues.push('personal-config-invalid');
+  if(error.code==='LOCAL_REPOSITORY_URL'){
+   result.summary.push('В личном профиле при локальном хранении лишнее поле storage.repositoryUrl. Проверьте прежний режим хранения. Повторная настройка и откат файлов целиком не нужны.');
+  }
+  return finish('invalid');
  }
  if(!result.personal.configPresent){
   configuration();
@@ -161,6 +171,7 @@ function inspectCopy(cwd,result,releaseGit){
  }
  let config;
  try{config=loadConfig(cwd);}catch{result.issues.push('selected-config-unavailable');return finish('incomplete');}
+ result.connections.mcp=Object.keys(config.mcpNames).length;
  result.connections.tasks=config.taskStores.filter(x=>x.enabled!==false).length;
  result.connections.code=config.codeStores.filter(x=>x.enabled!==false).length;
  if(branch!=='my'){result.issues.push('open-existing-personal-copy');return finish('outside-personal');}

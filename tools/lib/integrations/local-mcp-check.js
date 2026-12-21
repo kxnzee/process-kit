@@ -127,6 +127,17 @@ async function check(cwd,{probe:withProbe=false,listFile=null,secretFile=null,cl
   // ищем по пути копии. Для выбранного внешнего сервера поле остаётся 'not-gated'.
   server.approval=machine.approvalOf(server.name,!!project[server.name]);
  }
+ // Сверяем тем же ответом клиента, без повторного запуска или изменения привязок.
+ if(configReady&&live?.ok&&external.size){
+  const {services}=require('../config/access').survey(cwd,{liveList:listing,profile:machine});
+  for(const item of services){
+   if(!external.has(item.server))continue;
+   const server=servers.find(row=>row.name===item.server);
+   const alternatives=item.candidates.filter(row=>row.inSession&&row.server!==item.server).map(row=>row.server);
+   (server.bindings??=[]).push({service:item.service,displayName:item.displayName,
+    alternatives:item.unresolvedServers.length||item.listReason?[]:alternatives});
+  }
+ }
  const result={status:configReady&&servers.every(server=>['installed','ready','remote','external'].includes(server.status))?'completed':'blocked',probe:withProbe,dataAccess:'not-checked',servers};
  result.counts={total:servers.length,remote:servers.filter(server=>server.status==='remote').length,lifted:null,
   awaitingApproval:servers.filter(server=>server.approval==='no-record').length};
@@ -142,12 +153,12 @@ async function check(cwd,{probe:withProbe=false,listFile=null,secretFile=null,cl
  if(absent.length)hints.push('Ближайший шаг: вернуть секции '+absent.join(', ')+' в .gigacode/settings.json — имена берёт справочник поставки этого уровня.');
  if(broken.length)hints.push('Ближайший шаг: сверить форму секций '+broken.join(', ')+' — проверка понимает локальный запуск node <путь>/dist/index.js и удалённый адрес httpUrl/url.');
  const unconfirmed=servers.filter(server=>server.status==='unconfirmed');
- if(unconfirmed.length)hints.push('Выбранные внешние серверы эта проверка не видит (их файлов нет в копии): '+unconfirmed.map(server=>server.name).join(', ')+'. Проверяют их живым чтением системы, реже — сохранённым ответом клиента (--list).');
+ if(unconfirmed.length)hints.push('Клиент не подтвердил запуск выбранных внешних серверов — '+unconfirmed.map(server=>server.name).join(', ')+'. Причина не установлена.');
  // Подтверждения и имена ключей относятся к секциям этой копии и берутся из её настроек, поэтому
  // разбираются до остальных выводов: в копии с нераспакованными файлами серверов человеку всё равно
  // нужно знать, под какими именами заводить доступы и какие секции ещё не подтверждены.
  result.approvals={file:machine.approvals.file,readable:machine.approvals.readable};
- if(!machine.approvals.readable)hints.push('Файл подтверждений клиента не читается ('+machine.approvals.file+'), ожидает ли сервер подтверждения — не видно.');
+ if(servers.some(server=>server.approval==='unreadable'))hints.push('Файл подтверждений клиента не читается ('+machine.approvals.file+'), ожидает ли сервер подтверждения — не видно.');
  const pending=servers.filter(server=>project[server.name]&&(server.approval==='no-record'||server.clientState==='pending-approval'));
  if(pending.length)hints.push('Клиент не подтверждал запуск проектных серверов: '+pending.map(server=>server.name).join(', ')+'. Порядок согласования — .gigacode/references/mcp-approval.md, подтверждение спрашивается у человека.');
  const rejected=servers.filter(server=>server.approval==='rejected');
@@ -203,16 +214,16 @@ async function check(cwd,{probe:withProbe=false,listFile=null,secretFile=null,cl
 // команды access, а отсутствующий файл — отдельная строка отчёта, а не молчаливая «пустая сверка».
 function read(file,hints){try{return fs.readFileSync(file,'utf8');}catch{hints.push('Файл не читается: '+file+' — соответствующая сверка не выполнена.');return null;}}
 module.exports={check};
-const USAGE='node tools/kit.js mcp-check [--probe] [--list <файл вывода mcp list>] [--secrets <файл вывода mcp list-secrets>] [--cli <файл интерфейса клиента>]';
+const USAGE='node tools/kit.js mcp-check [--json] [--probe] [--list <файл вывода mcp list>] [--secrets <файл вывода mcp list-secrets>] [--cli <файл интерфейса клиента>]';
 if(require.main===module){(async()=>{
  const args=process.argv.slice(2),options={probe:false};
  for(let i=0;i<args.length;i++){
   const arg=args[i];
-  if(arg==='--probe')options.probe=true;
-  else if(arg==='--list')options.listFile=args[++i];
-  else if(arg==='--secrets')options.secretFile=args[++i];
-  else if(arg==='--cli')options.cli=args[++i];
-  else{console.error(USAGE);process.exitCode=2;return;}
+  if(arg==='--json'&&args.indexOf(arg)===i)continue;
+  if(arg==='--probe'){options.probe=true;continue;}
+  const key={'--list':'listFile','--secrets':'secretFile','--cli':'cli'};
+  if(!Object.hasOwn(key,arg)||!args[i+1]||args[i+1].startsWith('--')){console.error(USAGE);process.exitCode=2;return;}
+  options[key[arg]]=args[++i];
  }
  if(process.exitCode)return;
  const result=await check(require('../core/paths').root(),options);

@@ -21,7 +21,7 @@ function survey(cwd,{listFile=null,liveList=null,service:scope=null,plan:process
  const personal=branch==='my';
  const master=loadMaster(cwd),config=loadConfig(cwd),settings=settingsOf(cwd);
  const listing=liveList||savedList||(listFile?{file:listFile,...mcpList.parse(fs.readFileSync(path.resolve(cwd,listFile),'utf8'))}:null);
- const hasClient=!!listing;
+ const hasClient=!!listing,diagnostic=!!liveList&&!init&&!scope;
  const external=new Set(Object.values(config.mcpNames).map(binding=>binding.server));
  const lifted=mcpList.byName(listing||{servers:[]},settings.servers,external);
  // У новых кандидатов учитываем пробелы перед заглушкой, не меняя чтение старых имён.
@@ -56,7 +56,7 @@ function survey(cwd,{listFile=null,liveList=null,service:scope=null,plan:process
  const services=[],aliases=master.mcpServersAlias||{};
  const defaults=new Set(Object.values(aliases).flatMap(entry=>addresses(settings.servers.get(entry.defaultServer))));
  const conflicts=new Set();
- if(init||scope||listFile)for(const item of eligible){
+ if(init||scope||listFile||diagnostic)for(const item of eligible){
   const profile=client.servers.get(item.server);
   if(!profile||settings.servers.has(item.server))continue;
   if(!consistentEndpoint(item,profile,lifted.get(item.server),defaults)){
@@ -88,11 +88,14 @@ function survey(cwd,{listFile=null,liveList=null,service:scope=null,plan:process
   rememberScript(row);
  }
  for(const [service,entry]of Object.entries(aliases)){
-  // Эталон для сверки — адрес секции поставки, а не секция под её фактическим именем:
-  // на машине секция зовётся по-своему (jira-http вместо rk-jira), и тогда дубль не ищется.
   const fallback=entry.defaultServer||null,own=fallback?settings.servers.get(fallback):null;
-  const reference=own&&(own.url||own.script)?{name:fallback,...own}:null;
   const bound=config.mcpNames[service]||null,server=bound?bound.server:fallback;
+  // После очистки секции поставки сравниваем по единственному адресу привязанного
+  // сервера в профиле. У разных контуров может быть один и тот же скрипт запуска.
+  const selected=!init&&!own&&settings.readable&&bound&&!settings.servers.has(server)&&client.servers.get(server);
+  const fromProfile=selected&&new Set(addresses(selected)).size===1&&!conflicts.has(server);
+  const reference=own&&(own.url||own.script)?{name:fallback,...own}:
+   fromProfile?{name:server,...selected}:null;
   // Привязка обязана вести на имя, которое машина знает: проектная секция, имя из файла настроек
   // клиента или поднятый в сессии сервер. Имя из mcpNames, которого там нет, уходит в план как
   // вызов mcp__<несуществующего>__* и не вытесняет секцию поставки.
@@ -104,17 +107,21 @@ function survey(cwd,{listFile=null,liveList=null,service:scope=null,plan:process
    if(conflicts.has(item.server)||lifted.get(item.server)?.unknownCommand)continue;
    if(init&&(!client.servers.has(item.server)||settings.servers.has(item.server)))continue;
    if(item.server===fallback||!sameAccess(item,reference))continue;
+   if(fromProfile){
+    const candidate=client.servers.get(item.server);
+    if(settings.servers.has(item.server)||new Set(addresses(candidate)).size!==1||!sameAccess(candidate,reference))continue;
+   }
    // Снимок описывает прошлый запуск. Он не должен добавлять адрес для записи.
    if(savedList&&!sameAccess(settings.servers.get(item.server)||client.servers.get(item.server),reference))continue;
    // В профиле за разными именами могут стоять разные учётные записи.
-   const personalName=scope===service&&client.servers.has(item.server)&&!settings.servers.has(item.server);
+   const personalName=(scope===service||diagnostic)&&client.servers.has(item.server)&&!settings.servers.has(item.server);
    const key=init||personalName?item.server:accessOf(item),known=byAccess.get(key);
    if(!known||preferCandidate(item,known,bound?.server))byAccess.set(key,item);
   }
   const state=lifted.get(server)?.state,project=lifted.get(fallback);
   // Вернуться к проектному серверу можно только по выбору человека и по живой сверке.
   const unavailable=state==='failed'||!lifted.has(server);
-  if(scope===service&&liveList&&bound?.level==='my'&&unavailable&&canBind(fallback)&&reference&&project?.state==='ready'){
+  if(scope===service&&liveList&&bound?.level==='my'&&unavailable&&canBind(fallback)&&own&&reference&&project?.state==='ready'){
    byAccess.set(fallback,machines.get(fallback));
   }
   const unique=Array.from(byAccess.values(),item=>({server:item.server,level:item.level,...pick(item),declared:item.declared,inSession:item.inSession}));
@@ -140,11 +147,11 @@ function survey(cwd,{listFile=null,liveList=null,service:scope=null,plan:process
   else if(init&&usable.length===1)decision=canReplaceDefault(usable[0])?'автопривязка':'оставить сервер поставки';
   // Диагностическая сверка сохраняет вопрос о нескольких совпадениях, но не предлагает автозамену рабочего сервера.
   else if(inSession&&(!listFile||bound||usable.length===1))decision=bound?'привязка сохранена':'оставить сервер поставки';
-  else if((scope===service||listFile)&&unknownState(server))decision='проверить статус клиента';
+  else if((scope===service||listFile||diagnostic)&&unknownState(server))decision='проверить статус клиента';
   else if(liveList&&state==='pending-approval'&&!ready.length)decision='ожидает подтверждения';
   else if(bound&&bindingKnown&&(!liveList||!ready.length))decision='привязка сохранена';
   // Не выбираем другую учётную запись только из-за непонятного ответа по первой.
-  else if((scope===service||listFile)&&ambiguous)decision='проверить статус клиента';
+  else if((scope===service||listFile||diagnostic)&&ambiguous)decision='проверить статус клиента';
   else if(bound&&usable.length)decision='перепривязка: подтвердить замену';
   else if(usable.length===1)decision='автопривязка';
   else if(usable.length>1)decision='вопрос человеку';
@@ -174,7 +181,7 @@ function survey(cwd,{listFile=null,liveList=null,service:scope=null,plan:process
    displayName:entry.displayName||service,
    description:entry.description||'',
    defaultServer:fallback,
-   reference:reference?{name:fallback,...pick(reference)}:null,
+   reference:reference?{name:reference.name,...pick(reference)}:null,
    binding:bound?{server:bound.server,level:bound.level}:null,
    bindingKnown,
    server,
@@ -186,7 +193,7 @@ function survey(cwd,{listFile=null,liveList=null,service:scope=null,plan:process
    // С чем сверялось: имя секции поставки, её адрес (у локального сервера — переменная env вида
    // BITBUCKET_URL, она называется явно) или файл запуска. Без этого «нет дубля» не отличить от
    // «сверять было не с чем».
-   match:!reference?'секции поставки в настройках нет':reference.url?'адрес секции поставки'+(reference.urlKey&&reference.urlKey!=='httpUrl'?' ('+reference.urlKey+')':''):'файл запуска секции поставки',
+   match:!reference?'секции поставки в настройках нет':fromProfile?'адрес выбранного сервера в профиле':reference.url?'адрес секции поставки'+(reference.urlKey&&reference.urlKey!=='httpUrl'?' ('+reference.urlKey+')':''):'файл запуска секции поставки',
    verified:!!reference&&matched,
    // Чем подтверждено состояние: настройки ничего не говорят о подъёме сервера, поэтому поле
    // остаётся 'config', пока не передан ответ клиента.
@@ -234,7 +241,7 @@ function survey(cwd,{listFile=null,liveList=null,service:scope=null,plan:process
  else if(!client.readable)result.clientNote='Файл настроек клиента не читается ('+client.file+'), адреса личных серверов взяты только из ответа клиента: локальный сервер без адреса в нём не опознаётся.';
  // Без файла подтверждений не видно, ждёт ли клиент согласия на проектные секции; это не «всё
  // подтверждено», а «признак недоступен».
- if(!client.approvals.readable)result.approvalsNote='Файл подтверждений клиента не читается ('+client.approvals.file+'), ожидает ли сервер подтверждения — не видно.';
+ if(!client.approvals.readable&&settings.servers.size)result.approvalsNote='Файл подтверждений клиента не читается ('+client.approvals.file+'), ожидает ли сервер подтверждения — не видно.';
  if(!personal)result.ownershipNote=/^team-[a-z0-9]+$/.test(branch)
   ?'Командные подключения задаёт владелец в config/team/config.json. Для личной привязки откройте свою копию в ветке my.'
   :'Для личной привязки откройте свою копию в ветке my. Здесь доступна только сверка.';

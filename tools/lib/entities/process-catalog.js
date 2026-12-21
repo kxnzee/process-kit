@@ -37,7 +37,14 @@ module.exports={catalog};
 if(require.main===module){
  try{
   const args=process.argv.slice(2),options={};
-  for(let i=0;i<args.length;i++){const key=args[i];if(key==='--all'){if(options.all)throw new Error('Arguments');options.all=true;continue;}if(!['--level','--team'].includes(key)||!args[i+1]||args[i+1].startsWith('--')||Object.hasOwn(options,key.slice(2)))throw new Error('Arguments');options[key.slice(2)]=args[++i];}
+  for(let i=0;i<args.length;i++){
+   const key=args[i],name=key.slice(2);
+   if(Object.hasOwn(options,name))throw new Error('Arguments');
+   if(key==='--json'||key==='--all'){options[name]=true;continue;}
+   if(!['--level','--team'].includes(key)||!args[i+1]||args[i+1].startsWith('--'))throw new Error('Arguments');
+   options[name]=args[++i];
+  }
+  delete options.json;
   console.log(JSON.stringify(catalog(process.cwd(),options),null,2));
- }catch{console.error('Не удалось получить каталог процессов. Использование: node tools/kit.js processes [--all] [--level master|team|my] [--team <код>]. Проверьте корень копии и область просмотра.');process.exitCode=1;}
+ }catch{console.error('Не удалось получить каталог процессов. Использование: node tools/kit.js processes [--json] [--all] [--level master|team|my] [--team <код>]. Проверьте корень копии и область просмотра.');process.exitCode=1;}
 }

@@ -40,7 +40,7 @@ approve('rk-bitbucket','rk-email','rk-jira','rk-onework','alternate');
  // Следы клиента читаются из сохранённых файлов: сама проверка не поднимает второй экземпляр
  // клиента (он отказывает на защищённом хранилище) и не читает его служебные файлы.
  write('.gigacode/settings.json',JSON.stringify({mcpServers:{...servers,...remote}}));
- write('.gigacode/tmp/mcp-list.txt',['✓ rk-jira: https://jira.invalid/mcp (http) - connected','✗ rk-bitbucket: node .gigacode/mcp/server-0/dist/index.js (stdio) - failed','прочая строка клиента'].join('\n'));
+ write('.gigacode/tmp/mcp-list.txt',['Configured MCP servers:','✓ rk-jira: https://jira.invalid/mcp (http) - connected','✗ rk-bitbucket: node .gigacode/mcp/server-0/dist/index.js (stdio) - failed','прочая строка клиента'].join('\n'));
  write('.gigacode/tmp/keys-hidden.txt','[REDACTED]\nrk-jira/x-jira-token\n');
  result=await inspect(tmp,{listFile:'.gigacode/tmp/mcp-list.txt',secretFile:'.gigacode/tmp/keys-hidden.txt'});
  check('lifted count is reported and hidden key names give no verdict',()=>{

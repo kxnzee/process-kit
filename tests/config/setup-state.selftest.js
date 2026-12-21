@@ -68,7 +68,7 @@ try{
   assert.ok(result.release.note.includes('Ссылка origin/master в копии не найдена'));
   assert.ok(result.summary.some(row=>row.includes('Версия RocKit не определена')));
   assert.deepEqual(result.known,{profile:'configured',team:'without-team',storage:'local'});
-  assert.deepEqual(result.connections,{tasks:0,code:0,access:'not-checked'});
+  assert.deepEqual(result.connections,{tasks:0,code:0,mcp:0,access:'not-checked'});
   // Среда исполнения во время команд ведёт собственные записи внутри .git (служебные
   // логи .git/ai, заметки refs/notes/ai с их объектами и reflog); инвариант инспекции
   // проверяет все файлы вне .git и защищаемые точки внутри него.
@@ -152,6 +152,14 @@ try{
   assert.ok(result.release.note.includes('Метки выпуска не прочитаны'));
   assert.ok(result.summary.some(row=>row.includes('Версия RocKit не определена')));
   assert.ok(!result.summary.some(row=>row.includes('выпуска в истории копии нет')),'отказ чтения не звучит как «метки нет»');
+ });
+ check('MCP bindings are visible without task or code stores',()=>{
+  write('config/my/config.json',JSON.stringify({...personal(),mcpNames:{'jira-sigma-alias':'private-jira'}}));
+  const result=inspect(tmp);
+  assert.deepEqual(result.connections,{tasks:0,code:0,mcp:1,access:'not-checked'});
+  assert.match(result.summary.join(' '),/привязок MCP/);
+  assert.doesNotMatch(JSON.stringify(result),/private-jira|пока не настроены/);
+  ready();
  });
  check('declared connections do not imply verified access or export addresses',()=>{
   const store={kind:'jira',adapter:'adapters/jira/ADAPTER.md',mcpServer:'jira-sigma-alias',baseUrl:'https://PRIVATE_ENDPOINT.invalid',projects:['P']};
@@ -266,6 +274,8 @@ try{
  check('existing personal branch or config on another branch requires opening it, never recreation',()=>{
   git('switch','master');let result=inspect(tmp);assert.equal(result.personal.state,'outside-personal');
   fs.unlinkSync(myFile);result=inspect(tmp);assert.ok(result.issues.includes('open-existing-personal-copy'));
+  assert.match(result.summary.join(' '),/ветка my уже есть/);
+  assert.doesNotMatch(result.summary.join(' '),/Настройка личной копии не завершена/);
   git('switch','--detach','HEAD');result=inspect(tmp);
   assert.ok(result.issues.includes('open-existing-personal-copy'));
  });
@@ -310,6 +320,7 @@ try{
   assert.equal(status.personal.state,'invalid');
   assert.deepEqual(status.issues,['personal-config-invalid']);
   assert.equal(status.known.storage,storage.mode??'unknown');
+  if(storage.mode==='local'&&storage.repositoryUrl)assert.match(status.summary.join(' '),/storage\.repositoryUrl/);
   assert.ok(!JSON.stringify(status).includes('PRIVATE_REMOTE'));
   assert.equal(fs.readFileSync(myFile,'utf8'),working);
  }

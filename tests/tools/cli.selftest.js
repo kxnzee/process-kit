@@ -15,9 +15,19 @@ try{
   assert.equal(call(['unknown']).status,2);assert.equal(call(['--help']).status,0);
   const processes=call(['processes','--level','master']);assert.equal(processes.status,0,processes.stderr);assert.ok(!JSON.parse(processes.stdout).processes.some(p=>p.name==='example'));
   assert.ok(JSON.parse(call(['processes','--all']).stdout).processes.some(p=>p.name==='example'));
+  assert.deepEqual(JSON.parse(call(['processes','--json','--level','master']).stdout),JSON.parse(processes.stdout));
+  assert.notEqual(call(['processes','--json','--json']).status,0);
  });
  check('public commands resolve entities, inspect config and complete a local process',()=>{
   execFileSync('git',['init'],{cwd:tmp,stdio:'ignore'});
+  write('list.txt','Configured MCP servers:\n');
+  write('keys.txt','');
+  const args=['mcp-check','--list','list.txt','--secrets','keys.txt'];
+  const plain=call(args),json=call([...args,'--json']);
+  assert.equal(json.status,plain.status);
+  assert.deepEqual(JSON.parse(json.stdout),JSON.parse(plain.stdout));
+  assert.equal(call(['mcp-check','--list','--json']).status,2);
+  assert.equal(call(['mcp-check','--json','--json']).status,2);
   write('inspect.json',JSON.stringify({process:'example',level:'master'}));
   const inspected=call(['definition','inspect',path.join(tmp,'inspect.json')]);assert.equal(inspected.status,0,inspected.stderr);assert.equal(JSON.parse(inspected.stdout).definition.status,'parsed');
   assert.equal(call(['check','--root',tmp,'--only','actions']).status,0);

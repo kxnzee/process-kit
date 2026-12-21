@@ -58,7 +58,7 @@ function inspectCopy(cwd,result,releaseGit){
   return readGit(cwd,args,{absent,maxBuffer:history?GIT_MAX_BUFFER:undefined});
  }
  let hasMy=false,clientChanged=false;
- function finish(state){
+ function finish(state,closing=UNFINISHED[state]){
   // Свежесть выпуска не влияет на готовность копии: это отдельный факт, а не причина отказа.
   // Готовая копия называет свой выпуск — установка и обновление должны отдавать одну и ту же версию.
   result.release=releaseState(cwd, releaseGit);
@@ -71,7 +71,7 @@ function inspectCopy(cwd,result,releaseGit){
   }
   if(result.known.team==='without-team')result.summary.push('Выбор «без команды» уже сохранён.');
   if(result.known.team==='selected')result.summary.push('Команда уже выбрана в личных настройках.');
-  if(result.known.storage==='local')result.summary.push('В настройках указано локальное хранение.');
+  if(result.known.storage==='local'&&state!=='invalid')result.summary.push('В настройках указано локальное хранение.');
   if(result.known.storage==='repository'&&state==='ready')result.summary.push('Для личной копии ранее настроен отдельный репозиторий.');
   if(state==='ready'){
    const {tasks,code,mcp}=result.connections;
@@ -89,7 +89,7 @@ function inspectCopy(cwd,result,releaseGit){
    result.personal.configPresent=null;
    if(result.configuration.state==='missing')result.configuration.state='unknown';
    result.summary.push('Личная ветка my уже есть. Сейчас открыта другая ветка. Профиль, защита Git и подключения личной копии ещё не проверены. Создавать копию заново не нужно. Открыть её и проверить настройки?');
-  }else if(!result.personalReady&&UNFINISHED[state])result.summary.push(UNFINISHED[state]);
+  }else if(!result.personalReady&&closing)result.summary.push(closing);
   // Готовая копия уже назвала свою версию строкой выше: повторять её в анонсе нового выпуска
   // значит называть одно число двумя разными словами. Для неготовых состояний «открыт» остаётся.
   if(result.release.newer)result.summary.push('Доступен новый выпуск '+result.release.available+(state==='ready'?'':', открыт '+(result.release.current||'без метки'))+'. Что изменится и стоит ли обновляться — покажет скилл '+UPDATE_SKILL+'.');
@@ -175,13 +175,15 @@ function inspectCopy(cwd,result,releaseGit){
    result.known.savedStorage=saved;
    const history={
     local:'Сохранённый режим тоже локальный.',
-    missing:'В исходном коммите личного профиля ещё нет.',
+    missing:'В последнем коммите личного профиля ещё нет.',
     repository:'Ранее профиль хранился в репозитории. Нужно уточнить, планировалась ли смена режима.',
     unknown:'Прежний режим хранения пока не удалось подтвердить.'
    };
-   result.summary.push('В файле config/my/config.json при локальном хранении лишнее поле storage.repositoryUrl. '+
+   result.summary.push('В личных настройках выбрано локальное хранение. Поле storage.repositoryUrl допустимо только при хранении в репозитории. '+
+    'Адрес репозитория конфиденциален. Для диагностики достаточно имени поля. '+
     history[saved]+(saved==='local'||saved==='missing'?' Достаточно убрать это поле и повторить проверку профиля.':'')+
-    ' Повторная настройка и откат файлов целиком не нужны. Защита Git и подключения ещё не проверены.');
+    ' Заново настраивать копию не нужно. Защита Git и подключения ещё не проверены.');
+   return finish('invalid','Причина ошибки установлена. Проверка завершена без изменений.');
   }
   return finish('invalid');
  }
@@ -228,6 +230,6 @@ function inspectCopy(cwd,result,releaseGit){
 module.exports={inspect};
 if(require.main===module){
  const args=process.argv.slice(2);
- if(args.length>1||(args.length===1&&args[0]!=='--json')){console.error('Использование: node tools/kit.js setup-status [--json]');process.exitCode=2;}
- else{const state=inspect(process.cwd());console.log(JSON.stringify(state,null,2));if(!state.personalReady)process.exitCode=1;}
+ if(args.length>1||(args.length===1&&!['--json','--reply'].includes(args[0]))){console.error('Использование: node tools/kit.js setup-status [--json | --reply]');process.exitCode=2;}
+ else{const state=inspect(process.cwd());console.log(args[0]==='--reply'?state.summary.join('\n'):JSON.stringify(state,null,2));if(!state.personalReady)process.exitCode=1;}
 }

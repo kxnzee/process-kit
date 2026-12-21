@@ -328,13 +328,18 @@ try{
   assert.deepEqual(status.protection,{hooks:null,push:null});
   assert.equal(status.connections.mcp,null);
   if(storage.mode==='local'&&storage.repositoryUrl){
-   assert.match(status.summary.join(' '),/config\/my\/config\.json.*storage\.repositoryUrl/);
+   assert.match(status.summary.join(' '),/storage\.repositoryUrl/);
+   assert.match(status.summary.join(' '),/Адрес репозитория конфиденциален/);
    assert.doesNotMatch(status.summary.join(' '),/settings\.json/);
    assert.equal(status.known.savedStorage,savedStorage);
    const cli=spawnSync(process.execPath,['tools/kit.js','setup-status','--json'],{cwd:tmp,encoding:'utf8'});
    assert.equal(cli.status,1);
    assert.doesNotMatch(cli.stdout+cli.stderr,/private\.invalid|PRIVATE_REMOTE|https?:\/\//i);
    assert.deepEqual(JSON.parse(cli.stdout).summary,status.summary);
+   const reply=spawnSync(process.execPath,['tools/kit.js','setup-status','--reply'],{cwd:tmp,encoding:'utf8'});
+   assert.equal(reply.status,1);
+   assert.equal(reply.stdout.trim(),status.summary.join('\n'));
+   assert.doesNotMatch(reply.stdout+reply.stderr,/private\.invalid|PRIVATE_REMOTE|https?:\/\/|config\.json/i);
   }
   assert.ok(!JSON.stringify(status).includes('PRIVATE_REMOTE'));
   assert.equal(fs.readFileSync(myFile,'utf8'),working);

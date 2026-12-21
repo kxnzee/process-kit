@@ -371,8 +371,9 @@ git push -u origin master-<короткое-имя>
 ## Выпуск тега
 
 ```bash
-tag='<метка выпуска>'
-git checkout master && git pull &&
+tag='<метка выпуска>'  # v<мажор>.<минор>.<патч>
+git checkout master && git pull --ff-only origin master &&
+git merge-base --is-ancestor HEAD FETCH_HEAD &&
 git tag -a -m "$tag — что изменилось" -- "$tag" &&
 git push origin "refs/tags/$tag"
 ```

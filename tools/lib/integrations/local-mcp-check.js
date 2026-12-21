@@ -134,8 +134,13 @@ async function check(cwd,{probe:withProbe=false,listFile=null,secretFile=null,cl
    if(!external.has(item.server))continue;
    const server=servers.find(row=>row.name===item.server);
    const alternatives=item.candidates.filter(row=>row.inSession&&row.server!==item.server).map(row=>row.server);
-   (server.bindings??=[]).push({service:item.service,displayName:item.displayName,
-    alternatives:item.unresolvedServers.length||item.listReason?[]:alternatives});
+   const available=item.unresolvedServers.length||item.listReason?[]:alternatives;
+   (server.bindings??=[]).push({service:item.service,displayName:item.displayName,alternatives:available});
+   if(available.length||!item.inSession){
+    const state=item.inSession?'подключён':server.clientState==='failed'?'отключён':'запуск не подтверждён';
+    hints.push('Для «'+item.displayName+'» выбран '+item.server+' ('+state+'). Подтверждение запуска в проекте не требуется.'+
+     (available.length?' Другие работающие подключения по тому же адресу — '+available.join(', ')+'. Выбор не изменён.':''));
+   }
   }
  }
  const result={status:configReady&&servers.every(server=>['installed','ready','remote','external'].includes(server.status))?'completed':'blocked',probe:withProbe,dataAccess:'not-checked',servers};
@@ -153,7 +158,7 @@ async function check(cwd,{probe:withProbe=false,listFile=null,secretFile=null,cl
  if(absent.length)hints.push('Ближайший шаг: вернуть секции '+absent.join(', ')+' в .gigacode/settings.json — имена берёт справочник поставки этого уровня.');
  if(broken.length)hints.push('Ближайший шаг: сверить форму секций '+broken.join(', ')+' — проверка понимает локальный запуск node <путь>/dist/index.js и удалённый адрес httpUrl/url.');
  const unconfirmed=servers.filter(server=>server.status==='unconfirmed');
- if(unconfirmed.length)hints.push('Клиент не подтвердил запуск выбранных внешних серверов — '+unconfirmed.map(server=>server.name).join(', ')+'. Причина не установлена.');
+ if(unconfirmed.length)hints.push('Запуск внешних серверов не подтверждён ('+unconfirmed.map(server=>server.name).join(', ')+'). Причина не установлена.');
  // Подтверждения и имена ключей относятся к секциям этой копии и берутся из её настроек, поэтому
  // разбираются до остальных выводов: в копии с нераспакованными файлами серверов человеку всё равно
  // нужно знать, под какими именами заводить доступы и какие секции ещё не подтверждены.
@@ -194,7 +199,7 @@ async function check(cwd,{probe:withProbe=false,listFile=null,secretFile=null,cl
   else if(verdict.missing.length)hints.push('Нет заведённых ключей: '+verdict.missing.join(', ')+' — значения вводит хранилище GigaCode под этими именами.');
   else hints.push('Все '+verdict.declared+' объявленных ссылок $secret: найдены в списке ключей клиента; заведены ли значения — сверка не проверяет.');
  }
- if(files.length||absent.length||broken.length){result.hints=hints;return result;}
+ if(!configReady||files.length||absent.length||broken.length){result.hints=hints;return result;}
  // Целые файлы — не доступ. Здесь остаётся то, что проверка сама не видит: поднятые серверы,
  // заведённые значения доступов, согласие человека. Подъём сервера даёт живой список клиента,
  // подъём локального сервера без клиента — --probe, доступность данных — живое чтение системы.

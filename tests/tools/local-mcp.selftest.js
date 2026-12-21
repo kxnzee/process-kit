@@ -143,4 +143,24 @@ approve('rk-bitbucket','rk-email','rk-jira','rk-onework','alternate');
   assert.ok(!selected.servers.some(server=>server.name==='rk-jira'));
   assert.equal(selected.lifted.ready,status==='completed'?1:0);
  }
+ require('node:child_process').execFileSync('git',['init','-q','-b','my'],{cwd:tmp});
+ process.env.GIGACODE_HOME=ctx.path.join(tmp,'profile');
+ const point={httpUrl:'https://demo.invalid/rk-jira'};
+ write('profile/settings.json',JSON.stringify({mcpServers:{alternate:point,other:point,delta:{httpUrl:'https://delta.invalid'}}}));
+ write('client-lift.txt','Configured MCP servers:\n✗ alternate: Disconnected\n✓ other: Connected\n✓ delta: Connected');
+ const live=await inspect(tmp,{cli:ctx.path.join(tmp,'client-cli.js')});
+ check('live diagnostics distinguish the selected account from its working alternative',()=>{
+  const server=live.servers.find(row=>row.name==='alternate');
+  assert.equal(server.approval,'not-gated');
+  assert.deepEqual(server.bindings[0].alternatives,['other']);
+  assert.match(live.hints.join(' '),/выбран alternate .*не требуется.* other/);
+ });
+ write('config/my/config.json','{');
+ write('.gigacode/settings.json',JSON.stringify({mcpServers:{}}));
+ const invalid=await inspect(tmp,{listFile:'listing.txt'});
+ check('an unreadable profile does not produce a misleading connection count',()=>{
+  assert.equal(invalid.status,'blocked');
+  assert.equal(invalid.counts.lifted,null);
+  assert.doesNotMatch(invalid.hints.join(' '),/Поднято 0 из 0/);
+ });
  }finally{ctx.close();}})().catch(error=>{console.error(error);process.exitCode=1;});

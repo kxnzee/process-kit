@@ -34,7 +34,7 @@ function savedStorage(readGit,head){
 // В summary описываем состояние копии без содержимого профиля и сырых ошибок.
 const UNFINISHED={
  missing:'Личная копия ещё не создана. Она будет храниться только на этом компьютере. Выберите команду или продолжите без команды.',
- invalid:'Личные настройки не прошли проверку. До выяснения причины оставьте текущую копию без изменений.',
+ invalid:'Личные настройки не прошли проверку. Готовность копии можно подтвердить только после повторной проверки.',
  incomplete:'Настройка личной копии не завершена. Ближайший шаг — устранить причину из issues.',
  'outside-personal':'Сейчас открыта другая ветка. Уточните, где находится личная копия.'
 };
@@ -160,7 +160,11 @@ function inspectCopy(cwd,result,releaseGit){
   if(error instanceof GitReadError)throw error;
   result.issues.push('personal-config-invalid');
   if(error.code==='LOCAL_REPOSITORY_URL'){
-   result.summary.push('В личном профиле при локальном хранении лишнее поле storage.repositoryUrl. Проверьте прежний режим хранения. Повторная настройка и откат файлов целиком не нужны.');
+   const saved=branch==='my'&&head?savedStorage((args,maxBuffer)=>readGit(cwd,args,{maxBuffer}),head):'unknown';
+   result.summary.push('В личном профиле при локальном хранении лишнее поле storage.repositoryUrl. '+
+    (saved==='local'?'Сохранённый режим тоже локальный. Достаточно убрать только это поле и повторить проверку профиля.':
+     'Перед исправлением нужно уточнить прежний режим хранения.')+
+    ' Повторная настройка и откат файлов целиком не нужны.');
   }
   return finish('invalid');
  }

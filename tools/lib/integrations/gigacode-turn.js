@@ -21,23 +21,6 @@ function projectSlugs(cwd) {
     (process.platform === 'win32' ? dir.toLowerCase() : dir).replace(/[^a-zA-Z0-9]/g, '-')));
 }
 
-// A resumed headless session can reuse its first prompt ID. In that case the
-// latest actual user message identifies the new turn. Never persist its text.
-function currentTurn(cwd, session = process.env.QWEN_CODE_SESSION_ID) {
-  return readTurn(cwd, session);
-}
-
-// Authorize a reply only in the conversation branch where the question was shown.
-function confirmedReply(cwd, decision) {
-  if (!decision?.question) return null;
-  return readTurn(cwd, process.env.QWEN_CODE_SESSION_ID, decision)?.message || null;
-}
-
-function latestUserTurn(cwd) {
-  const turn = readTurn(cwd, process.env.QWEN_CODE_SESSION_ID, null);
-  return turn?.message ? JSON.stringify([turn.session, turn.message]) : null;
-}
-
 // Decode only complete lines. A UTF-8 character may straddle a block boundary.
 function* reverseLines(fd, size) {
   const start = Math.max(0, size - transcriptTailBytes);
@@ -65,64 +48,15 @@ function* reverseLines(fd, size) {
   if (start === 0 && fragments.length) yield Buffer.concat(fragments.reverse()).toString('utf8');
 }
 
-function answeredQuestion(lines, user, { question, confirmation, decision, reference }) {
-  const answer = authoredText(user);
-  let expected = question;
-  if (decision === 'retry') {
-    if (!/^(да|повтори(?:те)?|да[,\s]+повтори(?:те)?|разрешаю|подтверждаю)[.!]?$/iu.test(answer)) return false;
-  } else {
-    if (!['applied', 'not-applied'].includes(decision) || typeof reference !== 'string') return false;
-    if (/^(да|подтверждаю)[.!]?$/iu.test(answer)) {
-      if (!confirmation) return false;
-      expected = confirmation;
-    } else {
-      const label = /^(номер записи|номер отказа|номер|ссылка|№)\s*[:№]?\s+/iu.exec(answer);
-      if (label) {
-        const kind = label[1].toLowerCase();
-        if (kind === 'номер записи' && decision !== 'applied' || kind === 'номер отказа' && decision !== 'not-applied') return false;
-      }
-      if (answer.slice(label?.[0].length || 0) !== reference || !/^\S+$/u.test(reference)) return false;
-      if (!label && !/(?:[0-9]|[a-z][:/_-][a-z0-9])/iu.test(reference) && !(URL.canParse(reference) && /^https?:\/\//iu.test(reference))) return false;
-    }
-  }
-  let parent = user.parentUuid;
-  if (!parent) return false;
-  for (const line of lines) {
-    if (!line.trim()) continue;
-    const record = JSON.parse(line);
-    if (record.uuid !== parent) continue;
-    if (record.sessionId !== user.sessionId || record.isSidechain || record.forkedFrom || record.agentName || record.backgroundTurn) return false;
-    if (record.type === 'system') { parent = record.parentUuid; if (!parent) return false; continue; }
-    if (record.type !== 'assistant' || record.message?.role !== 'model') return false;
-    const parts = record.message.parts;
-    if (!Array.isArray(parts) || parts.some(part => part.functionCall || part.functionResponse)) return false;
-    const visible = parts.filter(part => !part.thought && typeof part.text === 'string').map(part => part.text).join('').trim();
-    return visible === expected;
-  }
-  return false;
-}
-
-function activeRuntime(profile) {
-  if (process.env.GIGACODE_RUNTIME_DIR) return process.env.GIGACODE_RUNTIME_DIR;
-  try {
-    const settings = JSON.parse(fs.readFileSync(path.join(profile, 'settings.json'), 'utf8'));
-    const runtime = settings.advanced?.runtimeOutputDir;
-    if (!runtime) return profile;
-    const dir = runtime.replace(/^~(?=[/\\]|$)/, os.homedir());
-    return path.isAbsolute(dir) ? dir : null;
-  } catch (error) {
-    return error.code === 'ENOENT' ? profile : null;
-  }
-}
-
-function readTurn(cwd, session, reply) {
-  const strict = reply !== undefined;
+// A resumed headless session can reuse its first prompt ID. In that case the
+// latest actual user message identifies the new turn. Never persist its text.
+function currentTurn(cwd, session = process.env.QWEN_CODE_SESSION_ID) {
   const prompt = process.env.QWEN_CODE_PROMPT_ID || null;
   if (!session || !/^[\w-]+$/.test(session)) return null;
   const owner = { session, prompt, message: null };
   const home = path.join(os.homedir(), '.gigacode');
   const profile = (process.env.GIGACODE_HOME || home).replace(/^~(?=[/\\]|$)/, os.homedir());
-  const candidates = strict ? [activeRuntime(profile)] : [process.env.GIGACODE_RUNTIME_DIR, profile, home];
+  const candidates = [process.env.GIGACODE_RUNTIME_DIR, profile, home];
   const roots = new Set(candidates.filter(Boolean));
   const slugs = projectSlugs(cwd);
   const files = [];
@@ -139,11 +73,10 @@ function readTurn(cwd, session, reply) {
       if (!stat.isFile()) continue;
       const lines = reverseLines(fd, stat.size);
       for (const line of lines) {
-        if (!line.trim() || (!strict && !line.includes('"real_user"'))) continue;
+        if (!line.includes('"real_user"')) continue;
         let record;
-        try { record = JSON.parse(line); } catch { if (strict) return null; continue; }
+        try { record = JSON.parse(line); } catch { continue; }
         if (!isUserTurn(record, session)) continue;
-        if (strict && (!isAuthoredReply(record) || (reply && !answeredQuestion(lines, record, reply)))) return null;
         if (typeof record.uuid !== 'string') continue;
         return { ...owner, message: record.uuid };
       }
@@ -159,14 +92,6 @@ function isUserTurn(record, session) {
   return record?.sessionId === session && record.type === 'user' && record.provenance === 'real_user' &&
     record.message?.role === 'user' && !record.backgroundTurn && !record.isSidechain &&
     !record.forkedFrom && !record.agentName;
-}
-
-// Call after isUserTurn, so an ineligible newer user turn invalidates an older reply.
-function isAuthoredReply(record) {
-  return typeof record.uuid === 'string' && Boolean(record.uuid.trim()) &&
-    (!record.subtype || record.subtype === 'mid_turn_user_message') &&
-    ![record.source, record.promptSource, record.origin?.kind].includes('cron') &&
-    !record.systemPayload?.attachmentReferences?.length;
 }
 
 const BUILTIN_CONTEXT = /<qwen:(user-prompt-submit-context|session-start-context)\b[^>]*>[\s\S]*?<\/qwen:\1>/gi;
@@ -211,4 +136,4 @@ function sameTurn(first, second) {
   return first.message && second.message ? first.message === second.message : first.prompt === second.prompt;
 }
 
-module.exports = { currentTurn, sameTurn, isUserTurn, authoredText, questionAnswer, confirmedReply, latestUserTurn };
+module.exports = { currentTurn, sameTurn, isUserTurn, authoredText, questionAnswer };

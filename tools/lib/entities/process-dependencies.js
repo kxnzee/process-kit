@@ -54,10 +54,10 @@ function stepParams(params,step,overrides={},artifacts={},defaults={}){
  const scope={...defaults,...params,...overrides};
  return {...scope,...Object.fromEntries(Object.entries(step.params).map(([key,value])=>[key,bind(value,scope,artifacts)])),...overrides};
 }
-function childParams(cwd,parent,step,params,artifacts={},overrides={}){
+function childParams(cwd,parent,step,params,artifacts={},overrides={},resolveParams=declaredParams){
  const child=processModel(fs.readFileSync(inside(cwd,`processes/${step.ref}/PROCESS.md`),'utf8'));
  const scope={...params,...overrides};
- return {...params,...declaredParams(cwd,step.ref,child),...Object.fromEntries(Object.entries(step.params).map(([key,value])=>[key,bind(value,scope,artifacts)])),...overrides};
+ return {...params,...resolveParams(cwd,step.ref,child),...Object.fromEntries(Object.entries(step.params).map(([key,value])=>[key,bind(value,scope,artifacts)])),...overrides};
 }
 // Файл настроек ближнего уровня заменяет процессу его собственные значения params,
 // но не то, что в него передал вызывающий процесс или человек явным аргументом.
@@ -67,6 +67,7 @@ function processSettings(cwd,name,model){
 function declaredParams(cwd,name,model){
  return {...model.data.params,...processSettings(cwd,name,model).params};
 }
+const resourceParams=['resultContract','rulesFile','rendererFile','templateFile','queryFile','styleFile'];
 // Explicit data inputs are pinned by each Run, but are not executable definition resources.
 // Keep this inventory static: no runtime hooks or user-selected modules are loaded here.
 function runtimeInputFiles(cwd,name,params={},overrides=params){
@@ -77,7 +78,7 @@ function runtimeInputFiles(cwd,name,params={},overrides=params){
   if(stack.includes(name)||stack.length>=maxDepth)throw new Error('Цикл или глубина подпроцессов');
   const model=processModel(fs.readFileSync(inside(cwd,`processes/${name}/PROCESS.md`),'utf8'));
   const inputs=model.data.runtimeInputs||[],declared=model.data.params||{},values={...declaredParams(cwd,name,model),...inherited};
-  if(!Array.isArray(inputs)||new Set(inputs).size!==inputs.length||inputs.some(key=>typeof key!=='string'||!Object.hasOwn(declared,key)||['dataFile','input','resultContract','rulesFile','rendererFile','templateFile','queryFile','styleFile'].includes(key)))throw new Error('runtimeInputs: нужны уникальные имена объявленных параметров данных');
+  if(!Array.isArray(inputs)||new Set(inputs).size!==inputs.length||inputs.some(key=>typeof key!=='string'||!Object.hasOwn(declared,key)||['dataFile','input',...resourceParams].includes(key)))throw new Error('runtimeInputs: нужны уникальные имена объявленных параметров данных');
   for(const key of inputs){
    const file=values[key];if(file==='')continue;
    if(typeof file!=='string'||!file.startsWith(`processes/${name}/data/`)||!/\.(json|xlsx)$/i.test(file)||file.includes('\\')||file.split('/').some(part=>!part||part==='.'||part==='..'))throw new Error('runtimeInputs: нужен JSON/XLSX из data/ своего процесса: '+key);
@@ -86,7 +87,7 @@ function runtimeInputFiles(cwd,name,params={},overrides=params){
   for(const step of model.steps.filter(step=>step.kind==='action')){
    const meta=action(cwd,step.ref),effective=stepParams(values,step,overrides,{},meta.defaults);
    for(const file of meta.requiresFiles||[])protectedFiles.add(file);
-   for(const key of ['resultContract','rulesFile','rendererFile','templateFile','queryFile','styleFile'])if(typeof effective[key]==='string')protectedFiles.add(effective[key]);
+   for(const key of resourceParams)if(typeof effective[key]==='string')protectedFiles.add(effective[key]);
    for(const file of Object.values(meta.contracts))if(file!=='text')protectedFiles.add(`actions/${step.ref}/${file}`);
   }
   const children=new Set(model.data.requires?.processes||[]);
@@ -109,18 +110,26 @@ function runtimeFiles(cwd){
 }
 // Static owner inventory: safe to compare before loading any definition hooks.
 function definitionFiles(cwd,name,params={},overrides=params){
+ return staticFiles(cwd,name,{params,overrides});
+}
+function staticFiles(cwd,name,{params={},overrides=params,resolveParams=declaredParams,onProcess,onResource}={}){
  const files=new Set(),maxDepth=require('../config/config').loadMaster(cwd).execution.maxProcessDepth;
  function tree(folder){for(const entry of fs.readdirSync(inside(cwd,folder),{withFileTypes:true})){const file=folder+'/'+entry.name;if(file.endsWith('/publication.json'))continue;if(entry.isDirectory())tree(file);else{inside(cwd,file);files.add(file);}}}
  function visit(name,inherited,stack=[]){
   if(!NAME.test(name||''))throw new Error('Неверное имя процесса');
   if(stack.includes(name)||stack.length>=maxDepth)throw new Error('Цикл или глубина подпроцессов');
   const file=`processes/${name}/PROCESS.md`;files.add(file);
-  const model=processModel(fs.readFileSync(inside(cwd,file),'utf8')),values={...declaredParams(cwd,name,model),...inherited};
+  const model=processModel(fs.readFileSync(inside(cwd,file),'utf8')),values={...resolveParams(cwd,name,model),...inherited};
+  onProcess?.(name,model,values);
   if(model.data.authoringPlan!==undefined)files.add(require('./authoring-plan').file(name));
   if(model.data.branchRule)tree(`processes/${name}/rules`);
   for(const ref of model.data.requires?.actions||[]){if(!NAME.test(ref))throw new Error('Неверное действие');tree('actions/'+ref);}
   for(const step of model.steps.filter(s=>s.kind==='action')){
    const meta=action(cwd,step.ref),effective=stepParams(values,step,overrides,{},meta.defaults);
+   if(onResource){
+    for(const file of meta.requiresFiles||[])onResource(name,file);
+    for(const key of resourceParams)if(meta.consumes.params.includes(key)&&typeof effective[key]==='string')onResource(name,effective[key]);
+   }
    for(const key of ['rulesFile','rendererFile'])if(meta.consumes.params.includes(key)&&effective[key]!==undefined){
     const selected=require('../actions/action-support').resource(cwd,name,effective[key],model.data.requires);
     if(!/^(processes|actions)\/[a-z0-9][a-z0-9-]*\/.+\.js$/.test(selected))throw new Error(key+': нужен JS-модуль владельца Process/Action');
@@ -129,8 +138,8 @@ function definitionFiles(cwd,name,params={},overrides=params){
    }
   }
   const declared=new Set(model.data.requires?.processes||[]);
-  for(const step of model.steps.filter(s=>s.kind==='process')){declared.delete(step.ref);visit(step.ref,childParams(cwd,model,step,values,{},overrides),[...stack,name]);}
-  for(const ref of declared)visit(ref,childParams(cwd,model,{ref,params:{}},values,{},overrides),[...stack,name]);
+  for(const step of model.steps.filter(s=>s.kind==='process')){declared.delete(step.ref);visit(step.ref,childParams(cwd,model,step,values,{},overrides,resolveParams),[...stack,name]);}
+  for(const ref of declared)visit(ref,childParams(cwd,model,{ref,params:{}},values,{},overrides,resolveParams),[...stack,name]);
  }
  visit(name,params);return [...files].sort();
 }
@@ -207,4 +216,4 @@ function resultPorts(cwd,name,stack=[]){
  }
  visit(model.entry,null);return [...found];
 }
-module.exports={processSettings,declaredParams,runtimeInputFiles,literalParams,runtimeFiles,definitionFiles,dependencies,action,bind,stepParams,childParams,resultPorts};
+module.exports={processSettings,declaredParams,runtimeInputFiles,literalParams,runtimeFiles,definitionFiles,staticFiles,dependencies,action,bind,stepParams,childParams,resultPorts};

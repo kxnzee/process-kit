@@ -111,6 +111,20 @@ try {
     const personal = kit(sender, 'share-plan', '--process', name);
     assert.deepEqual(personal.files.map(item => item.path).sort(), expected);
     assert.deepEqual(personal.missing, []);
+    // Рукописный черновик без плана получает путь текста из самого шага.
+    write('sender/' + dir + 'PROCESS.md', portable.replace(/^authoringPlan:.*\n/m, ''));
+    const explicit = kit(sender, 'share-plan', '--process', name);
+    assert.ok(explicit.files.some(item => item.path === data));
+    const library = 'processes/my-library/data/source.txt';
+    write('sender/' + library, 'text');
+    write('sender/' + dir + 'PROCESS.md', portable.replace(/^authoringPlan:.*\n/m, '').replace(data, library));
+    assert.ok(kit(sender, 'share-plan', '--process', name).files.some(item => item.path === library));
+    const copied = 'actions/my-text/ACTION.md';
+    write('sender/' + copied, fs.readFileSync(path.join(source, 'actions/edit-text/ACTION.md'), 'utf8')
+      .replace('name: edit-text', 'name: my-text'));
+    write('sender/' + dir + 'PROCESS.md', portable.replace(/^authoringPlan:.*\n/m, '').replaceAll('edit-text', 'my-text'));
+    const renamed = kit(sender, 'share-plan', '--process', name);
+    assert.ok(renamed.files.some(item => item.path === data));
     const localInput = dir + 'data/local.json';
     plan.dataFiles.push('data/local.json');
     write('sender/' + localInput, '{}');
@@ -121,6 +135,21 @@ try {
     const local = kit(sender, 'share-plan', '--process', name);
     assert.ok(local.missing.some(item => item.path === localInput && /входные данные/.test(item.reason)));
     assert.ok(!local.files.some(item => item.path === localInput));
+    // Переданный родителем параметр не делает локальный вход подпроцесса общим.
+    const parent = { resultName: 'out.md', dataFiles: [], steps: [
+      { name: 'nested', process: name, artifact: 'short', next: 'end', params: { rowsFile: dir + 'data/other.json' } },
+    ] };
+    write('sender/processes/my-parent/PROCESS.md', authoring.build('my-parent', parent, sender));
+    write('sender/' + authoring.file('my-parent'), authoring.encode(parent));
+    const nested = kit(sender, 'share-plan', '--process', 'my-parent');
+    assert.ok(nested.missing.some(item => item.path === localInput && /входные данные/.test(item.reason)));
+    assert.ok(!nested.files.some(item => item.path === localInput));
+    const alias = dir + 'data/LOCAL.json';
+    if (fs.existsSync(path.join(sender, alias))) {
+      write('sender/' + dir + 'config/my.json', JSON.stringify({ rowsFile: alias }));
+      const result = kit(sender, 'share-plan', '--process', name);
+      assert.ok(result.missing.some(item => item.path === localInput && /входные данные/.test(item.reason)));
+    }
     plan.dataFiles.pop();
     const required = 'actions/my-draft-edit/outputs/input.txt';
     const action = fs.readFileSync(path.join(source, 'actions/edit-text/ACTION.md'), 'utf8');
@@ -133,6 +162,64 @@ try {
     write('sender/' + authoring.file(name), authoring.encode(plan));
     const blocked = kit(sender, 'share-plan', '--process', name);
     assert.ok(blocked.missing.some(item => item.path === required && /запрещён/.test(item.reason)));
+  });
+  check('a draft includes declared checks and the files referenced by its rules manifest', () => {
+    const dir = 'processes/my-audit/', checks = dir + 'data/checks.json', manifest = dir + 'data/list.json';
+    const rule = dir + 'data/check.md';
+    for (const ref of ['check-fields', 'check-rules']) {
+      write('sender/actions/' + ref + '/ACTION.md', fs.readFileSync(path.join(source, 'actions', ref, 'ACTION.md')));
+    }
+    write('sender/' + dir + 'PROCESS.md', [
+      '---', 'name: my-audit', 'entry: fields', 'requires:', '  actions: [check-fields, check-rules]', '---',
+      '## Шаги', '### fields', '- действие: check-fields', '- параметры:', '  - `checksFile: ' + checks + '`',
+      '- артефакт: fields', '- следующий: rules', '### rules', '- действие: check-rules', '- параметры:',
+      '  - `manifestFile: ' + manifest + '`', '- артефакт: rules', '- следующий: end', '### end', '',
+    ].join('\n'));
+    write('sender/' + checks, '{}');
+    write('sender/' + manifest, JSON.stringify([{ field: 'description', rulesFile: rule }]));
+    const inspect = () => kit(sender, 'share-plan', '--process', 'my-audit');
+    assert.ok(inspect().missing.some(item => item.path === rule));
+    write('sender/' + rule, '1. Вопрос');
+    assert.deepEqual(inspect().files.map(item => item.path).sort(), [dir + 'PROCESS.md', checks, manifest, rule].sort());
+  });
+  check('fixed data travels with the draft, runtime inputs stay local without blocking it', () => {
+    const dir = 'processes/my-table/', table = dir + 'data/rows.json';
+    const action = 'actions/read-score-table/ACTION.md';
+    write('sender/' + action, fs.readFileSync(path.join(source, action), 'utf8')
+      .replace('tools/lib/actions/action-support.js', 'tools/kit.js, docs/architecture.md'));
+    const text = [
+      '---', 'name: my-table', 'entry: table', 'runtimeInputs: [rowsFile]', 'params:', '  rowsFile: ' + table,
+      'requires:', '  actions: [read-score-table]', '---', '## Шаги', '### table', '- действие: read-score-table',
+      '- параметры:', '  - `scoreFile: {params.rowsFile}`', '- артефакт: scores', '- следующий: end', '### end', '',
+    ].join('\n');
+    write('sender/' + dir + 'PROCESS.md', text);
+    write('sender/' + table, '{}');
+    git(sender, 'add', '-f', '--', dir);
+    git(sender, 'commit', '-qm', 'table');
+    const inspect = () => kit(sender, 'share-plan', '--process', 'my-table');
+    const local = inspect();
+    assert.equal(local.ready, true);
+    assert.ok(!local.files.some(item => item.path === table));
+    assert.ok(local.excluded.some(item => item.path === table));
+    write('sender/' + dir + 'PROCESS.md', text.replace('{params.rowsFile}', table));
+    assert.ok(inspect().missing.some(item => item.path === table));
+    write('sender/' + dir + 'PROCESS.md', text.replace('runtimeInputs: [rowsFile]', ''));
+    assert.ok(inspect().files.some(item => item.path === table));
+    write('sender/' + dir + 'PROCESS.md', text.replace('entry: table', 'entry: table\nbranchRule: rules/branches.js'));
+    assert.ok(inspect().missing.some(item => item.path === dir + 'rules/branches.js'));
+    const parent = text.replace('actions: [read-score-table]', 'processes: [my-reader]')
+      .replace('действие: read-score-table', 'процесс: my-reader');
+    write('sender/processes/my-reader/PROCESS.md', text.replace('name: my-table', 'name: my-reader')
+      .replace('runtimeInputs: [rowsFile]', '').replace('rowsFile: ' + table, 'scoreFile: ""')
+      .replace('{params.rowsFile}', '{params.scoreFile}'));
+    write('sender/' + dir + 'PROCESS.md', parent);
+    git(sender, 'add', '-f', '--', dir + 'PROCESS.md', 'processes/my-reader/PROCESS.md');
+    git(sender, 'commit', '-qm', 'nested table');
+    const nested = inspect();
+    assert.ok(nested.ready && nested.files.some(item => item.path === 'processes/my-reader/PROCESS.md'));
+    assert.ok(!nested.files.some(item => item.path === table));
+    write('sender/' + dir + 'PROCESS.md', parent.replace('{params.rowsFile}', table));
+    assert.ok(inspect().missing.some(item => item.path === table));
   });
   const unpacked = path.join(tmp, 'unpacked');
   fs.mkdirSync(unpacked);
@@ -164,16 +251,32 @@ try {
     assert.deepEqual(fs.readFileSync(index), bytes);
     assert.equal(git(cwd, 'branch', '--show-current').trim(), 'my');
   });
+  check('local deletions are conflicts, new incoming paths are not', () => {
+    for (const staged of [false, true]) {
+      const cwd = path.join(tmp, 'deleted-' + staged);
+      git(tmp, 'clone', '-q', '--no-local', receiver, cwd);
+      fs.unlinkSync(path.join(cwd, resource));
+      if (staged) git(cwd, 'add', '-u', '--', resource);
+      const initial = work(cwd);
+      const result = kit(cwd, 'share-apply', archive);
+      assert.match(result.conflicts.find(item => item.path === resource).reason, /удалён/);
+      assert.ok(!result.conflicts.some(item => item.path === route));
+      assert.deepEqual(work(cwd), initial);
+    }
+  });
   if (process.platform !== 'win32') check('a standalone bundle reports an unstaged executable bit only when Git tracks it', () => {
-    for (const track of [false, true]) {
-      const cwd = path.join(tmp, 'mode-' + track);
-      write('mode-' + track + '/' + resource, 'same\n');
+    for (const track of [false, true]) for (const tracked of [false, true]) {
+      const folder = 'mode-' + track + '-' + tracked;
+      const cwd = path.join(tmp, folder);
+      write(folder + '/' + resource, 'same\n');
       git(cwd, 'init', '-q', '-b', 'my');
       git(cwd, 'config', 'core.filemode', String(track));
       git(cwd, 'config', 'core.autocrlf', 'false');
-      git(cwd, 'add', '--', resource);
-      git(cwd, 'update-index', '--chmod=+x', '--', resource);
-      git(cwd, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgSign=false', 'commit', '-qm', 'mode');
+      if (tracked) {
+        git(cwd, 'add', '--', resource);
+        git(cwd, 'update-index', '--chmod=+x', '--', resource);
+      }
+      git(cwd, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgSign=false', 'commit', '--allow-empty', '-qm', 'mode');
       fs.chmodSync(path.join(cwd, resource), 0o644);
       const initial = work(cwd);
       const result = kit(cwd, 'share-apply', standalone);
@@ -197,7 +300,7 @@ try {
       branch, bundle, bundleSha256: digest(fs.readFileSync(path.join(cwd, bundle))),
       files: { [route]: digest(fs.readFileSync(path.join(cwd, route))) } };
     for (const file of [privateFile, nestedSettings, rules + '.env', rules + 'OUTPUTS\\sample.txt', rules + 'outputs. /log',
-      rules + '../../other/file', rules + '.git/config', 'processes/my-review/CONFIG/TEAM.JSON']) {
+      'processes/my-review/publication.json', rules + 'aux.txt', rules + '../../other/file', rules + '.git/config', 'processes/my-review/CONFIG/TEAM.JSON']) {
       write('foreign/my-share-my-review.json', JSON.stringify({ ...manifest, files: { ...manifest.files, [file]: digest('{}') } }));
       assert.throws(() => kit(receiver, 'share-apply', path.join(cwd, bundle)), /вне личного слоя/);
     }

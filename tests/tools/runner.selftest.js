@@ -10,8 +10,6 @@ try{
   const args=['--level','master','--team','scope-probe'];
   const result=spawnSync(process.execPath,[path.join(tmp,'tests/run.js'),...args],{cwd:tmp,encoding:'utf8'});
   assert.equal(result.status,0,result.stdout+result.stderr);
-  assert.match(result.stdout,/^\[duration\] \d+ ms tools\/lib\/validation\/validate\.js$/m);
-  assert.match(result.stdout,/^\[duration\] \d+ ms tests\/scope\.selftest\.js$/m);
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(tmp,'validation-args.json'),'utf8')),args);
  });
  check('unsupported or incomplete test options fail before running validation or selftests',()=>{
@@ -26,7 +24,6 @@ try{
   write('tests/silent-failure.selftest.js','process.exit(37);\n');
   const result=spawnSync(process.execPath,[path.join(tmp,'tests/run.js')],{cwd:tmp,encoding:'utf8'});
   assert.notEqual(result.status,0);
-  assert.match(result.stdout,/^\[duration\] \d+ ms tests\/silent-failure\.selftest\.js$/m);
   assert.match(result.stdout+result.stderr,/exit=37/);
  });
 }finally{c.close();}

@@ -18,7 +18,6 @@
 // Отсутствие файла отличается от ошибки обращения — это разный исход для человека.
 const fs = require('node:fs'), path = require('node:path');
 
-const { openRun, writeInputs } = require('../../../tools/lib/integrations/action-inputs');
 const SAFE = require('../../../tools/lib/core/safe-path');
 const { toLocalStamp, minutes, sanitizeAddress, people, addDays, wantedList } = require('../runtime');
 // Флаг сводки: посчитать те же блоки теми же разборщиками и показать числа по дням, ничего
@@ -29,7 +28,15 @@ const SUMMARY = process.argv.slice(2).some((a) => a === '--сводка' || a ==
 const SAVE = process.argv.slice(2).some((a) => a === '--сохранить' || a === '--save');
 
 function runContext(value, cwd = process.cwd(), needCard = true) {
-  return openRun(cwd, value, needCard ? 'read-calendars' : null);
+  const raw = String(value || '').replace(/\\/g, '/').replace(/\/$/, '').replace(/\/\.run$/, '');
+  const output = path.basename(raw);
+  if (!require('../../../tools/lib/core/paths').validRunFolderName(output)) throw new Error('Нужен точный output прогона');
+  const folder = SAFE.inside(cwd, 'outputs/' + output);
+  if (raw !== output && path.resolve(cwd, raw) !== path.resolve(folder)) throw new Error('Путь должен указывать на outputs/<output> этой копии');
+  const dir = SAFE.inside(folder, '.run');
+  const state = JSON.parse(fs.readFileSync(SAFE.inside(dir, 'state.json'), 'utf8'));
+  const card = needCard ? require('../../../tools/lib/integrations/gigacode-run').run(cwd, 'next', { output }) : null;
+  return { output, dir, state, card };
 }
 
 // Ответ инструмента отличается от отказа обращения: пустой список при успешном вызове — это
@@ -231,7 +238,10 @@ function main() {
     }, null, 1));
     return;
   }
-  const { spec, files } = writeInputs(ctx, 'busy-map.json', value);
+  fs.mkdirSync(path.join(ctx.dir, 'inputs'), { recursive: true });
+  fs.writeFileSync(path.join(ctx.dir, 'inputs', 'busy-map.json'), JSON.stringify(value, null, 1));
+  const spec = { ...ctx.card.save, content: value };
+  fs.writeFileSync(path.join(ctx.dir, 'inputs', `save-${spec.step}.json`), JSON.stringify(spec));
 
   // --сохранить: тот же save через контроллер, что исполнитель набрал бы вручную. Spec взят из
   // карточки этого вызова, поэтому attemptId соответствует текущей попытке шага.
@@ -253,7 +263,7 @@ function main() {
     мягкихБлоков: люди.reduce((n, one) => n + one.встречи.filter((m) => m.мягкий).length, 0),
     отменённыхБлоков: люди.reduce((n, one) => n + one.встречи.filter((m) => m.отменена).length, 0),
     ...(сохранение ? { сохранение } : {}),
-    файлы: files.filter(file => fs.existsSync(path.join(ctx.dir, file)))
+    файлы: ['inputs/busy-map.json', `inputs/save-${spec.step}.json`]
   }, null, 1));
 }
 

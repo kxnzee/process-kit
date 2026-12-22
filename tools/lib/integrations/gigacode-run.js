@@ -15,7 +15,7 @@ function environment(mode){
   }
  };
 }
-function run(cwd,command,spec,source){
+function run(cwd,command,spec){
  if(!commands.includes(command))throw new Error('Неизвестная операция run');
  if(!spec||typeof spec!=='object'||Array.isArray(spec))throw new Error('Нужен объект spec');
  if(command!=='start'){
@@ -28,30 +28,25 @@ function run(cwd,command,spec,source){
   require('../entities/process-facts').assertDiagnosticAccess(cwd,spec.output);
   return require('../runtime/diagnostics').report(cwd,spec.output);
  }
- const {assertAccess,assertRunAccess}=require('../entities/process-facts');
- if(command==='start')assertAccess(cwd,spec.process,{...spec.params,...spec.explicitParams},spec.files);
+ const access=state=>require('../entities/process-facts').assertAccess(cwd,state.identity.process,state.identity.params,state.identity.extraFiles);
+ if(command==='start')require('../entities/process-facts').assertAccess(cwd,spec.process,{...spec.params,...spec.explicitParams},spec.files);
  else {
   const {inside}=require('../core/safe-path'),dir=inside(cwd,`outputs/${spec.output}/.run`);
   const stateFile=inside(dir,'state.json'),transaction=inside(dir,'transaction.json');
-  if(fs.existsSync(stateFile))assertRunAccess(cwd,JSON.parse(fs.readFileSync(stateFile,'utf8')));
+  if(fs.existsSync(stateFile))access(JSON.parse(fs.readFileSync(stateFile,'utf8')));
   else if(command!=='recover'||!fs.existsSync(transaction))throw new Error('Состояние отсутствует: требуется run recover');
   // Admission is pure. The existing Controller alone validates/restores the transaction.
-  if(command==='recover'&&fs.existsSync(transaction))assertRunAccess(cwd,JSON.parse(JSON.parse(fs.readFileSync(transaction,'utf8')).state));
+  if(command==='recover'&&fs.existsSync(transaction))access(JSON.parse(JSON.parse(fs.readFileSync(transaction,'utf8')).state));
  }
  const options=environment(spec.mode);
  if(command==='start')return controller.start(cwd,spec,options);
  if(command==='execute')return controller.execute(cwd,spec,options);
- const cleanup=command==='save' ? require('./save-file').cleanupAfterSave(cwd,spec,source) : null;
- const result=controller.operation(cwd,command,spec,options);
- cleanup?.();
- return result;
+ return controller.operation(cwd,command,spec,options);
 }
 module.exports={run};
 if(require.main===module){try{
- const [command,...args]=process.argv.slice(2),usage='node tools/kit.js run <'+commands.join('|')+'> <spec.json>|--stdin|--output <имя> [--step <шаг>] [--attempt-id <id>] [--artifact <артефакт>] [--result-name <файл>] [--full]';
+ const [command,...args]=process.argv.slice(2),usage='node tools/kit.js run <'+commands.join('|')+'> <spec.json>|--stdin|--output <имя> [--step <шаг>] [--attempt-id <id>] [--result-name <файл>] [--full]';
  if(!commands.includes(command))throw new Error(usage);
- const flags={'--output':'output','--step':'step','--attempt-id':'attemptId','--result-name':'resultName'};
- if(command==='publish')Object.assign(flags,{'--artifact':'artifact','--result-name':'name'});
- const {spec,full,source=null}=require('../core/cli-spec').readSpec(args,{usage,allowFull:true,flags});
- const response=run(root(),command,spec,source);console.log(JSON.stringify(full?response:controller.brief(command,response),null,full?2:undefined));
+ const {spec,full}=require('../core/cli-spec').readSpec(args,{usage,allowFull:true,flags:{'--output':'output','--step':'step','--attempt-id':'attemptId','--result-name':'resultName'}});
+ const response=run(root(),command,spec);console.log(JSON.stringify(full?response:controller.brief(command,response),null,full?2:undefined));
 }catch(error){console.error(error.message);if(error.summaryFile)console.error('Итог: '+error.summaryFile);process.exitCode=1;}}

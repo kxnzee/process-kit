@@ -16,15 +16,10 @@ const GIT_READ_ONLY = { ...process.env, GIT_OPTIONAL_LOCKS: '0', GIT_NO_LAZY_FET
 function gitRunner(cwd) {
   return (...args) => {
     const argv = args[0] === 'status' ? ['--no-optional-locks', ...args] : args;
-    // У --is-ancestor ответ задаёт код выхода. Только код 1 означает «нет».
-    const ancestry = args[0] === 'merge-base' && args[1] === '--is-ancestor';
     try {
-      const output = execFileSync('git', argv, { cwd, env: GIT_READ_ONLY, stdio: ['ignore', 'pipe', 'pipe'],
-        timeout: GIT_TIMEOUT_MS, killSignal: 'SIGKILL', maxBuffer: 512 * 1024 * 1024 });
-      return ancestry ? true : output.toString();
-    } catch (error) {
-      return ancestry && error.status === 1 && !error.code ? false : null;
-    }
+      return execFileSync('git', argv, { cwd, env: GIT_READ_ONLY, stdio: ['ignore', 'pipe', 'pipe'],
+        timeout: GIT_TIMEOUT_MS, killSignal: 'SIGKILL', maxBuffer: 512 * 1024 * 1024 }).toString();
+    } catch { return null; }
   };
 }
 

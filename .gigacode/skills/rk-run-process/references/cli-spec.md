@@ -1,17 +1,12 @@
 # CLI, параметры и результат
 
-Простые операции вызывай по одной из корня репозитория. Подставляй имя output из
-карточки без префикса `outputs/`. Сохраняй указанный порядок флагов.
+Из корня репозитория простые операции вызывай без spec-файла:
 
 ```text
 node tools/kit.js run next --output <output>
 node tools/kit.js run begin --output <output> --step <step>
 node tools/kit.js run execute --output <output> --step <step>
-node tools/kit.js run enter --output <output> --step <step>
-node tools/kit.js run leave --output <output>
-node tools/kit.js run recover --output <output>
 node tools/kit.js run finish --output <output> --result-name <имя-файла>
-node tools/kit.js run publish --output <output> --artifact <артефакт> --result-name <имя-файла>
 ```
 
 Поля бери из карточки, не угадывай. `output` — имя папки, например
@@ -21,25 +16,7 @@ node tools/kit.js run publish --output <output> --artifact <артефакт> --
 `slug` либо явный `output`. Для уже начатой попытки передай `--attempt-id` из
 карточки. По умолчанию ответ компактный; `--full` возвращает полный снимок.
 
-## Сохранение результата шага
-
-1. Если действие уже сохранило результат, продолжай с `next`. Если помощник
-   подготовил `save-<step>.json`, используй его путь без копирования.
-2. Иначе возьми карточку `save` текущего шага целиком, добавь `content`, а для
-   подтверждённой внешней записи ещё и `effect` по правилам ниже. Для `write_file`
-   укажи абсолютный `file_path` до `<outputDir>/.run/inputs/save-<attemptId>.json`.
-   Возьми `outputDir` и идентификатор попытки из карточки. В `content` передай
-   сериализованный JSON целиком. Не записывай данные через командную строку.
-3. Из корня копии вызови отдельную команду с относительным путём
-   `node tools/kit.js run save outputs/<output>/.run/inputs/save-<attemptId>.json`
-   или ту же команду с файлом помощника. После успешной записи CLI убирает
-   служебный файл. Предупреждение об очистке не требует повтора шага.
-   При ошибке оставь файл для исправления или восстановления. Не удаляй его вручную.
-
-## Другие операции
-
-Для start, choose, внешнего begin, retry и fail решение остаётся у клиента.
-Передай spec через stdin командой `node tools/kit.js run <операция> --stdin`.
+Сложный spec для start, choose и внешних шагов передавай через stdin: `node tools/kit.js run <операция> --stdin`.
 Запускай процесс с аргументами и `input: JSON.stringify(spec)` через Node.js
 `execFileSync`, без shell-склейки пользовательского текста; JSON-файл при этом не нужен.
 Если инструмент не поддерживает stdin, совместим прежний вызов `run <операция> <spec.json>`.
@@ -62,16 +39,16 @@ JSON-строка на месте пути не принимается. Посл
 | enter | output, step | Для узла процесс:, step — узел родителя, не имя ребёнка. |
 | leave | output | После end ребёнка; возвращает параметры и продолжение родителя. |
 | finish | output, resultName; необязательный summary | После конца корневого маршрута без pending и без stack. |
-| publish | output, artifact, name (флаг `--result-name`) | После finish, только если рядом с главным результатом нужен ещё один артефакт прогона: отчёт при черновике письма. |
+| publish | output, artifact, name | После finish, только если рядом с главным результатом нужен ещё один артефакт прогона: отчёт при черновике письма. |
 | fail | output, reason; для pending live act effect: {source: mcp или user, requestId, outcome: not-applied, reference?} | Безопасная причина. Для pending act действуют те же требования к исходу, что и при retry. |
 | diagnose | output | По процедуре rk-diagnose после передачи точного output и безопасных фактов; не повторяет процесс. |
 
 Start возвращает state.params, entities, connections, readFiles (точки входа);
 files (снимок целостности) доступен с --full. InputText автоматически копируется в .run/inputs/input.md, а params.input
 содержит путь копии. Не создавай этот файл вручную. Params/explicitParams — явные
-аргументы. Controller применяет [порядок параметров](../../../../docs/architecture.md#конфиг-и-контекст)
-также для вложенных вызовов и использует те же вычисленные значения в preflight, next,
-begin и save.
+аргументы. Порядок параметров описан в разделе «Конфиг и контекст» в
+[architecture.md](../../../../docs/architecture.md). Controller применяет его и для
+вложенных вызовов. В preflight, next, begin и save он использует одни и те же вычисленные значения.
 Карточка next ручного шага, объявленного процессом в params.agentSteps, несёт
 delegation:"agent" и требование передать шаг отдельному агенту; отсутствие поля означает, что шаг
 исполняет координатор. Поле информирует и ничего не блокирует: поддержку отдельных контекстов
@@ -97,7 +74,7 @@ approvalRequest.id, в effect — effectRequest.id из текущей карт�
 результат личной проверки человека. В ответе `begin` ключ операции находится
 в `pending.operationId`, в карточке `reconcile` — в `operationId`. При повторе
 той же записи ключ сохраняется, а `pending.id` меняется. Порядок сверки и повтора
-описан в [правилах исполнения](../SKILL.md#выполнять-по-карточке).
+описан в разделе «Выполнять по карточке» в [SKILL.md](../SKILL.md).
 
 На branch используйте decisionMode карточки. При code выбор проверяется branchRule
 процесса; при model агент проверяет условия и передаёт непустой decision. Контроллер

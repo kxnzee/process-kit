@@ -10,8 +10,9 @@ const { execFileSync } = require('node:child_process');
 const { root } = require('../../core/paths');
 const { inside } = require('../../core/safe-path');
 const { NAME, owner } = require('../../entities/process-model');
-const { staticFiles, runtimeInputFiles } = require('../../entities/process-dependencies');
+const { staticFiles, runtimeInputFiles, runtimeInputFormat, manifestResources } = require('../../entities/process-dependencies');
 const authoring = require('../../entities/authoring-plan');
+const { canonicalFile } = require('../../entities/process-facts');
 const { LEVELS } = require('../../config/process-settings');
 const { archive: zip } = require('../../core/zip');
 const { unpack: unzip } = require('../../core/unzip');
@@ -38,29 +39,73 @@ function personalName(name) {
 // Одно личное определение: сам процесс и его личные зависимости (действия и ресурсы my-*).
 // Общие файлы в набор не входят: получатель берёт их из своей копии рабочей основы.
 function personalInventory(cwd, name) {
-  const required = new Set(), inputs = new Set();
+  const required = new Set(), inputs = new Set(), manifests = new Set(), planned = new Set();
+  const identities = new Set();
+  // На диске два разных пути могут указывать на один вход (регистр, жёсткие ссылки).
+  function identity(file) {
+    const stat = fs.statSync(inside(cwd, file), { bigint: true, throwIfNoEntry: false });
+    return stat && `${stat.dev}:${stat.ino}`;
+  }
+  function protect(file) {
+    if (inputs.has(file)) return;
+    inputs.add(file);
+    const id = file && identity(file);
+    if (id) identities.add(id);
+  }
+  const isInput = file => inputs.has(file) || (identities.size > 0 && identities.has(identity(file)));
   // Получатель использует параметры определения без локальных настроек автора.
   const files = staticFiles(cwd, name, {
     resolveParams: (_cwd, _ref, model) => model.data.params || {},
     onProcess(ref, model, values) {
       if (owner(ref).level !== 2) return;
-      for (const key of model.data.runtimeInputs || []) inputs.add(values[key]);
+      for (const key of model.data.runtimeInputs || []) protect(values[key]);
+      if (planned.has(ref)) return;
+      planned.add(ref);
       const plan = authoring.read(cwd, ref, model.data.authoringPlan);
       for (const data of plan?.dataFiles || []) required.add(`processes/${ref}/${data}`);
     },
-    onResource(ref, file) {
-      if (owner(ref).level === 2 && /^(processes|actions|context|adapters)\//.test(file)) required.add(file);
+    onResource(ref, file, key) {
+      if (owner(ref).level !== 2) return;
+      if (typeof file !== 'string' || !file) throw new Error(`${ref}: нужен точный путь ${key} для передачи`);
+      // Штатные инструменты поставляются у получателя. Закрытые пути проверяет entry.
+      if (key === 'requiresFiles' && file.startsWith('tools/') && entry(file).level === 0) return;
+      required.add(file);
+      if (key === 'rulesManifest') manifests.add(file);
     },
   });
-  // Локальные настройки могут только исключить дополнительные входы из передачи.
-  if (inputs.size) for (const file of runtimeInputFiles(cwd, name)) inputs.add(file);
+  // Показать заменяемые входы в excluded, не добавляя пути из локальных настроек.
+  for (const file of inputs) if (file) files.push(file);
   const receipt = `processes/${name}/publication.json`;
   if (fs.existsSync(inside(cwd, receipt))) {
     try {
-      for (const file of Object.keys(JSON.parse(fs.readFileSync(inside(cwd, receipt), 'utf8')).files || {})) required.add(file.replace(/\\/g, '/'));
+      for (const file of Object.keys(JSON.parse(fs.readFileSync(inside(cwd, receipt), 'utf8')).files || {})) required.add(file);
     } catch (error) {
       if (error instanceof SyntaxError) throw new Error(`${receipt}: некорректный JSON, набор файлов не определён`);
       throw error;
+    }
+  }
+  // Прямой путь к данным может принадлежать процессу вне дерева вызовов.
+  function protectOwner(file) {
+    const ref = /^processes\/(my-[a-z0-9-]+)\/data\//i.exec(file)?.[1];
+    if (!ref || planned.has(ref)) return;
+    if (!fs.existsSync(inside(cwd, `processes/${ref}/PROCESS.md`))) {
+      if (runtimeInputFormat(file)) protect(file);
+      return;
+    }
+    protectInputs(ref);
+    planned.add(ref);
+  }
+  function protectInputs(ref) {
+    for (const file of runtimeInputFiles(cwd, ref, {}, {}, { includeDefaults: true })) protect(file);
+  }
+  if (inputs.size) protectInputs(name);
+  for (const file of files) protectOwner(file);
+  for (const file of required) protectOwner(file);
+  for (const file of manifests) {
+    if (entry(file).level !== 2 || isInput(file) || !fs.lstatSync(inside(cwd, file), { throwIfNoEntry: false })?.isFile()) continue;
+    for (const resource of manifestResources(cwd, file)) {
+      protectOwner(resource);
+      required.add(resource);
     }
   }
   if (name.startsWith('my-')) {
@@ -68,8 +113,9 @@ function personalInventory(cwd, name) {
     // Личный контекст передаётся вместе с определением; неполная тема не блокирует набор.
     if (fs.existsSync(inside(cwd, context))) files.push(...walk(cwd, context));
   }
-  return { files: unique([...files, ...required]), required, inputs };
+  return { files: unique([...files, ...required]), required, isInput };
 }
+// Исходная опись до исключений. Для передачи используйте только plan().
 function personalFiles(cwd, name) {
   return personalInventory(cwd, name).files;
 }
@@ -90,10 +136,12 @@ const privateNames = new Set(['outputs', '.history', '.git', 'worktrees', '.run'
   '.gigacode-extension-install.json', '.gigaide', '.idea', '.vscode', '.ds_store', 'thumbs.db']);
 function entry(file) {
   const parts = file.split('/');
-  if (parts.length < 3 || parts.some(part => !part || /[\\:\0]|[. ]$/.test(part) ||
-      privateNames.has(part.toLowerCase()) || /^\.env/i.test(part)) ||
+  const minParts = ['tools', 'docs'].includes(parts[0]) ? 2 : 3;
+  if (!canonicalFile(file) || parts.length < minParts || parts.some(part => privateNames.has(part.toLowerCase()) || /^\.env/i.test(part)) ||
       (parts.at(-2).toLowerCase() === 'config' && LEVELS.some(level => parts.at(-1).toLowerCase() === level + '.json')) ||
       /(?:^|\/)config\/my\/(?:config\.json$|processes\/)/i.test(file)) return { level: null };
+  // Допуск к запуску выдаётся в копии получателя.
+  if (/^processes\/[^/]+\/publication\.json$/i.test(file)) return { level: null };
   if (['processes', 'actions', 'adapters'].includes(parts[0]) && !NAME.test(parts[1])) return { level: null };
   let level = owner(parts[0] === 'processes' || parts[0] === 'actions' || parts[0] === 'adapters' ? parts[1] : '');
   if (parts[0] === 'context') {
@@ -101,6 +149,13 @@ function entry(file) {
     level = scoped ? { level: { master: 0, team: 1, my: 2 }[scoped[1]], team: null } : { level: -1, team: null };
   }
   return { file, level: level.level, team: level.team };
+}
+
+// Ограничиваем вывод Git путями набора. Для больших списков не раздуваем командную строку.
+function pathspec(files) {
+  if (files.join('\0').length < 12000) return files;
+  const folders = unique(files.map(file => file.split('/').slice(0, file.startsWith('context/my/') ? 3 : 2).join('/')));
+  return folders.join('\0').length < 12000 ? folders : unique(files.map(file => file.split('/')[0]));
 }
 
 // Режим из Git не зависит от того, поддерживает ли рабочая ФС исполняемый бит.
@@ -115,30 +170,39 @@ function gitModes(output) {
 // Сравниваем готовое дерево приёма с HEAD, индексом и рабочими файлами.
 // Git сам учитывает core.filemode. В --raw -z каждая запись без переименований
 // состоит из заголовка и пути, разделённых NUL. Новые файлы не конфликтуют.
-function gitConflicts(git, tree, base) {
+function gitConflicts(git, tree, base, files) {
   const conflicts = new Map();
+  const paths = pathspec(files), selected = new Set(files);
   function compare(source, ...args) {
-    const rows = git(...args, '--raw', '-z', '--no-abbrev', '--no-renames', '--diff-filter=MT', '--').toString().split('\0');
+    const absent = new Map();
+    const rows = git('--literal-pathspecs', ...args, '--raw', '-z', '--no-abbrev', '--no-renames', '--diff-filter=MTDU', '--', ...paths).toString().split('\0');
     for (let i = 0; i + 1 < rows.length; i += 2) {
-      const [incoming, local, blob, localBlob] = rows[i].slice(1).split(' ');
-      const file = rows[i + 1], reasons = conflicts.get(file) || [];
-      if (incoming !== local) reasons.push(`${source}: режим Git отличается (местный ${local}, в наборе ${incoming})`);
-      // Для незаписанного файла diff-index может вернуть нулевой ID. Байты сверяем ниже.
-      if (blob !== localBlob && !/^0+$/.test(localBlob)) reasons.push(`${source}: другое содержимое`);
+      const file = rows[i + 1];
+      if (!selected.has(file)) continue;
+      const [incoming, local, blob, localBlob, status] = rows[i].slice(1).split(' ');
+      const reasons = conflicts.get(file) || [];
+      // Сравнение идёт от дерева передачи. D означает, что у получателя пути нет.
+      if (status === 'D') { absent.set(file, incoming); continue; }
+      if (status === 'U') reasons.push(`${source}: незавершённое слияние`);
+      else {
+        if (incoming !== local) reasons.push(`${source}: режим Git отличается (местный ${local}, в наборе ${incoming})`);
+        // Для незаписанного файла diff-index может вернуть нулевой ID. Байты сверяем ниже.
+        if (blob !== localBlob && !/^0+$/.test(localBlob)) reasons.push(`${source}: другое содержимое`);
+      }
       if (reasons.length) conflicts.set(file, reasons);
     }
+    return absent;
   }
-  compare('HEAD', 'diff-tree', '-r', tree, base);
-  compare('индекс', 'diff-index', '--cached', tree);
+  const absentInHead = compare('HEAD', 'diff-tree', '-r', tree, base);
+  const absentInIndex = compare('индекс', 'diff-index', '--cached', tree);
   if (process.platform !== 'win32') compare('рабочая папка', 'diff-index', tree);
-  return conflicts;
+  return { conflicts, absentInHead, absentInIndex };
 }
 
 // Строки содержимого набора и защита от случайной передачи чужих правок.
-function plan(cwd, requested) {
+function plan(cwd, requested, { indexModes = true } = {}) {
   const git = repository(cwd);
   const processes = unique(requested.map(personalName));
-  const modes = gitModes(git('ls-files', '--stage', '-z'));
   const dirty = new Set(
     git('status', '--porcelain', '-z').toString().split('\0').filter(Boolean)
       .map(line => line.length > 3 ? line.slice(3) : line)
@@ -146,13 +210,14 @@ function plan(cwd, requested) {
   );
   const sources = [], excluded = [], missing = [];
   for (const name of processes) {
-    const { files, required, inputs } = personalInventory(cwd, name);
+    const { files, required, isInput } = personalInventory(cwd, name);
     for (const file of files) {
       const found = entry(file);
-      if (found.level !== 2 || inputs.has(file)) {
+      const input = found.level === 2 && isInput(file);
+      if (found.level !== 2 || input) {
         const shared = found.level === 0 || found.level === 1;
         const reason = shared ? 'общая зависимость: получатель берёт свою копию'
-          : inputs.has(file) ? 'входные данные запуска' : 'путь запрещён для передачи';
+          : input ? 'входные данные запуска' : 'путь запрещён для передачи';
         excluded.push({ process: name, path: file, reason });
         if (!shared && required.has(file)) missing.push({ process: name, path: file, reason });
         continue;
@@ -161,12 +226,16 @@ function plan(cwd, requested) {
       if (!fs.existsSync(full)) { missing.push({ process: name, path: file }); continue; }
       const stat = fs.lstatSync(full);
       if (!stat.isFile()) { missing.push({ process: name, path: file, reason: 'не обычный файл' }); continue; }
-      sources.push({ process: name, path: file, mode: modes.get(file) || (stat.mode & 0o111 ? '100755' : '100644'), sha256: hash(fs.readFileSync(full)) });
+      sources.push({ process: name, path: file, mode: stat.mode & 0o111 ? '100755' : '100644', sha256: hash(fs.readFileSync(full)) });
     }
   }
   const files = unique(sources.map(item => item.path));
-  for (const file of dirty) if (LEFTOVER.some(folder => file.startsWith(folder + '/')) && !files.includes(file)) excluded.push({ process: null, path: file, reason: 'незафиксированный файл вне набора личных определений' });
+  if (indexModes && files.length) {
+    const modes = gitModes(git('--literal-pathspecs', 'ls-files', '--stage', '-z', '--', ...pathspec(files)));
+    for (const item of sources) item.mode = modes.get(item.path) || item.mode;
+  }
   const paths = new Set(files);
+  for (const file of dirty) if (LEFTOVER.some(folder => file.startsWith(folder + '/')) && !paths.has(file)) excluded.push({ process: null, path: file, reason: 'незафиксированный файл вне набора личных определений' });
   const uncommitted = [...dirty].filter(item => paths.has(item) || item.endsWith('/') && files.some(file => file.startsWith(item)));
   const listed = [];
   for (const item of dedupe(excluded)) if (!(item.process === null && item.path.endsWith('/') && uncommitted.includes(item.path))) listed.push(item);
@@ -233,7 +302,7 @@ function expand(cwd, { commit, sources, base }) {
 
 // Печать набора в объект базы без переключения рабочей копии и без касания ветки my.
 function pack(cwd, { processes, output, message } = {}) {
-  const inspected = plan(cwd, processes ?? []);
+  const inspected = plan(cwd, processes ?? [], { indexModes: false });
   if (inspected.processes.length !== 1) throw new Error('Одна передача — одно определение; повторите команду для другого процесса');
   if (inspected.missing.length) throw new Error('Не хватает файлов набора: ' + inspected.missing.map(item => item.reason ? `${item.path} (${item.reason})` : item.path).join(', '));
   if (inspected.uncommitted.length) throw new Error('Сначала зафиксируйте файлы набора локальным коммитом: ' + inspected.uncommitted.join(', '));
@@ -310,7 +379,6 @@ function apply(cwd, { bundle, message } = {}) {
   if (!fs.existsSync(given)) throw new Error('Файл передачи не найден: ' + given);
   const unpacking = /\.zip$/i.test(given) ? fs.mkdtempSync(path.join(os.tmpdir(), 'rockit-share-in-')) : null;
   try {
-    const folder = unpacking ?? path.dirname(given);
     // Имя архива несёт дату и определение, поэтому bundle ищется по манифесту внутри.
     if (unpacking) {
       const entries = unzip(given, unpacking, names => {
@@ -354,8 +422,8 @@ function review(cwd, { file, message, archive }) {
       !Object.hasOwn(manifest.files, 'processes/' + name + '/PROCESS.md')) {
     throw new Error('В манифесте нужен один личный процесс и его ветка передачи');
   }
-  const target = 'share-in/' + name;
-  if (git('for-each-ref', '--format=%(objectname)', 'refs/heads/' + target).toString().trim()) throw new Error(`Ветка ${target} уже существует: приём выполнен ранее; удалите её отдельным решением, если нужен повтор`);
+  const target = 'share-in/' + name, publishedTo = 'refs/heads/' + target;
+  if (git('for-each-ref', '--format=%(objectname)', publishedTo).toString().trim()) throw new Error(`Ветка ${target} уже существует: приём выполнен ранее; удалите её отдельным решением, если нужен повтор`);
   const base = git('rev-parse', '--verify', 'HEAD').toString().trim();
   const receiving = PREFIX + 'in/' + crypto.randomUUID();
   const sources = Object.entries(manifest.files).map(([path, sha256]) => ({ path, sha256 }));
@@ -369,18 +437,29 @@ function review(cwd, { file, message, archive }) {
     git('update-ref', '-d', receiving);
   }
   const conflicts = [];
-  const differences = gitConflicts(git, tree, base);
-  for (const item of Object.keys(manifest.files)) {
+  const files = Object.keys(manifest.files);
+  const { conflicts: differences, absentInHead, absentInIndex } = gitConflicts(git, tree, base, files);
+  let trackMode;
+  for (const item of files) {
     const full = inside(cwd, item);
     const stat = fs.lstatSync(full, { throwIfNoEntry: false });
     const reasons = differences.get(item) || [];
+    if (absentInIndex.has(item)) {
+      if (!absentInHead.has(item)) reasons.push('индекс: файл удалён');
+      // diff-index не видит неотслеживаемый файл. Для него сверяем режим отдельно.
+      if (stat?.isFile() && process.platform !== 'win32') {
+        trackMode ??= git('config', '--bool', '--default', 'true', '--get', 'core.filemode').toString().trim() === 'true';
+        const local = stat.mode & 0o100 ? '100755' : '100644';
+        const incoming = absentInIndex.get(item);
+        if (trackMode && local !== incoming) reasons.push(`рабочая папка: режим Git отличается (местный ${local}, в наборе ${incoming})`);
+      }
+    } else if (!stat) reasons.push('рабочая папка: файл удалён');
     if (stat && !stat.isFile()) reasons.push('на месте файла не обычный файл');
     else if (stat && hash(fs.readFileSync(full)) !== manifest.files[item]) reasons.push('файл уже есть с другим содержимым');
     if (reasons.length) conflicts.push({ path: item, reason: reasons.join(', ') });
   }
   const picked = git('commit-tree', tree, '-p', base, '-m', message ?? `share-in: ${name}`).toString().trim();
-  git('update-ref', 'refs/heads/' + target, picked, '');
-  const files = Object.keys(manifest.files);
+  git('update-ref', publishedTo, picked, '');
   return {
     processes: manifest.processes,
     head: commit,
@@ -389,14 +468,13 @@ function review(cwd, { file, message, archive }) {
     files,
     conflicts,
     branch: target,
-    publishedTo: 'refs/heads/' + target,
+    publishedTo,
     summary: conflicts.length ? 'Есть совпадающие пути: разберите файлы вручную' : 'Набор принят в отдельную ветку',
     next: [
-      'Пересмотрите файлы: git show --stat ' + target,
-      ...(conflicts.length ? ['Совпадающие пути сохраните под другим именем или откажитесь от приёма'] : ['Перенос в личную копию: git restore --source=' + target + ' -- <выбранные пути>']),
-      'Измените личные параметры под себя: подключение, проект, поля, исполнитель',
-      'Проверьте структуру: node tools/kit.js check',
       ...(baseReachable ? [] : ['Основа набора не совпадает с копией: сначала сравните общие зависимости вручную']),
+      'Передавайте пути в Git отдельными аргументами без оболочки. Для полного просмотра используйте git show с аргументом ' + publishedTo + ':<путь>',
+      ...(conflicts.length ? ['Совпадающие пути сохраните под другим именем или откажитесь от приёма'] : ['После согласования переноса передайте git аргументы --literal-pathspecs, restore, --source=' + publishedTo + ', -- и выбранные пути']),
+      'После переноса в рабочую копию настройте личные параметры и проверьте процесс без запуска кода командой node tools/kit.js definition inspect --process <фактическое имя>',
     ],
   };
 }
@@ -404,7 +482,7 @@ function review(cwd, { file, message, archive }) {
 const USAGE = {
   'share-plan': 'node tools/kit.js share-plan --process <my-имя> [--process <my-имя>]',
   'share-pack': 'node tools/kit.js share-pack --process <my-имя> [--output <папка>] [--message <текст>] | --stdin',
-  'share-apply': 'node tools/kit.js share-apply <файл.bundle> | --stdin',
+  'share-apply': 'node tools/kit.js share-apply <файл.zip|файл.bundle> | --stdin',
 };
 
 function run(command, args) {

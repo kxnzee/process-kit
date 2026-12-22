@@ -111,9 +111,6 @@ function assertAccess(cwd,name,params={},files=[]){
  }
  paths(files,name);
 }
-function assertRunAccess(cwd,{identity}){
- assertAccess(cwd,identity.process,identity.params,identity.extraFiles);
-}
 function visibleFile(file,name,scope){
  if(!canonicalFile(file))return false;
  const [folder,ref]=file.split('/');
@@ -141,4 +138,4 @@ function publicationFacts(cwd,name,scope,issue){
   return {status:valid?receipt.status:'stale',current:valid};
  }catch{issue('publication-unavailable',file);return {status:'unknown',current:false};}
 }
-module.exports={assertDiagnosticAccess,assertActionAccess,assertAccess,assertRunAccess,scopeFor,visible,visibleFile,canonicalFile,publicationFacts};
+module.exports={assertDiagnosticAccess,assertActionAccess,assertAccess,scopeFor,visible,visibleFile,canonicalFile,publicationFacts};

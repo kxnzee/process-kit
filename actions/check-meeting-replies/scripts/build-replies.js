@@ -11,7 +11,6 @@
 // с переданной причиной. Причину называет исполнитель шага, здесь она только переносится.
 const fs = require('node:fs'), path = require('node:path');
 
-const { openRun, writeInputs } = require('../../../tools/lib/integrations/action-inputs');
 const SAFE = require('../../../tools/lib/core/safe-path');
 const { norm, addDays, people, wantedList } = require('../runtime');
 
@@ -29,7 +28,15 @@ const PREFIXES = [
 const NO_RESULTS = /сообщений не найдено/i;
 
 function runContext(value, cwd = process.cwd()) {
-  return openRun(cwd, value, 'check-meeting-replies');
+  const raw = String(value || '').replace(/\\/g, '/').replace(/\/$/, '').replace(/\/\.run$/, '');
+  const output = path.basename(raw);
+  if (!require('../../../tools/lib/core/paths').validRunFolderName(output)) throw new Error('Нужен точный output прогона');
+  const folder = SAFE.inside(cwd, 'outputs/' + output);
+  if (raw !== output && path.resolve(cwd, raw) !== path.resolve(folder)) throw new Error('Путь должен указывать на outputs/<output> этой копии');
+  const dir = SAFE.inside(folder, '.run');
+  const state = JSON.parse(fs.readFileSync(SAFE.inside(dir, 'state.json'), 'utf8'));
+  const card = require('../../../tools/lib/integrations/gigacode-run').run(cwd, 'next', { output });
+  return { output, dir, state, card };
 }
 
 // Строка выдачи поиска: `#31554 "ФИО" <адрес>  Принято: Тема`, дата следующим слоем `[2026-11-24]`.
@@ -115,7 +122,10 @@ function main() {
   });
 
   const value = { встреча: { тема: String(p.meetingTopic), дата: to }, окноПоиска: { from, to }, участники };
-  const { spec, files: written } = writeInputs(ctx, 'replies.json', value);
+  fs.mkdirSync(path.join(ctx.dir, 'inputs'), { recursive: true });
+  fs.writeFileSync(path.join(ctx.dir, 'inputs', 'replies.json'), JSON.stringify(value, null, 1));
+  const spec = { ...ctx.card.save, content: value };
+  fs.writeFileSync(path.join(ctx.dir, 'inputs', `save-${spec.step}.json`), JSON.stringify(spec));
 
   const counts = {};
   for (const one of участники) counts[one.ответ] = (counts[one.ответ] || 0) + 1;
@@ -123,7 +133,7 @@ function main() {
     шаг: spec.step, встреча: `${value.встреча.тема} ${value.встреча.дата}`, окно: `${from}…${to}`,
     писемВВыдаче: letters.length, относитсяКТеме: aboutTopic.length,
     участников: участники.length, поИсходу: counts, усечённыеФайлы: truncated,
-    файлы: written
+    файлы: ['inputs/replies.json', `inputs/save-${spec.step}.json`]
   }, null, 1));
 }
 

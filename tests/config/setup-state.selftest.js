@@ -32,14 +32,14 @@ try{
   const cli=spawnSync(process.execPath,['tools/kit.js','setup-status'],{cwd:tmp,encoding:'utf8'});
   assert.equal(cli.status,1,cli.stderr);assert.deepEqual(JSON.parse(cli.stdout),result);
  });
- function failedRead(command){
+ function failedRead(command,code=''){
   const stub=`const cp=require('node:child_process'),run=cp.execFileSync;
    cp.execFileSync=(command,args,options)=>{
-    if(args[0]===process.argv[1])throw Object.assign(new Error('PRIVATE_GIT'),{status:128});
+    if(args[0]===process.argv[1])throw Object.assign(new Error('PRIVATE_GIT'),{status:128,code:process.argv[2]});
     return run(command,args,options);
    };
    console.log(JSON.stringify(require('./tools/lib/config/setup-state').inspect(process.cwd())));`;
-  return JSON.parse(execFileSync(process.execPath,['-e',stub,command],{cwd:tmp,encoding:'utf8'}));
+  return JSON.parse(execFileSync(process.execPath,['-e',stub,command,code],{cwd:tmp,encoding:'utf8'}));
  }
  check('failure to read a branch never suggests a fresh installation',()=>{
   const state=failedRead('show-ref');
@@ -114,6 +114,11 @@ try{
    const same=inspect(tmp);
    assert.deepEqual(Object.keys(same.release).sort(),['current','available','behind','newer','networkUsed','note'].sort());
    assert.deepEqual([same.release.current,same.release.available,same.release.newer],['v1.0.0','v1.0.0',false]);
+   const timeout=failedRead('config','ETIMEDOUT');
+   assert.deepEqual(timeout.issues,['git-timeout']);
+   assert.equal(timeout.personal.state,'unknown');
+   assert.deepEqual(timeout.release,same.release,'a timeout checking the profile must not hide the release');
+   assert.ok(!JSON.stringify(timeout).includes('PRIVATE_GIT'));
    // Та же копия после появления метки называет свою версию — её же читает установка личной копии.
    assert.ok(same.summary.some(row=>row.includes('Версия RocKit v1.0.0')));
    const tree=git('rev-parse','HEAD^{tree}');
@@ -213,6 +218,8 @@ try{
    run('symbolic-ref','HEAD','refs/heads/master');
    fs.writeFileSync(path.join(cwd,'.git/HEAD'),'garbage\n');
    const broken=inspect(cwd);assert.equal(broken.personal.state,'unknown');assert.ok(broken.issues.includes('git-unavailable'));
+   assert.equal(broken.release.current,null);
+   assert.equal(broken.release.note,'Коммит копии недоступен');
    assert.ok(!broken.summary.includes('В открытой папке нет доступного коммита RocKit.'));
    assert.equal(inspect(path.join(cwd,'missing-folder')).issues[0],'git-unavailable');
   }finally{other.close();}

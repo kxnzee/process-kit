@@ -40,7 +40,9 @@ const UNFINISHED={
 };
 function inspect(cwd,releaseGit){
  const result={version:1,personalReady:false,personal:{state:'unknown',configPresent:null,branch:'unknown'},known:{profile:'unknown',team:'unknown',storage:'unknown'},protection:{hooks:null,push:null},connections:{tasks:null,code:null,access:'not-checked'},configuration:{state:'unknown',files:[],missing:[]},release:null,issues:[],summary:[]};
- try{return inspectCopy(cwd,result,releaseGit);}
+ // Ошибка проверки профиля или ветки не мешает прочитать доступные метки.
+ result.release=releaseState(cwd,releaseGit);
+ try{return inspectCopy(cwd,result);}
  catch(error){
   if(!(error instanceof GitReadError))throw error;
   result.issues.push(error.issue);
@@ -48,7 +50,7 @@ function inspect(cwd,releaseGit){
   return result;
  }
 }
-function inspectCopy(cwd,result,releaseGit){
+function inspectCopy(cwd,result){
  function git(...args){
   // Код 1 означает различие, отсутствие записи или отсутствие общего предка.
   const command=args[0];
@@ -66,7 +68,6 @@ function inspectCopy(cwd,result,releaseGit){
  function finish(state,closing=UNFINISHED[state]){
   // Свежесть выпуска не влияет на готовность копии: это отдельный факт, а не причина отказа.
   // Готовая копия называет свой выпуск — установка и обновление должны отдавать одну и ту же версию.
-  result.release=releaseState(cwd, releaseGit);
   result.personal.state=state;
   if(state==='ready'){
    if(result.release.current)result.summary.push('Версия RocKit '+result.release.current+'.');

@@ -20,7 +20,9 @@ const BUNDLE_FILE = '.gigacode/mcp/localmcp.bundle';
 const CONFIG_PATHS = [SETTINGS_FILE, 'config/master/config.json', 'config/team/config.json', 'config/my/EXAMPLE.json'];
 const GROUPS = [
   ['actions', /^actions\//], ['adapters', /^adapters\//], ['processes', /^processes\//],
-  ['context', /^context\//], ['skills', /^\.gigacode\/skills\//], ['hooks', /^\.gigacode\/hooks\//],
+  ['context', /^context\//], ['skills', /^\.gigacode\/skills\//],
+  ['hooks', /^\.gigacode\/hooks\/pre-(?:commit|push)$/],
+  ['clientHooks', /^\.gigacode\/client\/permissions\.cjs$/],
   ['references', /^\.gigacode\/references\//],
   ['platform', /^tools\//],
 ];
@@ -109,14 +111,6 @@ function releaseEntities(git, fromCommit, toCommit, changedFiles) {
 }
 const treeCache = new WeakMap(), textCache = new WeakMap();
 function head(git, ref) { return git('rev-parse', '--verify', `${ref}^{commit}`)?.trim() || null; }
-// Порядок коммитов различает три состояния: да, нет и «команду выполнить не удалось». Отказ git
-// не имеет права читаться как «обновлять нечего»: по такому ответу план не строится.
-function ancestorState(cwd, ancestor, descendant) {
-  if (!ancestor || !descendant) return null;
-  const result = spawnSync('git', ['merge-base', '--is-ancestor', ancestor, descendant], { cwd, env: GIT_READ_ONLY, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
-  if (result.error || result.status === null || result.status > 1) return null;
-  return result.status === 0;
-}
 function firstParentSubjects(git, from, to) {
   if (!from || !to || from === to) return [];
   const out = git('log', '--first-parent', '--format=%s', `${from}..${to}`);
@@ -151,8 +145,10 @@ function treeOf(git, commit) {
   let byCommit = treeCache.get(git);
   if (!byCommit) treeCache.set(git, byCommit = new Map());
   if (byCommit.has(commit)) return byCommit.get(commit);
+  const listing = git('ls-tree', '-r', '-z', commit);
+  if (listing === null) throw new Error('Не удалось прочитать дерево коммита. План обновления не рассчитан.');
   const out = new Map();
-  if (commit) for (const entry of git('ls-tree', '-r', '-z', commit)?.split('\0').filter(Boolean) || []) {
+  for (const entry of listing.split('\0')) {
     const match = entry.match(/^\d+ blob ([0-9a-f]+)\t(.+)$/);
     if (match) out.set(match[2], match[1]);
   }
@@ -608,6 +604,16 @@ function updatePlan(cwd, wanted, externalGit) {
   // Бегунок git передаётся извне только проверкам (как в release-state): рабочий путь всегда читает
   // локальное хранилище копии.
   const git = externalGit || gitRunner(cwd);
+  // Общий и командный уровни могут предлагать один выпуск. Каждую пару сверяем один раз за план.
+  const ancestry = new Map();
+  function isAncestor(ancestor, descendant) {
+    const key = `${ancestor}:${descendant}`;
+    if (ancestry.has(key)) return ancestry.get(key);
+    const result = ancestor && descendant ? git('merge-base', '--is-ancestor', ancestor, descendant) : null;
+    if (result === null) throw new Error('Не удалось определить порядок выпусков этой копии: состав обновления не рассчитан');
+    ancestry.set(key, result);
+    return result;
+  }
   // План строит маршрут «выпуск → личная копия», поэтому он рассчитывается только для личной копии.
   // Слияние выпуска в `master` или `team-*` меняет общую для команды ветку и ведётся переносом на
   // уровень; отделённый указатель уровня не называет вовсе, его не принимают за личную ветку.
@@ -681,14 +687,17 @@ function updatePlan(cwd, wanted, externalGit) {
   const offers = [offerOf('shared', SHARED_REF, shared)];
   if (team) offers.push(offerOf('team', teamRef, team));
   // Уровень несёт новый выпуск, только если его метка строже текущей: равный коммит новым не считается.
-  for (const item of offers) item.newerThanCopy = !!item.commit && item.commit !== fromCommit && ancestorState(cwd, fromCommit, item.commit) === true;
+  for (const item of offers) item.newerThanCopy = !!item.commit && item.commit !== fromCommit && isAncestor(fromCommit, item.commit);
   const newerOffers = offers.filter(item => item.newerThanCopy);
   // Старшинство и названная человеком цель тоже читают метки: тот же отказ отвечает сюда же, а не
   // долетает до перехватчика командной строки.
   let highest, custom;
   try {
     highest = highestRelease(git, newerOffers.map(item => item.tag))?.tag || null;
-    custom = wanted ? { ref: wanted, commit: head(git, wanted), tag: tagForCommit(git, head(git, wanted)) } : null;
+    if (wanted) {
+      const commit = head(git, wanted);
+      custom = { commit, tag: tagForCommit(git, commit) };
+    }
   } catch (error) {
     if (!isUnreadable(error)) throw error;
     return withoutReleaseTags({ shared, team });
@@ -703,9 +712,8 @@ function updatePlan(cwd, wanted, externalGit) {
     ? { level: offers.find(item => item.commit && item.commit === custom.commit)?.level || 'custom', ref: wanted, tag: custom.tag, tagCommit: custom.commit }
     : { level: defaultOffer?.level || null, ref: defaultOffer?.ref || null, tag: defaultOffer?.tag || null, tagCommit: defaultOffer?.commit || null };
   // Обратный диапазон изменений физически не строится, поэтому порядок выпусков проверяется обязательно.
-  const forward = to.tagCommit ? ancestorState(cwd, fromCommit, to.tagCommit) : null;
-  const currentAlreadyHasTarget = !!to.tagCommit && ancestorState(cwd, to.tagCommit, headCommit) === true;
-  if (to.tagCommit && forward === null) throw new Error('Не удалось определить порядок выпусков этой копии: состав обновления не рассчитан');
+  const forward = to.tagCommit ? isAncestor(fromCommit, to.tagCommit) : null;
+  const currentAlreadyHasTarget = !!to.tagCommit && isAncestor(to.tagCommit, headCommit);
   // Жёсткий отказ остаётся за названной человеком целью: только она обещана ему как результат, и про неё
   // слышно, что она идёт в стороне от истории копии. Цель по умолчанию такой бывает, когда копия уже взяла
   // выпуск командного уровня, а общий уровень его слияние ещё не содержит: это не ошибка расчёта, а
@@ -740,7 +748,7 @@ function updatePlan(cwd, wanted, externalGit) {
   }
   const askSource = !wanted && new Set(newerOffers.map(item => item.tag).filter(Boolean)).size > 1;
   // Прочитанный уровень и «уровень не прочитан» — разные ответы: `null` ничего не утверждает о команде.
-  const teamSharesTarget = team?.available && to.tagCommit ? ancestorState(cwd, to.tagCommit, team.commit) : null;
+  const teamSharesTarget = team?.available && to.tagCommit ? isAncestor(to.tagCommit, team.commit) : null;
   // Маршрут называется по источнику цели, а не по тому, что командная ветка её уже содержит: выпуск
   // общего уровня приходит в личную копию напрямую, и называть его идущим с командного уровня нельзя.
   const routeKind = to.level === 'team' ? 'team-to-personal' : teamSharesTarget === false ? 'shared-to-team-and-personal' : 'shared-to-personal';
@@ -783,7 +791,9 @@ function updatePlan(cwd, wanted, externalGit) {
   } : null;
   const changelog = firstParentSubjects(git, fromCommit, to.tagCommit);
   const changelogKinds = changelog.reduce((all, item) => ({ ...all, [item.kind]: (all[item.kind] || 0) + 1 }), {});
-  const changedFiles = (git('diff', '--no-renames', '--name-only', '-z', fromCommit || headCommit, to.tagCommit)?.split('\0').filter(Boolean) || []);
+  const diff = git('diff', '--no-renames', '--name-only', '-z', fromCommit || headCommit, to.tagCommit);
+  if (diff === null) throw new Error('Не удалось получить список изменённых файлов. План обновления не рассчитан. Повторите проверку перед слиянием.');
+  const changedFiles = diff.split('\0').filter(Boolean);
   const changes = { bundle: false, settings: { changed: false, mcpServersChanged: false } };
   for (const [group, pattern] of GROUPS) changes[group] = changedFiles.filter(file => pattern.test(file));
   changes.other = changedFiles.filter(file => !GROUPS.some(([, pattern]) => pattern.test(file)) && file !== BUNDLE_FILE && file !== SETTINGS_FILE);
@@ -803,6 +813,7 @@ function updatePlan(cwd, wanted, externalGit) {
     ['skills', 'Изменены регламенты запуска', 'регламент не входит в снимок допуска: как сценарий идёт теперь, показывает живой прогон'],
     ['references', 'Изменены методики выполнения', 'методика шага не входит в снимок допуска: как сценарий идёт теперь, показывает живой прогон'],
     ['hooks', 'Изменены файлы защиты коммита и отправки', 'защита вне снимка допуска: после слияния её переустанавливают'],
+    ['clientHooks', 'Изменены правила разрешений GigaCode', 'проверьте запросы разрешений в клиенте'],
   ].filter(([group]) => changes[group].length)
     .map(([group, label, note]) => ({ group, files: changes[group].length, filesLabel: `${changes[group].length} ${fileWord(changes[group].length)}`, label, note }));
   const { entities, unlisted } = releaseEntities(git, fromCommit, to.tagCommit, changedFiles);
@@ -813,7 +824,8 @@ function updatePlan(cwd, wanted, externalGit) {
   // вошедшей в копию (`from.commit`), а устаревание допуска и ключи настроек — с общим предком
   // копии и цели. Для копии, подтянувшей что-то мимо общего уровня, это разные наборы: первый
   // отвечает «что принёс выпуск», второй — «что изменит слияние». Границы описаны в методике.
-  const mergeBase = git('merge-base', headCommit, to.tagCommit)?.trim() || headCommit;
+  const mergeBase = git('merge-base', headCommit, to.tagCommit)?.trim();
+  if (!mergeBase) throw new Error('Не удалось определить общего предка копии и выпуска. План обновления не рассчитан.');
   const atBase = blobs(git, mergeBase, union), atHead = blobs(git, headCommit, union), atTarget = blobs(git, to.tagCommit, union);
   const local = file => localDigest(cwd, file);
   // Файлы сравниваются по идентичностям объектов, а не по байтам рабочего файла: при core.autocrlf

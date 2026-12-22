@@ -40,5 +40,7 @@ function errors(schema, value, at = '$') {
   return result;
 }
 function validateValue(schema, value) { checkContract(schema); const found=errors(schema,value);if(found.length)throw new Error(found.join('; '));return value; }
-function loadContract(cwd, file) { const value=JSON.parse(fs.readFileSync(inside(cwd,file),'utf8'));checkContract(value);return value; }
-module.exports={checkContract,validateValue,loadContract};
+function readContract(cwd, file) { return JSON.parse(fs.readFileSync(inside(cwd,file),'utf8')); }
+function loadContract(cwd, file) { const schema=readContract(cwd,file);checkContract(schema);return schema; }
+function validateByContractFile(cwd, file, value) { return validateValue(readContract(cwd,file),value); }
+module.exports={checkContract,validateValue,loadContract,validateByContractFile};

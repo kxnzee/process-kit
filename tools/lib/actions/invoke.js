@@ -1,6 +1,6 @@
 'use strict';
 // Direct local function calls do not create a process or a process journal.
-const fs=require('node:fs'),crypto=require('node:crypto'),{execFileSync}=require('node:child_process'),{action}=require('../entities/process-dependencies'),{runtime}=require('./action-runtime'),{validateArtifact}=require('../contracts/artifact-contract'),{inside}=require('../core/safe-path'),{root,validRunFolderName,validResultName}=require('../core/paths');
+const fs=require('node:fs'),crypto=require('node:crypto'),{execFileSync}=require('node:child_process'),{action}=require('../entities/process-dependencies'),{runtime}=require('./action-runtime'),{validateArtifact,validateJsonResult}=require('../contracts/artifact-contract'),{inside}=require('../core/safe-path'),{root,validRunFolderName,validResultName}=require('../core/paths');
 function invoke(cwd,spec){
  if(!spec||typeof spec!=='object'||Array.isArray(spec))throw new Error('Нужен объект spec');
  for(const key of ['params','inputs'])if(spec[key]!==undefined&&(!spec[key]||typeof spec[key]!=='object'||Array.isArray(spec[key])))throw new Error(key+': нужен объект');
@@ -20,5 +20,24 @@ function invoke(cwd,spec){
  if(spec.resultFile!==undefined){if(typeof spec.resultFile!=='string')throw new Error('resultFile должен быть путём');const parts=spec.resultFile.split('/');if(parts.length!==3||parts[0]!=='outputs'||!validRunFolderName(parts[1])||!validResultName(parts[2])||parts[2]==='итог.md')throw new Error('resultFile: нужен outputs/<дата>_<имя>/<результат>.md|txt|json|html');file=spec.resultFile;const target=inside(cwd,file);fs.mkdirSync(inside(cwd,'outputs'),{recursive:true});fs.mkdirSync(inside(cwd,'outputs/'+parts[1]));const bytes=typeof value==='string'?value:JSON.stringify(value,null,2)+'\n';fs.writeFileSync(target,bytes,{flag:'wx',mode:0o600});fs.writeFileSync(inside(cwd,'outputs/'+parts[1]+'/.action.json'),JSON.stringify({schemaVersion:1,action:spec.action,port,resultName:parts[2],sha256:crypto.createHash('sha256').update(bytes).digest('hex'),mode:'local'},null,2)+'\n',{flag:'wx',mode:0o600});}
  return {status:'completed',action:spec.action,port,value,resultFile:file?inside(cwd,file):null,outputDir:file?require('node:path').dirname(inside(cwd,file)):null,note:'Локальный экшен; внешние изменения не выполнялись. Журнал процесса не создавался.'};
 }
+// Проверка примера не загружает код действия и не запускает его даже для source и act.
+function checkResult(cwd,spec){
+ if(!Object.hasOwn(spec,'value')||Object.keys(spec).some(key=>!['action','value'].includes(key)))
+  throw new Error('Для проверки нужны только action и value');
+ const meta=action(cwd,spec.action);
+ const port=Object.keys(meta.contracts)[0];
+ validateJsonResult(cwd,meta,port,spec.value);
+ return {status:'valid',action:spec.action,port};
+}
 module.exports={invoke};
-if(require.main===module){try{const {spec}=require('../core/cli-spec').readSpec(process.argv.slice(2),{usage:'node tools/kit.js action <spec.json>|--stdin'});const cwd=root();require('../entities/process-facts').assertActionAccess(cwd,spec?.action);console.log(JSON.stringify(invoke(cwd,spec),null,2));}catch(error){console.error(error.message);process.exitCode=1;}}
+if(require.main===module){
+ try{
+  const args=process.argv.slice(2);
+  const checkOnly=args[0]==='--check-result';
+  if(checkOnly)args.shift();
+  const {spec}=require('../core/cli-spec').readSpec(args,{usage:'node tools/kit.js action [--check-result] <spec.json>|--stdin'});
+  const cwd=root();
+  require('../entities/process-facts').assertActionAccess(cwd,spec.action);
+  console.log(JSON.stringify(checkOnly?checkResult(cwd,spec):invoke(cwd,spec),null,2));
+ }catch(error){console.error(error.message);process.exitCode=1;}
+}

@@ -1,7 +1,7 @@
 'use strict';
 const fs=require('node:fs');
 const {inside}=require('../core/safe-path'),{allowedReference}=require('../entities/process-model');
-const {loadContract,validateValue}=require('../contracts/value-contract');
+const {loadContract,validateValue,validateByContractFile}=require('../contracts/value-contract');
 function resource(cwd,processName,value,declared){
  if(typeof value!=='string'||value.includes('\\')||value.split('/').some(x=>!x||x==='.'||x==='..'))throw new Error('Нужен точный путь ресурса');
  if(value.startsWith('context/')){const model=declared?{data:{requires:declared}}:require('../entities/process-model').processModel(fs.readFileSync(inside(cwd,`processes/${processName}/PROCESS.md`),'utf8'));const level=value.split('/')[1];if(!model.data.requires?.context?.includes(level))throw new Error('Контекст не объявлен в requires.context: '+level);return require('../entities/context').contextFile(cwd,processName,value);}
@@ -30,7 +30,7 @@ function source(ctx,slot){
  if(ctx.mode!=='demo')instance=require('../config/config').instanceRef(config,slot,params[slot]);
  require('../config/config').requireQueryRoles(ctx.cwd,ctx.processName,params,{instance});
  const input={queryFile:params.queryFile,[slot]:params[slot]||(ctx.mode==='demo'?'demo':ctx.preflight?'preflight':undefined),parameters:params.parameters,...(params.dataFile?{dataFile:params.dataFile}:{})};
- validateValue(loadContract(ctx.cwd,`actions/${ctx.actionName}/contracts/input.json`),input);return params;
+ validateByContractFile(ctx.cwd,`actions/${ctx.actionName}/contracts/input.json`,input);return params;
 }
 function partition(groups){const seen=new Set();for(const rows of groups)for(const row of rows){if(seen.has(row.key))throw new Error('Группы содержат повторяющийся ключ '+row.key);seen.add(row.key);}}
 module.exports={resource,object,read,source,partition,loadContract,validateValue};

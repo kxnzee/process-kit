@@ -5,17 +5,28 @@ const {validateValue}=require('../contracts/value-contract');
 const FILES={master:'config/master/config.json',team:'config/team/config.json',my:'config/my/config.json'};
 const object=v=>v!==null&&typeof v==='object'&&!Array.isArray(v);
 const DEFAULTS=new Set(['taskStore','codeStore','project','repository']);
+// Сообщение JSON.parse может включать часть профиля. Защищаем и прямых потребителей loadConfig.
+function readLevel(cwd,file){
+ const text=fs.readFileSync(inside(cwd,file),'utf8');
+ try{return JSON.parse(text);}catch{throw new SyntaxError(file+': неверный JSON настроек.');}
+}
 function loadMaster(cwd){
- const master=JSON.parse(fs.readFileSync(inside(cwd,FILES.master),'utf8'));
+ const master=readLevel(cwd,FILES.master);
  validateValue(require('./config-contract').master,master);
  // Суффикс -alias обязателен в самом справочнике: ключ без него не читается как алиас ни в
  // одной записи, то есть такое объявление было бы недостижимым.
  for(const alias of Object.keys(master.mcpServersAlias||{}))if(!alias.endsWith(ALIAS_SUFFIX))throw new Error(`${FILES.master}: ключ mcpServersAlias «${alias}» должен заканчиваться на ${ALIAS_SUFFIX}`);
  return master;
 }
+function configError(error){
+ return error instanceof SyntaxError?'Не удалось разобрать JSON настроек.':error.message;
+}
+function isBindingName(server){
+ return typeof server==='string'&&!!server.trim()&&!/^TODO/i.test(server.trimStart());
+}
 function loadConfig(cwd,levels=['master','team','my']){
  require('../entities/entities').levels(levels,'requires.config');
- const files=[],read=(file,optional=true)=>{if(!fs.existsSync(inside(cwd,file))){if(optional)return null;throw new Error('Нет '+file);}files.push(file);const data=JSON.parse(fs.readFileSync(inside(cwd,file),'utf8'));if(!object(data)||data.schemaVersion!==2)throw new Error(file+': нужен schemaVersion 2');return data;};
+ const files=[],read=(file,optional=true)=>{if(!fs.existsSync(inside(cwd,file))){if(optional)return null;throw new Error('Нет '+file);}files.push(file);const data=readLevel(cwd,file);if(!object(data)||data.schemaVersion!==2)throw new Error(file+': нужен schemaVersion 2');return data;};
  const master=loadMaster(cwd),my=levels.includes('my')?read(FILES.my):null;files.unshift(FILES.master);
  const schemas=require('./config-contract');
  if(my)validateValue(schemas.my,my);
@@ -32,7 +43,7 @@ function loadConfig(cwd,levels=['master','team','my']){
  function scan(value,scope){if(!value||typeof value!=='object')return;for(const [key,item]of Object.entries(value)){if(/token|password|passwd|secret|api[-_]?key|authorization/i.test(key))throw new Error('Секреты не хранятся в '+scope);if(scope==='team'&&/^(localPath|checkoutPath|workdir|cwd)$/i.test(key))throw new Error('Локальные пути компьютера не хранятся в team');scan(item,scope);}}
  scan(team,'team');scan(my,'my');
  for(const [where,data]of [['team',team],['my',my]])for(const [service,server]of Object.entries(data?.mcpNames||{})){
-  if(typeof server!=='string'||!server.trim()||/^TODO/i.test(server))throw new Error(where+'.mcpNames.'+service+': нужно имя поднятого сервера');
+  if(!isBindingName(server))throw new Error(where+'.mcpNames.'+service+': нужно имя поднятого сервера');
   result.mcpNames[service]={server,level:where};
  }
  for(const [slot,key]of [['taskStore','project'],['codeStore','repository']])if(my?.defaults?.[slot]&&my.defaults[slot]!==team?.defaults?.[slot]&&!Object.hasOwn(my.defaults,key))delete result.defaults[key];
@@ -190,7 +201,7 @@ function resolveProcess(cwd,name,params={},overrides=params){
      for(const file of config.files)configFiles.add(file);
      const selected=resolveStore(cwd,config,slot,effective[slot],fields,effective[slot+'McpServer'],spec.roles.length>0);
      connections.push({process,step:step.name,slot,...selected});
-    }catch(error){missing.push({process,step:step.name,slot,reason:error.message});}
+    }catch(error){missing.push({process,step:step.name,slot,reason:configError(error)});}
    }
   }
   visiting.delete(process);
@@ -198,7 +209,7 @@ function resolveProcess(cwd,name,params={},overrides=params){
  visit(name,params,0);
  return {ready:missing.length===0,process:name,configFiles:[...configFiles],connections,paramOrigins,legacySettings:[...configFiles].filter(file=>/^config\/(master|team|my)\/processes\//.test(file)),readFiles:[...new Set(connections.map(item=>item.adapterFile))],missing,note:'Доступность MCP-инструментов проверяется отдельно в среде агента.'};
 }
-module.exports={FILES,loadMaster,loadConfig,selectedStore,selectedResource,querySpec,requireQueryRoles,instanceRef,requiredFields,adapterName,resolveService,isAlias,similarAliases,similarNames,resolveStore,resolveProcess};
+module.exports={FILES,isBindingName,loadMaster,loadConfig,selectedStore,selectedResource,querySpec,requireQueryRoles,instanceRef,requiredFields,adapterName,resolveService,isAlias,similarAliases,similarNames,resolveStore,resolveProcess};
 
 if(require.main===module){
  try{
@@ -211,5 +222,9 @@ if(require.main===module){
    const params=args[2]?JSON.parse(fs.readFileSync(args[3],'utf8')):{};
    const result=resolveProcess(process.cwd(),args[1],params);console.log(JSON.stringify(result,null,2));if(!result.ready)process.exitCode=1;
   }else throw new Error('Использование: node tools/kit.js config --json | --process <имя> [--params <JSON-файл>] | --migrate-process-settings [--apply] | --rollback-process-settings <id>');
- }catch(error){console.error(error.message);process.exitCode=1;}
+ }catch(error){
+  // Ошибка чтения параметров процесса может оборачивать фрагмент исходного JSON.
+  console.error(process.argv[2]==='--process'?'Проверьте описание процесса и формат его настроек.':configError(error));
+  process.exitCode=1;
+ }
 }

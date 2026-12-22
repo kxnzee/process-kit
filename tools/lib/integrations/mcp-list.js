@@ -11,8 +11,9 @@ const ANSI=/\u001b\[[0-9;]*m/g;
 const {safeUrl}=require('./client-settings');
 function parse(text){
  const servers=[],unknown=[];
- let current=null;
+ let current=null,lineNumber=0;
  for(const raw of String(text||'').split(/\r?\n/)){
+  lineNumber++;
   const line=raw.replace(ANSI,'').trimEnd();
   if(!line.trim())continue;
   const head=line.match(/^\s*([✓✗✔✘√×●])\s*([A-Za-z0-9][A-Za-z0-9._-]*):\s+(.*)$/);
@@ -21,28 +22,29 @@ function parse(text){
    // or unknown status row must never donate its endpoint to another name.
    const address=line.match(/^\s+(?:(?:url|address|адрес)\s*:\s*)?(https?:\/\/[^\s,;)]+)\s*$/i);
    if(current&&address&&!current.url)current.url=safeUrl(address[1]);
-   else if(current&&/^(?:\s{2,}[\wа-яё]|[-•]\s+)/iu.test(line))current.detail=(current.detail||'')+scrub(line).trim()+' ';
-   else {current=null;unknown.push(scrub(line).trim());}
+   else if(!current||!/^(?:\s{2,}[\wа-яё]|[-•]\s+)/iu.test(line)){
+    current=null;
+    unknown.push(lineNumber);
+   }
    continue;
   }
   const [,mark,name,rest]=head;
-  const url=rest.match(/https?:\/\/[^\s,;)]+/i);
+  const url=rest.match(/^https?:\/\/\S+/i);
   const transport=rest.match(/\(([a-z-]+)\)/i);
   const status=rest.split(/\s-\s/).pop();
   const state=/^[✗✘×]$/.test(mark)?'failed':mark==='●'&&!/pending approval/i.test(status)?null:stateOf(status);
-  current={name,url:url?safeUrl(url[0]):null,script:scriptOf(rest),transport:transport?transport[1]:null,state,line:scrub(line).trim()};
+  current={name,url:url?safeUrl(url[0]):null,script:scriptOf(rest),transport:transport?transport[1].toLowerCase():null,state};
   servers.push(current);
  }
  return {servers,unknown};
 }
-// Сохраняемые строки вывода клиента (сырая строка, подробности, неразобранное) тоже чистятся:
-// значение, записанное прямо в адрес, не должно вернуться в отчёт через них.
-function scrub(text){return String(text||'').replace(/https?:\/\/\S+/gi,item=>safeUrl(item));}
 // Точкой доступа локального сервера служит файл запуска из той же строки клиента
 // (`node <путь>/index.js`); сверяется он по пути внутри .gigacode/mcp, а не по каталогу-родителю.
 function scriptOf(rest){
- const file=String(rest||'').match(/([^\s"']+\.(?:js|mjs|cjs))/i);
- return file?file[1]:null;
+ const value=rest.replace(/\\/g,'/');
+ // Служебный путь нужен для сверки с профилем. В отчёт попадают только пути поставки.
+ const script=value.match(/^node(?:\.exe)?\s+["']?([^\s"']+\.[cm]?js)(?=["'\s]|$)/i);
+ return script?.[1]||value.match(/(?:^|[\s/])(\.gigacode\/mcp\/[a-z0-9-]+\/dist\/index\.js)(?=\s|$)/i)?.[1]||null;
 }
 function stateOf(text){
  const value=String(text||'').trim().toLowerCase().replace(/^подключение\s*:\s*/,'');
@@ -54,7 +56,12 @@ function stateOf(text){
 }
 function byName(result){
  const map=new Map();
- for(const server of result.servers)if(!map.has(server.name))map.set(server.name,server);
+ for(const server of result.servers){
+  const previous=map.get(server.name);
+  if(!previous)map.set(server.name,server);
+  else if(previous.state!==server.state||previous.url!==server.url||previous.script!==server.script||previous.transport!==server.transport)
+   map.set(server.name,{...previous,state:null});
+ }
  return map;
 }
 module.exports={parse,byName};

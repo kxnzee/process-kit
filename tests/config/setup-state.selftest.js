@@ -23,6 +23,7 @@ try{
  check('missing personal setup reports absence without inventing saved choices',()=>{
   const result=inspect(tmp);assert.equal(result.personal.state,'missing');assert.equal(result.personalReady,false);assert.equal(result.known.team,'unknown');
   assert.equal(result.personal.configPresent,false);
+  assert.deepEqual(result.protection,{hooks:null,push:null});
   assert.ok(result.issues.includes('personal-copy-missing'));
   assert.ok(result.summary.some(row=>row.includes('Личная копия ещё не создана')));
   assert.ok(!result.summary.some(row=>row.includes('Версия RocKit')),'версию называет только готовая копия');
@@ -30,6 +31,22 @@ try{
   assert.match(result.summary.join(' '),/только на этом компьютере/);
   const cli=spawnSync(process.execPath,['tools/kit.js','setup-status'],{cwd:tmp,encoding:'utf8'});
   assert.equal(cli.status,1,cli.stderr);assert.deepEqual(JSON.parse(cli.stdout),result);
+ });
+ function failedRead(command){
+  const stub=`const cp=require('node:child_process'),run=cp.execFileSync;
+   cp.execFileSync=(command,args,options)=>{
+    if(args[0]===process.argv[1])throw Object.assign(new Error('PRIVATE_GIT'),{status:128});
+    return run(command,args,options);
+   };
+   console.log(JSON.stringify(require('./tools/lib/config/setup-state').inspect(process.cwd())));`;
+  return JSON.parse(execFileSync(process.execPath,['-e',stub,command],{cwd:tmp,encoding:'utf8'}));
+ }
+ check('failure to read a branch never suggests a fresh installation',()=>{
+  const state=failedRead('show-ref');
+  assert.deepEqual(state.issues,['git-unavailable']);
+  assert.equal(state.personal.state,'unknown');
+  assert.equal(state.protection.push,null);
+  assert.ok(!JSON.stringify(state).includes('PRIVATE_GIT'));
  });
  check('an open release tag can be the base of a new personal copy',()=>{
   git('tag','release-fixture');
@@ -79,6 +96,15 @@ try{
   assert.deepEqual(Object.keys(result).sort(),['version','personalReady','personal','known','protection','connections','configuration','release','issues','summary'].sort());
   assert.notEqual(spawnSync(process.execPath,['tools/kit.js','setup-status','--instructions'],{cwd:tmp}).status,0);
   assert.notEqual(spawnSync(process.execPath,['tools/kit.js','setup-status','unexpected'],{cwd:tmp}).status,0);
+ });
+ check('a failed history read with a valid base is not a missing base',()=>{
+  assert.deepEqual(failedRead('merge-base').issues,['git-unavailable']);
+ });
+ check('an unreadable upstream leaves push protection unverified',()=>{
+  const state=failedRead('for-each-ref');
+  assert.deepEqual(state.issues,['git-unavailable']);
+  assert.equal(state.personalReady,false);
+  assert.equal(state.protection.push,null);
  });
  check('a newer shared release is announced without changing readiness of the copy',()=>{
   const head=git('rev-parse','HEAD'),base=sharedRefs();
@@ -260,6 +286,11 @@ try{
  ready();
  check('existing personal branch or config on another branch requires opening it, never recreation',()=>{
   git('switch','master');let result=inspect(tmp);assert.equal(result.personal.state,'outside-personal');
+  write('config/my/config.json','{PRIVATE_BROKEN');
+  result=inspect(tmp);
+  assert.deepEqual(result.issues,['open-existing-personal-copy']);
+  assert.equal(result.known.storage,'unknown');
+  assert.equal(result.personal.configPresent,null);
   fs.unlinkSync(myFile);result=inspect(tmp);assert.ok(result.issues.includes('open-existing-personal-copy'));
   git('switch','--detach','HEAD');result=inspect(tmp);
   assert.ok(result.issues.includes('open-existing-personal-copy'));
@@ -319,6 +350,7 @@ try{
   const result=inspect(tmp);
   assert.equal(result.personalReady,true);
   assert.equal(result.known.storage,'repository');
+  assert.equal(result.protection.push,true);
   assert.ok(!JSON.stringify(result).includes('PRIVATE_REMOTE'));
  });
  check('every effective push address must match storage and differ from origin',()=>{

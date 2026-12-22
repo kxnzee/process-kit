@@ -40,7 +40,7 @@ try{
  });
 
  check('MCP-002: a section without an address is not equal to a local server with a script',()=>{
-  sections({'rk-bitbucket':{args:['.gigacode/mcp/bitbucket-mcp/dist/index.js']},'rk-email':{args:['.gigacode/mcp/mcp-email/dist/index.js']},'rk-jira':{httpUrl:'https://api.example.invalid/jira/mcp'}});
+  sections({'rk-bitbucket':{command:'node',args:['.gigacode/mcp/bitbucket-mcp/dist/index.js']},'rk-email':{command:'node',args:['.gigacode/mcp/mcp-email/dist/index.js']},'rk-jira':{httpUrl:'https://api.example.invalid/jira/mcp'}});
   const result=survey(tmp,{clientFile:CLIENT});
   assert.deepEqual(service(result,'bitbucket-ci-alias').candidates,[]);
   assert.deepEqual(service(result,'mail-alias').candidates,[]);
@@ -50,10 +50,9 @@ try{
   assert.equal(service(result,'jira-sigma-alias').server,'rk-jira');
  });
 
- // Состояние подъёма из настроек не читается и не нужно: сервер выбирается по совпавшей точке
- // доступа, а поднимет его клиент в следующей сессии.
- check('MCP-003: a declared candidate on the same access point binds without a live client',()=>{
-  sections({'rk-jira':{httpUrl:'https://api.example.invalid/jira/mcp'},'rk-jira-2':{httpUrl:'https://api.example.invalid/jira/mcp'},'rk-bitbucket':{args:['.gigacode/mcp/bitbucket-mcp/dist/index.js']},'rk-email':{args:['.gigacode/mcp/mcp-email/dist/index.js']}});
+ // Сверка без клиента предлагает кандидата, но не подтверждает запуск и не пишет привязку.
+ check('MCP-003: survey suggests a declared candidate on the same access point',()=>{
+  sections({'rk-jira':{httpUrl:'https://api.example.invalid/jira/mcp'},'rk-jira-2':{httpUrl:'https://api.example.invalid/jira/mcp'},'rk-bitbucket':{command:'node',args:['.gigacode/mcp/bitbucket-mcp/dist/index.js']},'rk-email':{command:'node',args:['.gigacode/mcp/mcp-email/dist/index.js']}});
   const result=survey(tmp,{clientFile:CLIENT});
   const jira=service(result,'jira-sigma-alias');
   assert.deepEqual(jira.candidates.map(item=>item.server),['rk-jira-2']);
@@ -68,7 +67,7 @@ try{
  });
 
  check('a server named only in the saved client output does not become a binding',()=>{
-  sections({'rk-jira':{httpUrl:'https://demo.invalid/jira'},'rk-bitbucket':{args:['.gigacode/mcp/bitbucket-mcp/dist/index.js']},'rk-email':{args:['.gigacode/mcp/mcp-email/dist/index.js']}});
+  sections({'rk-jira':{httpUrl:'https://demo.invalid/jira'},'rk-bitbucket':{command:'node',args:['.gigacode/mcp/bitbucket-mcp/dist/index.js']},'rk-email':{command:'node',args:['.gigacode/mcp/mcp-email/dist/index.js']}});
   write('mcp-list.txt','✗ alternate: https://demo.invalid/jira (http) - Disconnected');
   const result=survey(tmp,{listFile:'mcp-list.txt',clientFile:CLIENT});
   const jira=service(result,'jira-sigma-alias');
@@ -80,9 +79,9 @@ try{
   assert.equal(jira.replacedDelivery,null);
  });
 
- check('MCP candidates are grouped by their complete set of addresses',()=>{
+ check('different MCP names keep their identities even with identical address sets',()=>{
   const shared='https://demo.invalid/jira',second='https://other.invalid/jira';
-  const section=(a,b)=>({env:{FIRST_URL:a,SECOND_URL:b}});
+  const section=(a,b)=>({command:'jira',env:{FIRST_URL:a,SECOND_URL:b}});
   const candidates=(other)=>{
    write('mcp-list.txt','✓ one: Connected\n✓ two: Connected');
    sections({'rk-jira':{httpUrl:shared},one:section(shared,second),two:other});
@@ -91,9 +90,6 @@ try{
   const different=candidates(section(shared,'https://third.invalid/jira'));
   assert.deepEqual(different.candidates.map(item=>item.server),['one','two']);
   assert.equal(different.decision,'вопрос человеку');
-  // Поднято ли что-то из этого — решение человека, а не признак: одинаковый вопрос задаётся и когда
-  // сервер поставки поднят, и когда он лежит. Раньше поднятый сервер поставки оставлял сверку без
-  // вердикта, а единственный поднятый кандидат привязывался сам.
   for(const listing of ['✓ rk-jira: Connected\n✗ one: Disconnected\n✗ two: Disconnected',
                         '✗ rk-jira: Disconnected\n✓ one: Connected\n✓ two: Connected']){
    write('mcp-list.txt',listing);
@@ -110,19 +106,19 @@ try{
    const chosen=service(survey(tmp,{listFile:'mcp-list.txt',clientFile:CLIENT}),'jira-sigma-alias');
    assert.equal(chosen.decision,'привязка сохранена');
    assert.equal(chosen.server,'two');
-   assert.equal(chosen.replacedDelivery.server,'two');
+   assert.equal(chosen.replacedDelivery,null);
   }finally{fs.rmSync(path.join(tmp,'config/my/config.json'),{force:true});}
   const reordered=candidates(section(second,shared));
-  assert.deepEqual(reordered.candidates.map(item=>item.server),['one']);
-  assert.equal(reordered.decision,'автопривязка');
+  assert.deepEqual(reordered.candidates.map(item=>item.server),['one','two']);
+  assert.equal(reordered.decision,'вопрос человеку');
  });
 
  check('client address sets distinguish local servers and HTTP uses its transport address',()=>{
   const shared='https://demo.invalid/jira';
   sections({'rk-jira':{httpUrl:shared}});
   clientSettings({
-   one:{env:{FIRST_URL:shared,SECOND_URL:'https://one.invalid'}},
-   two:{env:{FIRST_URL:shared,SECOND_URL:'https://two.invalid'}},
+   one:{command:'jira',env:{FIRST_URL:shared,SECOND_URL:'https://one.invalid'}},
+   two:{command:'jira',env:{FIRST_URL:shared,SECOND_URL:'https://two.invalid'}},
    other:{httpUrl:'https://other.invalid',env:{MONITOR_URL:shared}}
   });
   try{
@@ -174,6 +170,7 @@ try{
  });
 
  check('MCP-006: saved mcp list output adds session candidates and flags servers without a service name',()=>{
+  sections({'rk-jira':{httpUrl:'https://api.example.invalid/jira/mcp'}});
   write('mcp-list.txt',['✓ rk-jira: https://api.example.invalid/jira/mcp (http) - Connected','✓ rk-unknown: https://api.example.invalid/unknown/mcp (http) - Connected'].join('\n'));
   const result=survey(tmp,{listFile:'mcp-list.txt',clientFile:CLIENT});
   assert.equal(service(result,'jira-sigma-alias').inSession,true);
@@ -182,18 +179,18 @@ try{
  });
 
  check('MCP-007: a local server raised from another folder is the same access point, not a choice',()=>{
-  sections({'rk-bitbucket':{args:['.gigacode/mcp/bitbucket-mcp/dist/index.js']},'rk-email':{args:['.gigacode/mcp/mcp-email/dist/index.js']}});
+  sections({'rk-bitbucket':{command:'node',args:['.gigacode/mcp/bitbucket-mcp/dist/index.js']},'rk-email':{command:'node',args:['.gigacode/mcp/mcp-email/dist/index.js']}});
   write('mcp-list.txt',['✓ mcp-email: node C:/Work/personal-copy/.gigacode/mcp/mcp-email/dist/index.js (stdio) - Connected','✓ rk-bitbucket: node .gigacode/mcp/bitbucket-mcp/dist/index.js (stdio) - Connected'].join('\n'));
   const result=survey(tmp,{listFile:'mcp-list.txt',clientFile:CLIENT});
   assert.deepEqual(service(result,'mail-alias').candidates.map(item=>item.server),['mcp-email']);
-  assert.equal(service(result,'mail-alias').decision,'автопривязка');
+  assert.equal(service(result,'mail-alias').decision,'кандидат не объявлен в настройках');
   assert.equal(service(result,'mail-alias').match,'файл запуска секции поставки');
   // Поднятое имя секции поставки не становится вторым кандидатом: сверять нечего.
   assert.deepEqual(service(result,'bitbucket-ci-alias').candidates,[]);
  });
 
  check('MCP-008: a personal local server is bound by the address in its env, not by its folder',()=>{
-  sections({'rk-bitbucket':{args:['.gigacode/mcp/bitbucket-mcp/dist/index.js'],env:{BITBUCKET_URL:'https://bitbucket.example.invalid',BITBUCKET_TOKEN:'$secret:rk-bitbucket/BITBUCKET_TOKEN'}},'rk-email':{args:['.gigacode/mcp/mcp-email/dist/index.js']}});
+  sections({'rk-bitbucket':{command:'node',args:['.gigacode/mcp/bitbucket-mcp/dist/index.js'],env:{BITBUCKET_URL:'https://bitbucket.example.invalid',BITBUCKET_TOKEN:'$secret:rk-bitbucket/BITBUCKET_TOKEN'}},'rk-email':{command:'node',args:['.gigacode/mcp/mcp-email/dist/index.js']}});
   clientSettings({'my-bitbucket':{command:'node',args:['C:/Work/personal/bitbucket-mcp/dist/index.js'],env:{BITBUCKET_URL:'https://bitbucket.example.invalid',BITBUCKET_TOKEN:'$secret:my-bitbucket/BITBUCKET_TOKEN'}}});
   write('mcp-list.txt',['✓ my-bitbucket: node C:/Work/personal/bitbucket-mcp/dist/index.js (stdio) - Connected'].join('\n'));
   const result=survey(tmp,{listFile:'mcp-list.txt',clientFile:CLIENT});
@@ -208,7 +205,7 @@ try{
  });
 
  check('MCP-009: a personal server on another address is not a candidate for the alias',()=>{
-  sections({'rk-bitbucket':{args:['.gigacode/mcp/bitbucket-mcp/dist/index.js'],env:{BITBUCKET_URL:'https://bitbucket.example.invalid'}}});
+  sections({'rk-bitbucket':{command:'node',args:['.gigacode/mcp/bitbucket-mcp/dist/index.js'],env:{BITBUCKET_URL:'https://bitbucket.example.invalid'}}});
   clientSettings({'other-bitbucket':{command:'node',args:['C:/Work/personal/bitbucket-mcp/dist/index.js'],env:{BITBUCKET_URL:'https://another.example.invalid'}}});
   write('mcp-list.txt',['✓ other-bitbucket: node C:/Work/personal/bitbucket-mcp/dist/index.js (stdio) - Connected'].join('\n'));
   const result=survey(tmp,{listFile:'mcp-list.txt',clientFile:CLIENT});
@@ -219,7 +216,7 @@ try{
  });
 
  check('MCP-010: only *_URL values are read from the client file, credentials never reach the report',()=>{
-  sections({'rk-bitbucket':{args:['.gigacode/mcp/bitbucket-mcp/dist/index.js'],env:{BITBUCKET_URL:'https://bitbucket.example.invalid'}}});
+  sections({'rk-bitbucket':{command:'node',args:['.gigacode/mcp/bitbucket-mcp/dist/index.js'],env:{BITBUCKET_URL:'https://bitbucket.example.invalid'}}});
   clientSettings({'my-bitbucket':{command:'node',args:['C:/Work/personal/bitbucket-mcp/dist/index.js'],env:{BITBUCKET_URL:'https://bitbucket.example.invalid',BITBUCKET_TOKEN:'значение-токена-не-уходит'}}});
   write('mcp-list.txt',['✓ my-bitbucket: node C:/Work/personal/bitbucket-mcp/dist/index.js (stdio) - Connected'].join('\n'));
   const result=survey(tmp,{listFile:'mcp-list.txt',clientFile:CLIENT});
@@ -232,14 +229,13 @@ try{
   assert.deepEqual(service(quiet,'bitbucket-ci-alias').candidates,[]);
  });
 
- check('MCP-011: the displaced supply section is named for removal and the kept name is not offered as unused',()=>{
+ check('MCP-011: a snapshot never marks a section for removal or an alternative as unused',()=>{
   clientSettings({});
-  sections({'rk-jira':{httpUrl:'https://api.example.invalid/jira/mcp'},'rk-jira-2':{httpUrl:'https://api.example.invalid/jira/mcp'},'rk-bitbucket':{args:['.gigacode/mcp/bitbucket-mcp/dist/index.js']},'rk-email':{args:['.gigacode/mcp/mcp-email/dist/index.js']}});
+  sections({'rk-jira':{httpUrl:'https://api.example.invalid/jira/mcp'},'rk-jira-2':{httpUrl:'https://api.example.invalid/jira/mcp'},'rk-bitbucket':{command:'node',args:['.gigacode/mcp/bitbucket-mcp/dist/index.js']},'rk-email':{command:'node',args:['.gigacode/mcp/mcp-email/dist/index.js']}});
   write('mcp-list.txt','✓ rk-jira-2: Connected');
   const result=survey(tmp,{clientFile:CLIENT,listFile:'mcp-list.txt'});
   assert.equal(service(result,'jira-sigma-alias').decision,'автопривязка');
-  // Чистку называет явная строка: секция поставки и поднятое имя, которое её закрыло.
-  assert.deepEqual(result.displacedSections,[{service:'jira-sigma-alias',section:'rk-jira',server:'rk-jira-2'}]);
+  assert.deepEqual(result.displacedSections,[]);
   // Ни выжившая секция, ни секция поставки не должны попадать в «Секции без алиаса»: иначе
   // регламент вырезал бы то, что остаётся работать.
   assert.ok(!result.unusedSections.includes('rk-jira-2'),'выжившая секция попала в список секций без алиаса');
@@ -248,7 +244,7 @@ try{
 
  check('MCP-012: a binding to a name the machine does not know asks the person',()=>{
   clientSettings({});
-  sections({'rk-jira':{httpUrl:'https://api.example.invalid/jira/mcp'},'rk-bitbucket':{args:['.gigacode/mcp/bitbucket-mcp/dist/index.js']},'rk-email':{args:['.gigacode/mcp/mcp-email/dist/index.js']}});
+  sections({'rk-jira':{httpUrl:'https://api.example.invalid/jira/mcp'},'rk-bitbucket':{command:'node',args:['.gigacode/mcp/bitbucket-mcp/dist/index.js']},'rk-email':{command:'node',args:['.gigacode/mcp/mcp-email/dist/index.js']}});
   const mine=names=>write('config/my/config.json',JSON.stringify({schemaVersion:2,teamId:null,profile:{name:'Test',email:'test@example.invalid'},storage:{mode:'local'},taskStores:[],codeStores:[],defaults:{},preferences:{},mcpNames:names}));
   try{
    mine({'jira-sigma-alias':'rk-jira1'});
@@ -268,7 +264,7 @@ try{
   clientSettings({});
   // my-jira — выбор человека (свой адрес, кандидатом сверки не является), rk-jira-2 — дубль
   // секции поставки с тем же адресом: раньше этот случай проходил как «автопривязка».
-  sections({'rk-jira':{httpUrl:'https://api.example.invalid/jira/mcp'},'rk-jira-2':{httpUrl:'https://api.example.invalid/jira/mcp'},'my-jira':{httpUrl:'https://own.example.invalid/jira/mcp'},'rk-bitbucket':{args:['.gigacode/mcp/bitbucket-mcp/dist/index.js']},'rk-email':{args:['.gigacode/mcp/mcp-email/dist/index.js']}});
+  sections({'rk-jira':{httpUrl:'https://api.example.invalid/jira/mcp'},'rk-jira-2':{httpUrl:'https://api.example.invalid/jira/mcp'},'my-jira':{httpUrl:'https://own.example.invalid/jira/mcp'},'rk-bitbucket':{command:'node',args:['.gigacode/mcp/bitbucket-mcp/dist/index.js']},'rk-email':{command:'node',args:['.gigacode/mcp/mcp-email/dist/index.js']}});
   write('config/my/config.json',JSON.stringify({schemaVersion:2,teamId:null,profile:{name:'Test',email:'test@example.invalid'},storage:{mode:'local'},taskStores:[],codeStores:[],defaults:{},preferences:{},mcpNames:{'jira-sigma-alias':'my-jira'}}));
   try{
    write('mcp-list.txt','✓ rk-jira-2: Connected');
@@ -318,18 +314,25 @@ try{
   assert.ok(absent.settingsNote&&/не читается/.test(absent.settingsNote),'сверка молчит об отсутствующем файле настроек копии');
   write('.gigacode/settings.json','{}');
   // Строки вывода клиента, которые разбор не признал сервером: их счётчик жил только в --json.
-  sections({'rk-jira':{httpUrl:'https://api.example.invalid/jira/mcp'},'rk-bitbucket':{args:['.gigacode/mcp/bitbucket-mcp/dist/index.js']},'rk-email':{args:['.gigacode/mcp/mcp-email/dist/index.js']}});
+  sections({'rk-jira':{httpUrl:'https://api.example.invalid/jira/mcp'},'rk-bitbucket':{command:'node',args:['.gigacode/mcp/bitbucket-mcp/dist/index.js']},'rk-email':{command:'node',args:['.gigacode/mcp/mcp-email/dist/index.js']}});
   write('mcp-list.txt',['✓ rk-jira: https://api.example.invalid/jira/mcp (http) - Connected','мусор без имени'].join('\n'));
   assert.equal(survey(tmp,{listFile:'mcp-list.txt',clientFile:CLIENT}).unknownLines.length,1);
+  const saved=execFileSync('node',[ACCESS,'status','--list','mcp-list.txt','--client',CLIENT,'--json'],{cwd:tmp,encoding:'utf8'});
+  assert.equal(JSON.parse(saved).listSource,'saved');
   const listed=execFileSync('node',[ACCESS,'--list','mcp-list.txt','--client',CLIENT],{cwd:tmp,encoding:'utf8'});
   assert.ok(/не разобранные как серверы: 1/.test(listed),'обычный вывод survey потерял счётчик неразобранных строк: '+listed);
  });
 
  check('MCP-015: a credential written straight into an address never reaches the report and matching still works',()=>{
   const MARKER='ТокенПрямоВUrl';
+  sections({'rk-email':{command:'node',args:[MARKER+'.js']}});
+  write('mcp-list.txt','✓ other: node '+MARKER+'.js (stdio) - Connected\n'+MARKER);
+  const diagnostic=survey(tmp,{clientFile:CLIENT,listFile:'mcp-list.txt'});
+  assert.deepEqual(diagnostic.unknownLines,[2]);
+  assert.ok(!JSON.stringify(diagnostic).includes(MARKER));
   // Значение доступа иногда записано прямо в адрес секции — в userinfo и в запросе. Дубль с
   // чистым адресом задаёт ожидание: точка доступа (хост и путь) от очистки не меняется.
-  sections({'rk-jira':{httpUrl:`https://ou:${MARKER}@api.example.invalid/jira/mcp?token=${MARKER}`},'rk-jira-2':{httpUrl:'https://api.example.invalid/jira/mcp'},'rk-bitbucket':{args:['.gigacode/mcp/bitbucket-mcp/dist/index.js'],env:{BITBUCKET_URL:`https://u:${MARKER}@bitbucket.example.invalid?token=${MARKER}`}},'rk-email':{args:['.gigacode/mcp/mcp-email/dist/index.js']}});
+  sections({'rk-jira':{httpUrl:`https://ou:${MARKER}@api.example.invalid/jira/mcp?token=${MARKER}`},'rk-jira-2':{httpUrl:'https://api.example.invalid/jira/mcp'},'rk-bitbucket':{command:'node',args:['.gigacode/mcp/bitbucket-mcp/dist/index.js'],env:{BITBUCKET_URL:`https://u:${MARKER}@bitbucket.example.invalid?token=${MARKER}`}},'rk-email':{command:'node',args:['.gigacode/mcp/mcp-email/dist/index.js']}});
   clientSettings({'my-bitbucket':{command:'node',args:['C:/Work/personal/bitbucket-mcp/dist/index.js'],env:{BITBUCKET_URL:'https://bitbucket.example.invalid'}}});
   write('mcp-list.txt',['✓ rk-jira-2: https://api.example.invalid/jira/mcp (http) - Connected','✓ my-bitbucket: node C:/Work/personal/bitbucket-mcp/dist/index.js (stdio) - Connected'].join('\n'));
   const result=survey(tmp,{listFile:'mcp-list.txt',clientFile:CLIENT});
@@ -343,7 +346,6 @@ try{
   // Личный сервер описан чистым адресом и совпадает с засорённым адресом секции: сверка не сломана.
   assert.deepEqual(bitbucket.candidates.map(item=>item.server),['my-bitbucket']);
   assert.equal(bitbucket.decision,'автопривязка');
-  // Разбор вывода клиента чистит и адрес, и сохраняемую сырую строку с неразобранными.
   const parsed=mcpList.parse(`✓ rk-jira: https://ou:${MARKER}@api.example.invalid/jira/mcp?token=${MARKER} (http) - Connected`);
   assert.equal(parsed.servers[0].url,'https://api.example.invalid/jira/mcp');
   assert.ok(!JSON.stringify(parsed).includes(MARKER),'сохранённая строка клиента содержит значение из адреса');
@@ -352,7 +354,7 @@ try{
  // Личные серверы объявлены в файле настроек клиента, и у локальной секции поставки своего адреса
  // нет: без этого файла сверка видит только имена копии.
  check('MCP-016: a server declared only in the client settings file takes part in matching',()=>{
-  sections({'rk-bitbucket':{command:'node',args:['.gigacode/mcp/bitbucket-mcp/dist/index.js'],env:{BITBUCKET_URL:'https://bitbucket.example.invalid'}},'rk-email':{args:['.gigacode/mcp/mcp-email/dist/index.js']}});
+  sections({'rk-bitbucket':{command:'node',args:['.gigacode/mcp/bitbucket-mcp/dist/index.js'],env:{BITBUCKET_URL:'https://bitbucket.example.invalid'}},'rk-email':{command:'node',args:['.gigacode/mcp/mcp-email/dist/index.js']}});
   clientSettings({'my-bitbucket':{command:'node',args:['C:/Work/personal/bitbucket-mcp/dist/index.js'],env:{BITBUCKET_URL:'https://bitbucket.example.invalid'}}});
   const result=survey(tmp,{clientFile:CLIENT});
   const bitbucket=service(result,'bitbucket-ci-alias');
@@ -367,7 +369,7 @@ try{
  // нельзя назвать битой только потому, что имя прочесть не удалось.
  check('MCP-017: an unreadable source skips matching openly and keeps a saved binding unjudged',()=>{
   const ACCESS=path.join(__dirname,'..','..','tools','lib','config','access.js');
-  sections({'rk-jira':{httpUrl:'https://api.example.invalid/jira/mcp'},'rk-bitbucket':{args:['.gigacode/mcp/bitbucket-mcp/dist/index.js']},'rk-email':{args:['.gigacode/mcp/mcp-email/dist/index.js']}});
+  sections({'rk-jira':{httpUrl:'https://api.example.invalid/jira/mcp'},'rk-bitbucket':{command:'node',args:['.gigacode/mcp/bitbucket-mcp/dist/index.js']},'rk-email':{command:'node',args:['.gigacode/mcp/mcp-email/dist/index.js']}});
   write('config/my/config.json',JSON.stringify({schemaVersion:2,teamId:null,profile:{name:'Test',email:'test@example.invalid'},storage:{mode:'local'},taskStores:[],codeStores:[],defaults:{},preferences:{},mcpNames:{'meta-alias':'meta'}}));
   try{
    clientSettings({meta:{url:'https://mapp.sberbank.ru/api/edge/mcps/virtual-mcps/119/mcp'}});
@@ -403,7 +405,7 @@ try{
  // не подтверждает, а прочесть файл — отдельный исход, не «всё подтверждено».
  check('MCP-018: the client approval file tells waiting from rejected and never an approval',()=>{
   const ACCESS=path.join(__dirname,'..','..','tools','lib','config','access.js');
-  sections({'rk-jira':{httpUrl:'https://api.example.invalid/jira/mcp'},'rk-confluence':{httpUrl:'https://api.example.invalid/wiki/mcp'},'rk-bitbucket':{args:['.gigacode/mcp/bitbucket-mcp/dist/index.js']},'rk-email':{args:['.gigacode/mcp/mcp-email/dist/index.js']}});
+  sections({'rk-jira':{httpUrl:'https://api.example.invalid/jira/mcp'},'rk-confluence':{httpUrl:'https://api.example.invalid/wiki/mcp'},'rk-bitbucket':{command:'node',args:['.gigacode/mcp/bitbucket-mcp/dist/index.js']},'rk-email':{command:'node',args:['.gigacode/mcp/mcp-email/dist/index.js']}});
   clientSettings({});
   approvals({'rk-jira':'approved','rk-confluence':'rejected'});
   const result=survey(tmp,{clientFile:CLIENT});

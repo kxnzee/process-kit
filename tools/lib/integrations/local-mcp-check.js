@@ -11,6 +11,8 @@ const {inside}=require('../core/safe-path');
 const clientCli=require('./client-cli');
 const clientSecrets=require('./client-secrets');
 const clientServers=require('./client-servers');
+const {validSettings,endpoints,endpoint,conflicts,PROJECT_ERROR}=require('./client-settings');
+const {workspaceRoot}=require('../git/read');
 const mcpList=require('./mcp-list');
 // Имя инструмента без параметров для tools/call probe (только read-операции).
 // Если сервер его не предоставляет — probe не падает, а отмечает как «tools/call не тестируется».
@@ -58,14 +60,19 @@ async function check(cwd,{probe:withProbe=false,listFile=null,secretFile=null,cl
  // Вызов короче этого порога ничего не успевает узнать, поэтому честнее не делать его вовсе.
  const MIN_LIVE_MS = 1500;
  const budget = () => deadline === null ? timeout : Math.min(timeout, deadline - Date.now());
- const servers=[],refs=new Map(),hints=[];
+ const servers=[],refs=new Map(),hints=[],sections=new Map();
  const catalog=require('../config/config');
  // Нечитаемый файл настроек копии — не «серверов нет», а «секции неизвестны»: иначе отказ выглядел
  // бы как необъяснимая ошибка проверки, а не как повреждённая копия.
- let data=null;
- try{data=JSON.parse(fs.readFileSync(inside(cwd,'.gigacode/settings.json'),'utf8'));}
- catch{hints.push('Не читается файл настроек копии (.gigacode/settings.json): секции подключения неизвестны, проверка не выполнена — восстановите его из поставки.');}
- const project=data&&data.mcpServers&&typeof data.mcpServers==='object'?data.mcpServers:{},names=new Set(Object.keys(project)),external=new Set();
+ let data;
+ try{data=JSON.parse(fs.readFileSync(inside(cwd,'.gigacode/settings.json'),'utf8'));}catch{}
+ if(!validSettings(data))return {
+  status:'blocked',probe:withProbe,dataAccess:'not-checked',servers,
+  counts:{total:null,remote:null,lifted:null,awaitingApproval:null},
+  listing:{source:null,reason:'invalid-settings'},
+  hints:[PROJECT_ERROR]
+ };
+ const project=data.mcpServers||{},names=new Set(Object.keys(project)),external=new Set();
  let settings;
  if(fs.existsSync(inside(cwd,catalog.FILES.master))){
   try{settings=catalog.loadConfig(cwd);}
@@ -78,7 +85,7 @@ async function check(cwd,{probe:withProbe=false,listFile=null,secretFile=null,cl
    if(!entry.defaultServer&&!settings.mcpNames[alias])continue;
    const {server,source}=catalog.resolveService(settings,alias);
    names.add(server);
-   if(source!=='defaultServer'&&!project[server]&&server!==entry.defaultServer)external.add(server);
+   if(source!=='defaultServer'&&!Object.hasOwn(project,server)&&server!==entry.defaultServer)external.add(server);
   }
   for(const store of [...settings.taskStores,...settings.codeStores]){
    if(store.enabled!==false&&defaults.has(store.mcpServer))names.add(store.mcpServer);
@@ -91,21 +98,28 @@ async function check(cwd,{probe:withProbe=false,listFile=null,secretFile=null,cl
  // подняты»: имена и адреса секций при этом по-прежнему разобраны из настроек самой копии.
  const live=file?null:budget()<MIN_LIVE_MS?{ok:false,reason:'budget-exhausted',source:null}
   :clientCli.list(cwd,{cli,timeout:budget()});
- const listing=saved!==null?{file:listFile,...mcpList.parse(saved)}
+ const parsed=saved!==null?{file:listFile,...mcpList.parse(saved)}
   :live&&live.ok?{file:'живой ответ клиента',...mcpList.parse(live.output)}:null;
+ const listing=parsed?.servers.length?parsed:null;
+ if(parsed&&!listing)hints.push('Список серверов клиента не распознан. Запуск подключений не проверен.');
  const lifted=listing?mcpList.byName(listing):new Map();
- const listOrigin=listing&&(listing.file==='живой ответ клиента'?'признак взят из живого ответа клиента и описывает момент запроса':
+ const listOrigin=listing&&(live?.ok?'признак взят из живого ответа клиента и описывает момент запроса':
   'признак взят из сохранённого вывода "mcp list" и живую сессию не описывает');
  if(!listing&&live&&!live.ok)hints.push('Список серверов клиента не получен: '+(clientCli.REASONS[live.reason]||live.reason)+
   ' — поднятые подключения не проверены. Передайте сохранённый вывод (--list <файл>) или задайте вход интерфейса (--cli <файл>, переменная '+clientCli.ENV+').');
+ const profile=endpoints();
+ let machine=clientServers.inventory(cwd,{profile});
  for(const name of [...names].sort()){
   const config=project[name],args=config?.args;
   const arg=Array.isArray(args)&&typeof args[0]==='string'?args[0].replace(/\\/g,'/'):null;
-  if(!config){
-   if(external.has(name))servers.push({name,status:lifted.get(name)?.state==='ready'?'external':'unconfirmed'});
+  if(!Object.hasOwn(project,name)){
+   if(external.has(name)||machine.servers.has(name))servers.push({name,status:'unconfirmed'});
    else servers.push({name,status:'missing',reason:'configuration'});
    continue;
   }
+  const point=endpoint(config);
+  sections.set(name,point);
+  if(point.invalid){servers.push({name,status:'failed',reason:'unsupported-entry',invalid:true});continue;}
   const needed=clientSecrets.refsOf(config);
   if(needed.length)refs.set(name,needed);
   // Секция с адресом транспорта — удалённый сервер: файлов у него нет, запускать нечего, и он не
@@ -115,24 +129,38 @@ async function check(cwd,{probe:withProbe=false,listFile=null,secretFile=null,cl
   if(config.command!=='node'||!Array.isArray(args)||args.length!==1||!/^\.?\/?\.gigacode\/mcp\/[a-z0-9-]+\/dist\/index\.js$/.test(arg||'')){servers.push({name,status:'failed',reason:'unsupported-entry'});continue;}
   const rel=arg.replace(/^\.\//,''),file=inside(cwd,rel);
   if(!fs.existsSync(file)){servers.push({name,status:'missing',reason:'server-files',file:rel});continue;}
-  servers.push({name,file:rel,...(withProbe?await probe(cwd,file):{status:'installed'})});
+  servers.push({name,file:rel,status:'installed'});
+ }
+ // Перед каждой пробой учитываем отказ. После последней все счётчики используют одну сверку.
+ if(withProbe)for(const server of servers){
+  if(server.status!=='installed')continue;
+  if(machine.approvalOf(server.name,true)==='rejected'){server.probeSkipped='rejected';continue;}
+  Object.assign(server,await probe(cwd,inside(cwd,server.file)));
+  machine=clientServers.inventory(cwd,{profile});
  }
  // The installation status (including "remote" and "unconfirmed") is separate
  // from the connection reported by the client and from reading business data.
- const machine=clientServers.inventory(cwd);
  for(const server of servers){
   server.clientState=listing?(lifted.get(server.name)?.state||'unknown'):'not-checked';
   // Подтверждение спрашивается только у секций, объявленных в этой копии: записи клиента для них
   // ищем по пути копии. Для выбранного внешнего сервера поле остаётся 'not-gated'.
-  server.approval=machine.approvalOf(server.name,!!project[server.name]);
+  server.approval=machine.approvalOf(server.name,Object.hasOwn(project,server.name));
+  if(conflicts(sections.get(server.name),machine.servers.get(server.name),lifted.get(server.name))){
+   server.conflict=true;
+   server.clientState='unknown';
+   hints.push('Проверьте расхождение в описании подключения '+server.name+' до согласования.');
+  }
+  if(server.status==='unconfirmed'&&server.clientState==='ready')server.status='external';
+  server.approvalNeeded=clientServers.approvalNeeded(server.approval,live?.ok?server.clientState:null,server);
  }
- const result={status:configReady&&servers.every(server=>['installed','ready','remote','external'].includes(server.status))?'completed':'blocked',probe:withProbe,dataAccess:'not-checked',servers};
+ const pending=servers.filter(server=>server.approvalNeeded);
+ const result={status:configReady&&servers.every(server=>!server.probeSkipped&&['installed','ready','remote','external'].includes(server.status))?'completed':'blocked',probe:withProbe,dataAccess:'not-checked',servers};
  result.counts={total:servers.length,remote:servers.filter(server=>server.status==='remote').length,lifted:null,
-  awaitingApproval:servers.filter(server=>server.approval==='no-record').length};
+  awaitingApproval:pending.length};
  // Откуда взят признак «поднят» и почему он не получен: таймаут, отсутствие интерфейса, длинный ответ
  // и исчерпанный бюджет — разные вещи, и потребитель обязан называть ту причину, которая была.
- result.listing=listing?{source:listing.file==='живой ответ клиента'?'live':'saved'}
-  :{source:null,reason:live?live.reason:'saved-output-unreadable'};
+ result.listing=listing?{source:live?.ok?'live':'saved'}
+  :{source:null,reason:parsed?'unrecognized-list':live?live.reason:'saved-output-unreadable'};
  // «blocked» без ближайшего шага в пилоте читалось как тупик: назвать операцию, а не только статус.
  const files=servers.filter(server=>server.reason==='server-files').map(server=>server.name);
  const absent=servers.filter(server=>server.reason==='configuration').map(server=>server.name);
@@ -146,9 +174,8 @@ async function check(cwd,{probe:withProbe=false,listFile=null,secretFile=null,cl
  // разбираются до остальных выводов: в копии с нераспакованными файлами серверов человеку всё равно
  // нужно знать, под какими именами заводить доступы и какие секции ещё не подтверждены.
  result.approvals={file:machine.approvals.file,readable:machine.approvals.readable};
- if(!machine.approvals.readable)hints.push('Файл подтверждений клиента не читается ('+machine.approvals.file+'), ожидает ли сервер подтверждения — не видно.');
- const pending=servers.filter(server=>project[server.name]&&(server.approval==='no-record'||server.clientState==='pending-approval'));
- if(pending.length)hints.push('Клиент не подтверждал запуск проектных серверов: '+pending.map(server=>server.name).join(', ')+'. Порядок согласования — .gigacode/references/mcp-approval.md, подтверждение спрашивается у человека.');
+ if(!machine.approvals.readable)hints.push('Файл подтверждений клиента не читается ('+machine.approvals.file+').');
+ if(pending.length)hints.push('Ожидают подтверждения проектные серверы '+pending.map(server=>server.name).join(', ')+'. Порядок согласования указан в .gigacode/references/mcp-approval.md.');
  const rejected=servers.filter(server=>server.approval==='rejected');
  if(rejected.length)hints.push('Запуск этих серверов отклонён в клиенте: '+rejected.map(server=>server.name).join(', ')+' — требуется решение человека, а не повторная настройка.');
  // Имена ключей объявляет сама копия ссылками `$secret:` в своих секциях, поэтому список всегда
@@ -188,7 +215,7 @@ async function check(cwd,{probe:withProbe=false,listFile=null,secretFile=null,cl
  // подъём локального сервера без клиента — --probe, доступность данных — живое чтение системы.
  if(listing){
   const ready=[],notListed=[];
-  for(const server of servers){const entry=lifted.get(server.name);if(entry&&entry.state==='ready')ready.push(server.name);else notListed.push(server.name);}
+  for(const server of servers){if(server.clientState==='ready')ready.push(server.name);else notListed.push(server.name);}
   result.counts.lifted=ready.length;
   result.lifted={file:listing.file,ready:ready.length,total:servers.length,notReady:notListed,unknownLines:listing.unknown.length};
   hints.push('Поднято '+ready.length+' из '+servers.length+(notListed.length?', не подняты: '+notListed.join(', '):'')+' — '+listOrigin+'.');
@@ -205,16 +232,14 @@ module.exports={check};
 const USAGE='node tools/kit.js mcp-check [--probe] [--list <файл вывода mcp list>] [--secrets <файл вывода mcp list-secrets>] [--cli <файл интерфейса клиента>]';
 if(require.main===module){(async()=>{
  const args=process.argv.slice(2),options={probe:false};
+ const flags={'--list':'listFile','--secrets':'secretFile','--cli':'cli'};
  for(let i=0;i<args.length;i++){
   const arg=args[i];
   if(arg==='--probe')options.probe=true;
-  else if(arg==='--list')options.listFile=args[++i];
-  else if(arg==='--secrets')options.secretFile=args[++i];
-  else if(arg==='--cli')options.cli=args[++i];
+  else if(Object.hasOwn(flags,arg)&&args[i+1]?.trim()&&!args[i+1].startsWith('--'))options[flags[arg]]=args[++i];
   else{console.error(USAGE);process.exitCode=2;return;}
  }
- if(process.exitCode)return;
- const result=await check(require('../core/paths').root(),options);
+ const result=await check(workspaceRoot(process.cwd()),options);
  console.log(JSON.stringify(result,null,2));
  if(result.status!=='completed')process.exitCode=1;
 })().catch(()=>{console.error('Не удалось проверить локальную установку MCP');process.exitCode=1;});}

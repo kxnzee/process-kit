@@ -2,14 +2,13 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
-const { execFileSync } = require('node:child_process');
+const { readGit } = require('../git/read');
 const { isDeepStrictEqual } = require('node:util');
 const { atomic, hash } = require('../runtime/run-storage');
 const { currentTurn, sameTurn } = require('../integrations/gigacode-turn');
 
-function stateFile(cwd, session) {
-  const dir = execFileSync('git', ['rev-parse', '--absolute-git-dir'],
-    { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+function stateFile(cwd, session, hook = false) {
+  const dir = readGit(cwd, ['rev-parse', '--absolute-git-dir'], { hook, required: true, operation: 'locate-edit-protection' });
   return path.join(dir, 'rockit-access-' + hash(session) + '.json');
 }
 
@@ -43,10 +42,13 @@ function managedEdit(event) {
   }
   if (typeof replacement !== 'string') return false;
   let before, after;
-  try { before = JSON.parse(original); after = JSON.parse(replacement); } catch { return false; }
-  let file;
-  try { file = stateFile(cwd, event.session_id); } catch { return false; }
+  try { before = JSON.parse(original); } catch { return false; }
+  // Нечитаемая замена лишает доступа ко всем прежним полям. Проверяем её как удаление.
+  try { after = JSON.parse(replacement); } catch { after = null; }
   const permissionsChanged = !personal && !isDeepStrictEqual(before?.permissions, after?.permissions);
+  const key = personal ? 'mcpNames' : 'mcpServers';
+  if (!permissionsChanged && isDeepStrictEqual(before?.[key], after?.[key])) return false;
+  const file = stateFile(cwd, event.session_id, true);
   if (!permissionsChanged && !fs.existsSync(file)) return false;
   const turn = currentTurn(cwd, event.session_id);
   const state = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : null;
@@ -56,16 +58,21 @@ function managedEdit(event) {
     return fs.existsSync(reviews) && JSON.parse(fs.readFileSync(reviews, 'utf8')).some(row => sameTurn(row.lastTurn, turn));
   }
   if (permissionsChanged) return true;
-  const key = personal ? 'mcpNames' : 'mcpServers';
   return (personal ? state.aliases : state.servers).some(name =>
     !isDeepStrictEqual(before?.[key]?.[name], after?.[key]?.[name]));
 }
 
 if (require.main === module) {
   const event = JSON.parse(fs.readFileSync(0, 'utf8'));
-  if (event.hook_event_name === 'PreToolUse' && managedEdit(event)) {
-    console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny',
-      permissionDecisionReason: 'Это подключение обрабатывает access apply. Используйте nextAction последней сверки. Личные разрешения меняет клиент.' } }));
+  if (event.hook_event_name !== 'PreToolUse') return;
+  let reason;
+  try {
+    if (!managedEdit(event)) return;
+    reason = 'Это подключение обрабатывает access apply. Используйте nextAction последней сверки. Личные разрешения меняет клиент.';
+  } catch {
+    reason = 'Не удалось проверить защиту настроек подключения. Повторите сверку через access apply.';
   }
+  console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse',
+    permissionDecision: 'deny', permissionDecisionReason: reason } }));
 }
 module.exports = { remember, managedEdit };

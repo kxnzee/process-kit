@@ -2,16 +2,11 @@
 // Состояние подключений этой машины берётся из сохранённых настроек, а не из подъёма клиента:
 // `mcp list` поднимает весь CLI и поочерёдно стучится на каждый сервер (на машине настройки это
 // минуты, в контуре GigaCode Desktop — перезаливка сессии), тогда как имена и точки доступа лежат
-// в файлах настроек. Из файла клиента, как и в integrations/client-settings.js, читаются только
-// имена и адреса (переменные env с окончанием _URL, httpUrl/url); значения доступов и ссылки
-// `$secret:` не читаются, не сохраняются и не печатаются.
-// Что этим источником НЕ доказывается: поднят ли сервер сейчас и заведены ли значения доступов.
-// Объявленное имя никогда не выдаётся за работающее — для этого остаются прямой запуск сервера
-// (integrations/local-mcp-check.js --probe), живое чтение системы и разбор вывода клиента,
-// сохранённого человеком.
+// в файлах настроек. Сравнение самих объявлений остаётся в client-settings.js.
+// Наличие объявления не подтверждает запуск сервера или доступ к данным.
 const fs = require('node:fs');
 const path = require('node:path');
-const { file, endpoint } = require('./client-settings');
+const { file, endpoints } = require('./client-settings');
 
 const APPROVALS_FILE = 'mcpApprovals.json';
 
@@ -57,36 +52,29 @@ function approvalOf(state, project, server, gated) {
   if (!state.readable || !state.records) return 'unreadable';
   // Соседняя копия с подтверждённым сервером того же имени ничего не доказывает этой: запись
   // ищется только по пути текущей копии, иначе «подтверждено» уехало бы из чужой папки.
+  if (!Object.hasOwn(state.records, project)) return 'no-record';
   const entry = state.records[project];
-  const record = entry && typeof entry === 'object' ? entry[server] : null;
-  if (!record || typeof record !== 'object') return 'no-record';
-  return record.status === 'rejected' ? 'rejected' : 'recorded';
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return 'unreadable';
+  if (!Object.hasOwn(entry, server)) return 'no-record';
+  const status = entry[server]?.status;
+  if (status === 'rejected') return 'rejected';
+  return status === 'approved' ? 'recorded' : 'unreadable';
 }
 
-function scriptOf(config) {
-  const args = Array.isArray(config?.args) ? config.args : [];
-  return args.length && typeof args[0] === 'string' ? args[0].replace(/\\/g, '/') : null;
+// Снимок не описывает текущую сессию. Отказ и недостаток данных не повод просить согласие.
+function approvalNeeded(approval, liveState, section) {
+  if (section?.invalid || section?.conflict || approval === 'rejected') return undefined;
+  if (approval === 'not-gated' || liveState === 'ready') return false;
+  if (liveState === 'pending-approval' || approval === 'no-record') return true;
+  if (approval === 'recorded') return false;
 }
 
-// Имена и точки доступа из файла настроек клиента. Нечитаемый файл — отдельный ответ: без него
-// личных серверов не видно, и молчаливый список читался бы как «дублей нет».
-function inventory(cwd, { clientFile = null } = {}) {
-  const settingsFile = clientFile ? path.resolve(cwd, clientFile) : file();
+function inventory(cwd, { clientFile = null, profile = null } = {}) {
+  const settings = profile || endpoints(clientFile ? path.resolve(cwd, clientFile) : undefined);
   const approvalsPath = approvalsFile();
-  const approvals = recordsOf(approvalsPath);
-  const servers = new Map();
-  let readable = true;
-  try {
-    const data = JSON.parse(fs.readFileSync(settingsFile, 'utf8'));
-    for (const [name, config] of Object.entries(data?.mcpServers || {})) {
-      servers.set(name, { ...endpoint(config), script: scriptOf(config) });
-    }
-  } catch {
-    readable = false;
-  }
-  const state = { file: settingsFile, readable, servers, key: projectKey(cwd), approvals: { file: approvalsPath, ...approvals } };
-  state.approvalOf = (server, gated) => approvalOf(state.approvals, state.key, server, gated);
-  return state;
+  const approvals = { file: approvalsPath, ...recordsOf(approvalsPath) };
+  const key = projectKey(cwd);
+  return { ...settings, key, approvals, approvalOf: (server, gated) => approvalOf(approvals, key, server, gated) };
 }
 
-module.exports = { inventory, approvalOf, approvalsFile, projectKey };
+module.exports = { inventory, approvalOf, approvalNeeded, approvalsFile, projectKey };

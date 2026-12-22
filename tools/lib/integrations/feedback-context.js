@@ -45,15 +45,15 @@ const CLIENT_WORD = { ready: 'поднят', failed: 'не поднят', 'pendi
   unknown: 'состояние неизвестно', 'not-checked': 'не проверялось' };
 // 'recorded' означает, что клиент сохранял подтверждение этой секции, а не то, что оно действует
 // после последней правки: слово в комментарии должно быть ровно таким по силе.
-const APPROVAL_WORD = { recorded: 'подтверждение сохранялось', 'no-record': 'не подтверждён', rejected: 'отклонён человеком',
-  'not-gated': 'подтверждение не требуется', unreadable: 'файл подтверждений не читается' };
+const APPROVAL_WORD = { recorded: 'подтверждение сохранялось', 'no-record': 'нет записи о подтверждении', rejected: 'отклонён человеком',
+  'not-gated': 'подтверждение не требуется', unreadable: 'не удалось проверить запись о подтверждении' };
 
 // Слова проверки настройки копии переводятся на человеческий, но сила утверждения не меняется.
 // Ключи обязаны совпадать со значениями производителей (setup-state.inspect, local-mcp-check.check):
 // отсутствие ключа проваливается в печать сырого токена, и личная копия показывала бы
 // «личная ветка: personal» вместо человеческой формулировки. Пары сверяет самотест.
 const PERSONAL_STATE = { ready: 'настроено', missing: 'не создана', invalid: 'личные настройки повреждены',
-  incomplete: 'настройка не завершена', 'outside-personal': 'создана в другой ветке', unknown: 'не определено' };
+  incomplete: 'настройка не завершена', 'outside-personal': 'личный файл найден вне ветки my', unknown: 'не определено' };
 const PERSONAL_BRANCH = { personal: 'текущая ветка личная', other: 'текущая ветка не личная', unknown: 'не определена' };
 const ACCESS_STATE = { 'not-checked': 'не проверялся' };
 // Причины отказа живого списка различимы для человека: «не успел ответить», «интерфейса нет» и
@@ -68,6 +68,8 @@ const LISTING_WORD = { 'list-timeout': 'интерфейс клиента не �
   'client-missing': 'командный интерфейс клиента не найден',
   'entry-missing': 'переданный вход интерфейса клиента не найден',
   'entry-not-cli': 'переданный вход не запускает режим командной строки',
+  'invalid-settings': 'файл настроек копии не читается',
+  'unrecognized-list': 'ответ интерфейса клиента не распознан',
   'saved-output-unreadable': 'переданный вывод интерфейса не прочитан',
   'list-failed': 'интерфейс клиента ответил отказом' };
 
@@ -131,8 +133,8 @@ function clientVersion(cwd, wait) {
   try {
     const answer = require('./client-cli').run(cwd, ['--version'], { timeout: wait });
     if (!answer.ok) return null;
-    const found = /(\d[\w.-]*)/.exec(String(answer.output || ''));
-    return found ? clean(found[1], 20) : null;
+    const found = /^(?:GigaCode(?: CLI)? +)?v?(\d+\.\d+\.\d+(?:\.\d+)?)$/i.exec(answer.output.trim());
+    return found?.[1] || null;
   } catch { return null; }
 }
 
@@ -169,7 +171,7 @@ async function bundleLines(cwd, deadline) {
 function teamFacts(cwd) {
   let config;
   try { config = require('../config/config').loadConfig(cwd); }
-  catch (error) { return { known: false, reason: clean(error?.message, 80) || 'причина неизвестна' }; }
+  catch { return { known: false, reason: 'не удалось прочитать настройки команды' }; }
   // Команду выбирает человек в личных настройках; в копии без них (общая или рабочая копия
   // переноса) выбора просто не было — это не «без команды».
   if (!fs.existsSync(path.join(cwd, 'config', 'my', 'config.json'))) {
@@ -193,6 +195,7 @@ function setupLines(cwd, team) {
   catch { return [`${capitalise(MISSING)}: проверка настройки копии не ответила.`]; }
   const lines = [`Копия: личная ${state.personalReady ? 'готова' : 'не готова'} ` +
     `(состояние: ${word(PERSONAL_STATE, state.personal?.state)}, личная ветка: ${word(PERSONAL_BRANCH, state.personal?.branch)}).`,
+    state.protection.push === null ? 'Проверка защиты Git и подключений не завершена.' :
     `Git-допуск: ${state.protection?.hooks ? 'установлен' : 'не установлен'}; защита личной отправки: ` +
     `${state.protection?.push ? 'настроена' : 'не настроена'}; подключений к системам: задач ${state.connections?.tasks ?? 0}, ` +
     `кода ${state.connections?.code ?? 0}; доступ к данным ${word(ACCESS_STATE, state.connections?.access)}.`,
@@ -211,6 +214,7 @@ async function serverLines(cwd, { deadline, collectedAt }) {
   try { result = await require('./local-mcp-check').check(cwd, { timeout: LIVE_WAIT, deadline }); }
   catch { return [`${capitalise(MISSING)}: проверка серверов доступа не ответила.`]; }
   const counts = result.counts || {};
+  if (counts.total === null) return [`Серверы доступа на ${collectedAt} — ${word(LISTING_WORD, result.listing.reason)}.`];
   const lines = [`Серверы доступа на ${collectedAt} — состояние в момент среза: всего ${counts.total ?? 0}, ` +
     `поднято ${counts.lifted ?? 'не проверено'}, ждут подтверждения ${counts.awaitingApproval ?? 'не проверено'}.`];
   // Причина «не проверено» называется та, что была на самом деле: таймаут, отсутствие интерфейса и
@@ -447,7 +451,7 @@ async function sections(cwd, { live = false, event = null, eventFrom = 'cli', ve
   const revision = revisionOf(cwd);
   const branch = clean(git(cwd, 'rev-parse', '--abbrev-ref', 'HEAD'), 60);
   const clientGit = gitVersion(cwd);
-  const team = teamFacts(cwd);
+  const team = branch === 'my' ? teamFacts(cwd) : { known: false, reason: 'личная ветка не проверена' };
   // Границы собираются одной строкой: хвостовой разделитель не должен попадать в публикуемый текст.
   const bounds = ['Он описывает момент подготовки снимка и мог измениться за время диалога'];
   if (event !== null) bounds.push(eventBoundary(eventFrom));

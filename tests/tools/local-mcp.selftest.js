@@ -4,6 +4,7 @@ const {check:inspect}=require('../../tools/lib/integrations/local-mcp-check');
 const {projectKey}=require('../../tools/lib/integrations/client-servers');
 // Записи о подтверждении запуска клиент держит в своём файле по пути копии, и проверка читает его
 // той же переменной, что и клиент: иначе исход зависел бы от настроек машины, запустившей прогон.
+process.env.GIGACODE_HOME=ctx.path.join(tmp,'profile');
 process.env.QWEN_CODE_MCP_APPROVALS_PATH=ctx.path.join(tmp,'.gigacode','tmp','approvals.json');
 // Проверка спрашивает у клиента поднятые серверы и имена заведённых ключей живым вызовом, поэтому
 // прогон задаёт свой интерфейс: сначала несуществующий — это различимый отказ «клиент не ответил»,
@@ -37,6 +38,23 @@ approve('rk-bitbucket','rk-email','rk-jira','rk-onework','alternate');
  write('.gigacode/settings.json',JSON.stringify({mcpServers:servers}));
  for(let i=0;i<2;i++)write(`.gigacode/mcp/server-${i}/dist/index.js`,"if(process.env.PASSWORD==='DO_NOT_FORWARD')process.exit(9);require('node:readline').createInterface({input:process.stdin}).on('line',line=>{const m=JSON.parse(line);if(m.id)process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:m.id,result:m.method==='initialize'?{protocolVersion:'2024-11-05',capabilities:{},serverInfo:{name:'fake',version:'1'}}:{tools:[{name:'fixture-read'}]}})+'\\n');});");
  result=await inspect(tmp,{probe:true});check('stdio probe handles Windows paths and Unicode roots without working credentials',()=>{assert.equal(result.status,'completed',JSON.stringify(result));assert.ok(result.servers.every(server=>server.status==='ready'&&server.tools===1));});
+ write('.gigacode/tmp/approvals.json',JSON.stringify({[projectKey(tmp)]:{'rk-email':{status:'rejected'}}}));
+ result=await inspect(tmp,{probe:true});
+ check('a refused local server is skipped while the other probe still runs',()=>{
+  const email=result.servers.find(row=>row.name==='rk-email');
+  assert.equal(email.probeSkipped,'rejected');
+  assert.equal(email.status,'installed');
+  assert.equal(result.servers.find(row=>row.name==='rk-bitbucket').status,'ready');
+ });
+ approve('rk-bitbucket','rk-email','rk-jira','rk-onework','alternate');
+ write('.gigacode/settings.json','{');
+ result=await inspect(tmp);
+ check('an unreadable project does not establish a list of missing sections',()=>{
+  assert.equal(result.status,'blocked');
+  assert.equal(result.counts.total,null);
+  assert.equal(result.listing.reason,'invalid-settings');
+  assert.equal(result.servers.length,0);
+ });
  // Следы клиента читаются из сохранённых файлов: сама проверка не поднимает второй экземпляр
  // клиента (он отказывает на защищённом хранилище) и не читает его служебные файлы.
  write('.gigacode/settings.json',JSON.stringify({mcpServers:{...servers,...remote}}));
@@ -96,21 +114,44 @@ approve('rk-bitbucket','rk-email','rk-jira','rk-onework','alternate');
   assert.equal(result.servers.find(server=>server.name==='rk-jira').approval,'no-record',
    'запись чужой копии подтвердила эту');
   assert.equal(result.counts.awaitingApproval,4);
-  assert.match(result.hints.join(' '),/Клиент не подтверждал запуск проектных серверов:.*rk-jira/);
+  assert.match(result.hints.find(hint=>hint.includes('mcp-approval.md')),/rk-jira/);
  });
  write('.gigacode/tmp/approvals.json',JSON.stringify({[projectKey(tmp)]:{'rk-jira':{hash:'fixture',status:'rejected'}}}));
  result=await inspect(tmp);
  check('a rejected server is named as the owner decision it is',()=>{
   assert.equal(result.servers.find(server=>server.name==='rk-jira').approval,'rejected');
+  assert.equal(result.servers.some(server=>server.name==='rk-jira'&&server.approvalNeeded),false);
   assert.match(result.hints.join(' '),/Запуск этих серверов отклонён в клиенте: rk-jira/);
  });
  approve('rk-bitbucket','rk-email','rk-jira','rk-onework','alternate');
  write('pending.txt','● rk-jira: https://jira.invalid/mcp (http) - Pending approval');
  result=await inspect(tmp,{listFile:'pending.txt'});
- check('only a pending project server needs client approval',()=>{
+ check('a saved pending status does not override the recorded approval',()=>{
   assert.equal(result.servers.find(server=>server.name==='rk-jira').clientState,'pending-approval');
-  assert.match(result.hints.find(hint=>hint.includes('mcp-approval.md')),/rk-jira/);
+  assert.equal(result.counts.awaitingApproval,0);
+  assert.ok(!result.hints.some(hint=>hint.includes('mcp-approval.md')));
  });
+ write('.gigacode/settings.json',JSON.stringify({mcpServers:{...remote,custom:{httpUrl:'https://demo.invalid/other'}}}));
+ approve('custom','rk-onework');
+ write('client-lift.txt','✓ rk-jira: Connected\n● custom: Pending approval');
+ result=await inspect(tmp,{cli:'client-cli.js',secretFile:'.gigacode/tmp/keys-named.txt'});
+ check('the live pending list includes custom servers and excludes ready servers with no record',()=>{
+  assert.deepEqual(result.servers.filter(row=>row.approvalNeeded).map(row=>row.name),['custom']);
+  assert.equal(result.counts.awaitingApproval,1);
+  const hint=result.hints.find(row=>row.includes('mcp-approval.md'));
+  assert.match(hint,/custom/);
+  assert.doesNotMatch(hint,/rk-jira/);
+ });
+ write('profile/settings.json',JSON.stringify({mcpServers:{custom:{httpUrl:'https://demo.invalid/other',headers:{Authorization:'$secret:other/key'}}}}));
+ result=await inspect(tmp,{cli:'client-cli.js',secretFile:'.gigacode/tmp/keys-named.txt'});
+ check('a name shared by conflicting declarations cannot establish approval',()=>{
+  const custom=result.servers.find(row=>row.name==='custom');
+  assert.equal(custom.conflict,true);
+  assert.equal(custom.approvalNeeded,undefined);
+  assert.equal(result.counts.awaitingApproval,0);
+ });
+ write('.gigacode/settings.json',JSON.stringify({mcpServers:{...servers,...remote}}));
+ approve('rk-bitbucket','rk-email','rk-jira','rk-onework','alternate');
  // Живой ответ клиента разбирается тем же разбором, что и сохранённый снимок: прогон поднимает свой
  // интерфейс, а не настоящий клиент машины.
  write('client-lift.txt',['✓ rk-jira: https://jira.invalid/mcp (http) - connected','✗ rk-bitbucket: node .gigacode/mcp/server-0/dist/index.js (stdio) - failed'].join('\n'));

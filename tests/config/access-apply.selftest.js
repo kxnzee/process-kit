@@ -1,7 +1,8 @@
 'use strict';
 
 const { execFileSync, spawnSync } = require('node:child_process');
-const { tmp, fs, path, write, assert, check, close, source } = require('../fixture')();
+const { tmp: folder, fs, path, write, assert, check, close, source } = require('../fixture')();
+const tmp = fs.realpathSync.native(folder);
 const { projectKey } = require('../../tools/lib/integrations/client-servers');
 const { apply } = require('../../tools/lib/config/access-apply');
 const { survey } = require('../../tools/lib/config/access');
@@ -29,14 +30,13 @@ function call(...extra) {
   const cli = extra.includes('--cli') ? [] : ['--cli', 'client-cli.js'];
   const run = spawnSync(process.execPath, [KIT, 'access', 'apply', '--service', alias, ...cli, ...extra],
     { cwd: tmp, env, encoding: 'utf8' });
-  assert.equal(run.status, 0, run.stdout + run.stderr);
-  return JSON.parse(run.stdout);
+  const result = JSON.parse(run.stdout);
+  assert.equal(run.status, result.ok === false ? 1 : 0, run.stdout + run.stderr);
+  return result;
 }
 function personal(servers) { write('fictional-profile/settings.json', JSON.stringify({ mcpServers: servers })); }
-// У каждого объявленного сервера свой служебный адрес, поэтому группы совпадения разные и несколько
-// имён одной системы дают вопрос, а не одну группу.
-const announced = (...names) => personal(Object.fromEntries(names.map(name =>
-  [name, { env: { JIRA_URL: url, AUX_URL: 'https://' + name + '.invalid' } }])));
+// Один адрес не объединяет разные учётные записи.
+const announced = (...names) => personal(Object.fromEntries(names.map(name => [name, { httpUrl: url }])));
 function approvals(records) {
   write('approvals.json', JSON.stringify({ [projectKey(tmp)]: Object.fromEntries(
     Object.entries(records || {}).map(([name, status]) => [name, { hash: 'fixture', status }])) }, null, 2));
@@ -67,43 +67,63 @@ function list(...ready) {
 (async () => {
 try {
   execFileSync('git', ['init', '-q', '-b', 'my'], { cwd: tmp });
-  check('a declared candidate binds while the client answers that nothing is lifted, and the delivery section goes at once', () => {
-    reset(); announced('one');
-    const result = call();
-    assert.equal(result.decision, 'привязка сохранена');
-    assert.equal(result.bindingWritten, 'one');
-    assert.equal(result.nextAction, 'finish-setup');
-    // Маршрутизация идёт по mcpNames, поэтому замещённая секция вырезается вместе с привязкой: до
-    // вырезания она служила только тем, что клиент продолжал поднимать её сервер с его инструментами.
-    assert.deepEqual(result.removedSections, ['rk-jira']);
-    assert.ok(!result.pendingCleanup, 'вернулся признак оставленной секции');
-    assert.deepEqual(JSON.parse(read(result.backup)), { mcpServers: { 'rk-jira': settings.mcpServers['rk-jira'] } });
-    assert.deepEqual(JSON.parse(read(project)), { permissions: settings.permissions, mcpServers: { unrelated: settings.mcpServers.unrelated } });
-    assert.equal(JSON.parse(read(mine)).mcpNames[alias], 'one');
-    // Клиент ответил — свидетельством служит его ответ, даже если поднятого сервера в нём нет.
-    assert.equal(result.evidence, 'client');
-    assert.equal(result.server, null, 'сервер из настроек назван поднятым');
-    assert.match(result.summary, /ещё не подтверждено/);
+  check('a working default stays selected even if the personal server is ready', () => {
+    for (const ready of [[], ['one']]) {
+      reset(); announced('one'); lift('rk-jira', ...ready); approvals({});
+      const before = [read(mine), read(project)], result = call();
+      assert.equal(result.server, 'rk-jira');
+      assert.equal(result.approvalNeeded, false);
+      assert.equal(result.nextAction, 'finish-setup');
+      assert.deepEqual([read(mine), read(project)], before);
+    }
   });
-  check('the saved client answer names the lifted server; a retry neither rebinds nor repeats cleanup', () => {
+  check('a failed replacement or a saved list cannot displace the project server', () => {
     reset(); announced('one');
-    assert.deepEqual(call().removedSections, ['rk-jira'], 'привязка без снимка клиента не вырезала секцию');
     const before = [read(mine), read(project)];
-    const again = call(...list('one'));
-    assert.equal(again.decision, 'привязка сохранена');
-    assert.equal(again.bindingWritten, null);
-    // Вырезанной секции сверка не ищет: иначе повтор называл бы чистку несделанной.
-    assert.deepEqual(again.removedSections, []);
-    assert.ok(!again.backup);
-    assert.equal(again.server, 'one');
+    for (const result of [call(), call(...list('one'))]) {
+      assert.equal(result.server, null);
+      assert.deepEqual(result.removedSections, []);
+      assert.deepEqual([read(mine), read(project)], before);
+    }
+  });
+  check('a pending personal name or a placeholder script cannot redirect the service', () => {
+    reset(); announced('one');
+    const before = [read(mine), read(project)];
+    write('client-lift.txt', '● one: Pending approval');
+    assert.equal(call().nextAction, 'check-client');
+    personal({ one: { command: 'node', args: ['TODO: script'], env: { JIRA_URL: url } } });
+    write('client-lift.txt', '● rk-jira: Pending approval');
+    assert.equal(call().bindingWritten, null);
+    for (const name of ['TODO_jira', 'jira-TODO', 'jira_TODO']) {
+      announced(name);
+      write('client-lift.txt', '✓ ' + name + ': Connected');
+      assert.equal(call().bindingWritten, null);
+    }
     assert.deepEqual([read(mine), read(project)], before);
   });
+  check('a rejected project candidate is not selected even when connected', () => {
+    reset(); personal({}); lift('one');
+    write(project, JSON.stringify({ mcpServers: { ...settings.mcpServers, one: { httpUrl: url } } }));
+    approvals({ one: 'rejected', 'rk-jira': 'approved' });
+    const before = [read(mine), read(project)], result = call();
+    assert.equal(result.bindingWritten, null);
+    assert.deepEqual([read(mine), read(project)], before);
+  });
+  check('refusing the default still permits an explicit choice of a different account', () => {
+    reset(); announced('one', 'two'); approvals({ 'rk-jira': 'rejected' }); lift('one');
+    const before = [read(mine), read(project)], question = call();
+    assert.equal(question.nextAction, 'ask-user');
+    assert.deepEqual(question.choices, ['one', 'two']);
+    assert.deepEqual([read(mine), read(project)], before);
+    assert.equal(call('--select', 'one').bindingWritten, 'one');
+  });
   check('every announced choice is offered and the question is the same whatever is lifted', () => {
-    reset();
+    reset(); lift('one');
     const before = [read(mine), read(project)];
     const question = call();
     assert.equal(question.nextAction, 'ask-user');
     assert.equal(question.endTurn, true);
+    assert.equal(new Set(question.choiceOptions.map(row => row.label)).size, 3);
     assert.deepEqual(question.choices, ['one', 'two', 'three']);
     for (const ready of [[], ['one'], ['one', 'two', 'three']]) {
       const same = call(...list(...ready));
@@ -111,21 +131,26 @@ try {
       assert.equal(same.nextAction, 'ask-user');
     }
     assert.deepEqual([read(mine), read(project)], before);
-    assert.equal(call('--select', 'former').decision, 'выбор устарел');
-    assert.equal(call('--select', 'former').nextAction, 'refresh');
+    approvals({});
+    assert.equal(call(...list('rk-jira', 'one')).nextAction, 'ask-user');
+    announced('one');
+    const stale = call('--select', 'two');
+    assert.equal(stale.nextAction, 'refresh');
+    assert.deepEqual(stale.choices, ['one']);
     assert.deepEqual([read(mine), read(project)], before);
   });
   check('the chosen connection is written and only its unused section is archived', () => {
-    reset();
+    reset(); lift('two');
     const result = call('--select', 'two');
     assert.equal(result.bindingWritten, 'two');
-    // Снимок ответа клиента для чистки больше не нужен: выбор уже записан в mcpNames.
-    assert.equal(result.server, null);
+    assert.equal(result.server, 'two');
     assert.deepEqual(result.removedSections, ['rk-jira']);
+    assert.deepEqual(JSON.parse(read(result.backup)), { mcpServers: { 'rk-jira': settings.mcpServers['rk-jira'] } });
+    assert.deepEqual(JSON.parse(read(project)), { permissions: settings.permissions, mcpServers: { unrelated: settings.mcpServers.unrelated } });
     assert.equal(JSON.parse(read(mine)).mcpNames[alias], 'two');
   });
   check('cleanup of an existing binding preserves the personal config byte for byte', () => {
-    reset({ [alias]: 'two' });
+    reset({ [alias]: 'two' }); lift('two');
     const before = read(mine), result = call();
     assert.equal(result.bindingWritten, null);
     assert.deepEqual(result.removedSections, ['rk-jira']);
@@ -133,12 +158,24 @@ try {
   });
   check('another alias or a literal task store retains the section after binding', () => {
     for (const [names, stores] of [[{ 'jira-delta-alias': 'rk-jira' }, []], [{}, [{ id: 'desk', mcpServer: 'rk-jira' }]]]) {
-      reset(names, stores);
+      reset(names, stores); lift('two');
       const before = read(project), result = call('--select', 'two');
       assert.equal(result.bindingWritten, 'two');
       assert.deepEqual(result.removedSections, []);
       assert.equal(read(project), before);
     }
+  });
+  check('a project name in action defaults protects the section during cleanup', () => {
+    const file = 'actions/run-query/ACTION.md', original = read(file);
+    reset(); lift('two');
+    const before = read(project);
+    try {
+      write(file, original.replace('consumes:', 'defaults:\n  taskStoreMcpServer: rk-jira\nconsumes:'));
+      const result = call('--select', 'two');
+      assert.equal(result.bindingWritten, 'two');
+      assert.deepEqual(result.removedSections, []);
+      assert.equal(read(project), before);
+    } finally { write(file, original); }
   });
   // Прежняя привязка ведёт на имя, которого машина не знает, а совпадение есть: это предложение
   // заменить привязку, а не отказ «подключение недоступно».
@@ -149,19 +186,33 @@ try {
     assert.equal(result.nextAction, 'ask-user');
     assert.deepEqual(result.choices, ['one']);
     assert.deepEqual([read(mine), read(project)], before);
+    lift('one');
     const moved = call('--select', 'one');
     assert.equal(moved.bindingWritten, 'one');
     assert.deepEqual(moved.removedSections, ['rk-jira']);
   });
-  check('a binding the machine knows stays untouched whatever the client answers about it', () => {
-    // Прежняя привязка не роняется из-за того, что сервер лежит или его состояние не видно:
-    // подъём — не признак правильности имени. Секция поставки при такой привязке вырезана сразу,
-    // поэтому повтору вырезанного имени не хватает.
-    reset({ [alias]: 'one' });
-    assert.deepEqual(call(...list()).removedSections, ['rk-jira']);
+  check('returning to a pending project server requires a choice before approval', () => {
+    reset({ [alias]: 'former' }); personal({});
+    write('client-lift.txt', '● rk-jira: Pending approval');
+    const before = [read(mine), read(project)];
+    assert.equal(call().nextAction, 'ask-user');
+    assert.deepEqual([read(mine), read(project)], before);
+    assert.equal(call('--select', 'rk-jira').nextAction, 'request-approval');
+  });
+  check('a known binding is kept on failure and switching to the project overrides the team choice', () => {
+    reset({ [alias]: 'one' }); announced('one');
+    assert.deepEqual(call(...list()).removedSections, []);
     assert.equal(call().decision, 'привязка сохранена');
-    assert.deepEqual(call().removedSections, []);
     assert.equal(JSON.parse(read(mine)).mcpNames[alias], 'one');
+    write('config/team/config.json', JSON.stringify({ schemaVersion: 2, team: { id: 'ops', name: 'Ops', owners: [] },
+      mcpNames: { [alias]: 'other' } }));
+    write(mine, JSON.stringify({ ...JSON.parse(read(mine)), teamId: 'ops' }));
+    lift('rk-jira');
+    const before = [read(mine), read(project)];
+    assert.equal(call().nextAction, 'ask-user');
+    assert.deepEqual([read(mine), read(project)], before);
+    assert.equal(call('--select', 'rk-jira').server, 'rk-jira');
+    assert.equal(call().configuredServer, 'rk-jira');
   });
   check('a connection nobody declared stays unavailable and keeps the settings untouched', () => {
     reset({ [alias]: 'former' }); personal({});
@@ -187,32 +238,60 @@ try {
     assert.equal(result.bindingWritten, null);
     assert.deepEqual(result.removedSections, []);
     assert.deepEqual([read(mine), read(project)], before, 'несверенные настройки что-то изменили');
-    // Ответ человека в этом случае — предупреждение обычным текстом, а не карточка с выбором.
-    const text = execFileSync(process.execPath, [KIT, 'access', 'apply', '--service', alias, '--cli', 'client-cli.js', '--reply'],
-      { cwd: tmp, env, encoding: 'utf8' });
-    assert.match(text, /остаётся сервер поставки/);
-    assert.deepEqual([read(mine), read(project)], before);
-    announced('one');
+    write('client-lift.txt', '● rk-jira: Pending approval\n✓ one: Connected');
+    assert.equal(call().reason, 'unknown-profile');
+    announced('one'); lift('one');
     assert.equal(call().bindingWritten, 'one');
   });
-  check('a connection the client never approved still gets its binding, marked as waiting', () => {
-    // Привязка выбирает имя и не поднимает сервер, поэтому ожидание подтверждения — признак,
-    // а не запрет: доступ появится в следующей сессии вместе с согласием клиента. Чистка ждать
-    // подтверждения тоже не ждёт — перекрытая секция в прогонах уже не участвует.
-    reset(); announced('one'); approvals({});
-    const result = call();
-    assert.equal(result.approval, 'no-record');
-    assert.equal(result.approvalNeeded, true);
-    assert.equal(result.nextAction, 'finish-setup');
-    assert.equal(result.bindingWritten, 'one');
-    assert.deepEqual(result.removedSections, ['rk-jira'], 'секция поставки осталась из-за ожидания подтверждения');
+  check('an unreadable profile blocks cleanup of an existing binding, a refusal still allows an explicit return', () => {
+    reset({ [alias]: 'one' }); lift('one');
+    write(project, JSON.stringify({ mcpServers: { ...settings.mcpServers, one: { httpUrl: url } } }));
+    write('fictional-profile/settings.json', '{');
+    const before = [read(mine), read(project)];
+    assert.equal(call().reason, 'unknown-profile');
+    personal({}); approvals({ one: 'rejected' }); lift('one', 'rk-jira');
+    const question = call();
+    assert.equal(question.nextAction, 'ask-user');
+    assert.deepEqual(question.choices, ['rk-jira']);
+    assert.deepEqual([read(mine), read(project)], before);
+    assert.equal(call('--select', 'rk-jira').server, 'rk-jira');
   });
-  check('the live client answer names the lifted server while the saved snapshot stays an override', () => {
-    reset(); announced('one');
-    assert.equal(call().server, null, 'поднятым назван сервер без ответа клиента');
+  check('only the effective server determines whether approval is needed', () => {
+    reset(); announced('one'); approvals({});
+    write('client-lift.txt', '● rk-jira: Pending approval');
+    const result = call();
+    assert.equal(result.approval, 'not-gated');
+    assert.equal(result.approvalNeeded, false);
+    assert.equal(result.bindingWritten, 'one');
+    assert.deepEqual(result.removedSections, []);
+    for (const retry of [call(), call('--select', 'one')]) {
+      assert.equal(retry.nextAction, 'finish-setup');
+      assert.equal(retry.bindingWritten, null);
+      assert.equal(retry.approvalNeeded, false);
+    }
     lift('one');
-    assert.equal(call().server, 'one', 'живой ответ клиента не называет поднятое подключение');
-    assert.equal(call(...list('one')).server, 'one', 'снимок клиента перестал перебивать живой ответ');
+    assert.deepEqual(call().removedSections, ['rk-jira']);
+    assert.equal(call(...list('one')).server, null);
+  });
+  check('an interrupted cleanup reports the saved binding and resumes without rewriting it', () => {
+    reset(); announced('one'); lift('one');
+    const state = path.join(tmp, '.gigacode/state');
+    fs.mkdirSync(state, { recursive: true });
+    fs.renameSync(state, state + '-saved');
+    try {
+      write('.gigacode/state', 'blocked');
+      const result = call('--reply');
+      assert.equal(result.nextAction, 'check-setup');
+      assert.equal(result.bindingWritten, 'one');
+      assert.equal(result.bindingFile, mine);
+      assert.deepEqual(result.removedSections, []);
+      assert.ok(JSON.parse(read(project)).mcpServers['rk-jira']);
+    } finally { fs.unlinkSync(state); fs.renameSync(state + '-saved', state); }
+    const before = read(mine), retry = call();
+    assert.equal(retry.bindingWritten, null);
+    assert.equal(read(mine), before);
+    assert.deepEqual(retry.removedSections, ['rk-jira']);
+    assert.deepEqual(call().removedSections, []);
   });
   check('an unusable client interface stops the binding and names its own reason', () => {
     reset();
@@ -240,8 +319,7 @@ try {
     reset();
     const session = 'fictional-session';
     env.QWEN_CODE_SESSION_ID = session; env.QWEN_CODE_PROMPT_ID = 'same-headless-prompt';
-    const workspace = fs.realpathSync.native(tmp);
-    const slug = (process.platform === 'win32' ? workspace.toLowerCase() : workspace).replace(/[^a-zA-Z0-9]/g, '-');
+    const slug = (process.platform === 'win32' ? tmp.toLowerCase() : tmp).replace(/[^a-zA-Z0-9]/g, '-');
     const log = 'fictional-profile/projects/' + slug + '/chats/' + session + '.jsonl';
     const message = (uuid, text) => JSON.stringify({ type: 'user', provenance: 'real_user', uuid,
       sessionId: session, message: { role: 'user', parts: [{ text }] } }) + '\n';
@@ -275,6 +353,7 @@ try {
   check('the selected option is applied in a client session without a chat journal', () => {
     reset({}, [{ id: 'ops', mcpServer: 'one', displayName: 'Операции' },
       { id: 'orders', mcpServer: 'two', displayName: 'Заказы' }]);
+    lift('two');
     env.QWEN_CODE_SESSION_ID = 'session-without-journal';
     env.QWEN_CODE_PROMPT_ID = 'prompt';
     try {
@@ -285,16 +364,18 @@ try {
       const firstPosition = question.summary.indexOf(first.label);
       assert.ok(firstPosition >= 0 && question.summary.indexOf(selected.label) > firstPosition,
         'the question must show both labels in choiceOptions order');
-      assert.equal(call('--select', selected.server).bindingWritten, selected.server);
+      const applied = call('--select', selected.server);
+      assert.equal(applied.bindingWritten, selected.server);
+      assert.ok(applied.summary.includes(selected.label));
       assert.equal(JSON.parse(read(mine)).mcpNames[alias], selected.server);
     } finally { delete env.QWEN_CODE_SESSION_ID; delete env.QWEN_CODE_PROMPT_ID; }
   });
   // Привязка выполняется асинхронно, поэтому её исход собирается заранее, а проверка остаётся
   // синхронной: иначе набор закончился бы раньше проверок.
-  reset(); announced('one');
+  reset(); announced('one'); lift('one');
   const raced = await racingEdit();
   check('a configuration edit during the comparison survives and prevents cleanup', () => {
-    assert.match(raced.error, /Настройки изменились во время сверки/);
+    assert.equal(raced.error, 'settings-changed');
     const after = JSON.parse(read(project));
     assert.deepEqual(after.permissions, { allow: ['changed'] }, 'чужая правка настроек перезаписана сверкой');
     assert.deepEqual(after.mcpServers, JSON.parse(raced.saved).mcpServers);
@@ -318,10 +399,8 @@ async function racingEdit() {
   const priorHome = process.env.GIGACODE_HOME;
   process.env.GIGACODE_HOME = env.GIGACODE_HOME;
   try {
-    await apply(tmp, { service: alias, cli: 'client-cli.js' }, inspect);
-    return { error: '', before, saved };
-  } catch (error) {
-    return { error: error.message, before, saved };
+    const result = await apply(tmp, { service: alias, cli: 'client-cli.js' }, inspect);
+    return { error: result.reason, before, saved };
   } finally {
     if (priorApprovals === undefined) delete process.env.QWEN_CODE_MCP_APPROVALS_PATH;
     else process.env.QWEN_CODE_MCP_APPROVALS_PATH = priorApprovals;

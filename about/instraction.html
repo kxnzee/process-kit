@@ -51,7 +51,7 @@
 <div class="note"><b>Установленная версия</b> <a href="https://usersoft.sberbank.ru/#program/s/e8e44ca5-fbeb-4bbf-8bf1-3715c61624aa" target="_blank" rel="noopener">GigaCode CLI</a> или <a href="https://usersoft.sberbank.ru/#program/s/a8c540db-92a2-4c75-804e-1c87e96ca9ec" target="_blank" rel="noopener">GigaCode Desktop</a></div>
 <div class="note"><b>Что должно быть установлено до открытия папки:</b>
   <ul>
-    <li><a href="https://usersoft.sberbank.ru/#program/s/72f9c7d1-6397-4495-905d-68606ecdfc23" target="_blank" rel="noopener">Node.js 22 или новее из SberUserSoft</a>. Для локальных MCP выберите 22 или 24. Проверка <code>node --version</code>. Без него не запускается ни <code>tools/kit.js</code>, ни локальные MCP-серверы (<code>rk-bitbucket</code>, <code>rk-email</code>), поэтому настройка копии не начнётся.</li>
+    <li><a href="https://usersoft.sberbank.ru/#program/s/72f9c7d1-6397-4495-905d-68606ecdfc23" target="_blank" rel="noopener">Node.js 22 или новее из SberUserSoft</a>. Проверка <code>node --version</code>. Для локальных MCP сверьте <a href="../.gigacode/mcp/BUNDLE.md#совместимость-с-nodejs">требования поставки</a>.</li>
     <li><a href="https://usersoft.sberbank.ru/#program/s/bf4d4f83-01c5-45d6-a858-a0ff03aad4ba" target="_blank" rel="noopener">git из SberUserSoft</a> — проверка <code>git --version</code>. Нужен для самой копии, защитных хуков и переноса изменений.</li>
   </ul>
   Проверьте обе команды до первого поручения помощнику: отсутствие компонента выглядит как «команда зависла и ничего не ответила», а не как недостающая установка.</div>
@@ -74,11 +74,11 @@
   <tr><th>Подключение</th><th>Как запускается</th><th>Что нужно завести</th><th>Чем подтвердить готовность</th></tr>
   <tr><td><code>rk-bitbucket</code></td>
     <td>локальный процесс из <code>.gigacode/mcp/bitbucket-mcp/dist/index.js</code> — 40 инструментов хранилища кода: репозитории, файлы, диффы, запросы на изменения, комментарии, ветки</td>
-    <td>Node.js 22 или 24, секрет <code>rk-bitbucket/BITBUCKET_TOKEN</code>, сверить <code>BITBUCKET_URL</code> с адресом вашего сервера</td>
+    <td>Секрет <code>rk-bitbucket/BITBUCKET_TOKEN</code>, сверить <code>BITBUCKET_URL</code> с адресом вашего сервера</td>
     <td><code>bitbucket_get_me</code></td></tr>
   <tr><td><code>rk-email</code></td>
     <td>локальный процесс из <code>.gigacode/mcp/mcp-email/dist/index.js</code> — 12 инструментов: чтение и отправка почты, контакты в LDAP, локальные архивы, календарь</td>
-    <td>Node.js 22 или 24, секреты <code>rk-email/PASSWORD</code> и <code>rk-email/LDAP_BIND_PASSWORD</code>, свои <code>USER</code>, <code>SMTP_FROM</code>, <code>LDAP_BIND_DN</code> через секрет <code>rk-email/LDAP_BIND_DN</code></td>
+    <td>Секреты <code>rk-email/PASSWORD</code> и <code>rk-email/LDAP_BIND_PASSWORD</code>, свои <code>USER</code>, <code>SMTP_FROM</code>, <code>LDAP_BIND_DN</code> через секрет <code>rk-email/LDAP_BIND_DN</code></td>
     <td><code>list_folders</code> для почты, <code>search_ldap</code> по своему ФИО для контактов</td></tr>
   <tr><td><code>rk-jira</code><br><code>rk-jira-delta</code></td>
     <td>удалённое обращение по адресам <code>api.sbertrack.sberbank.ru</code> — установка не нужна</td>

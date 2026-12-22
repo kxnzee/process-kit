@@ -2,10 +2,13 @@
 // Resolve declared files only. Does not execute steps, inspect expected data or choose branches.
 const fs=require('node:fs');
 const {inside}=require('../core/safe-path'),{processModel,NAME,allowedReference}=require('./process-model'),{parseFrontmatter}=require('../core/markdown'),{loadContract}=require('../contracts/value-contract');
+function fileParam(meta,key){
+ return /File$/.test(key)||['inputs','resultContract','data','records'].includes(key)||key==='text'&&meta.runtime&&meta.consumes.params.includes('inputText');
+}
 function literalParams(meta){
  const list=Object.hasOwn(meta.consumes||{},'literalParams')?meta.consumes.literalParams:[];
  if(!Array.isArray(list)||list.some(key=>typeof key!=='string'||!meta.consumes?.params?.includes(key))||new Set(list).size!==list.length)throw new Error('consumes.literalParams: нужен список уникальных имён из consumes.params');
- if(list.some(key=>/File$/.test(key)||['inputs','resultContract','data','records'].includes(key)||key==='text'&&meta.runtime&&meta.consumes.params.includes('inputText')))throw new Error('Файловый параметр нельзя объявить literalParams');
+ if(list.some(key=>fileParam(meta,key)))throw new Error('Файловый параметр нельзя объявить literalParams');
  return list;
 }
 function action(cwd,name){
@@ -70,18 +73,20 @@ function declaredParams(cwd,name,model){
 const resourceParams=['resultContract','rulesFile','rendererFile','templateFile','queryFile','styleFile'];
 // Explicit data inputs are pinned by each Run, but are not executable definition resources.
 // Keep this inventory static: no runtime hooks or user-selected modules are loaded here.
-function runtimeInputFiles(cwd,name,params={},overrides=params){
+const runtimeInputFormat=file=>/\.(json|xlsx)$/i.test(file);
+function runtimeInputFiles(cwd,name,params={},overrides=params,{includeDefaults=false}={}){
  const files=new Set(),protectedFiles=new Set();
  const maxDepth=require('../config/config').loadMaster(cwd).execution.maxProcessDepth;
  function visit(name,inherited,stack=[]){
   if(!NAME.test(name||''))throw new Error('Неверное имя процесса');
   if(stack.includes(name)||stack.length>=maxDepth)throw new Error('Цикл или глубина подпроцессов');
   const model=processModel(fs.readFileSync(inside(cwd,`processes/${name}/PROCESS.md`),'utf8'));
-  const inputs=model.data.runtimeInputs||[],declared=model.data.params||{},values={...declaredParams(cwd,name,model),...inherited};
+  const inputs=model.data.runtimeInputs||[],declared=model.data.params||{},configured=declaredParams(cwd,name,model),values={...configured,...inherited};
   if(!Array.isArray(inputs)||new Set(inputs).size!==inputs.length||inputs.some(key=>typeof key!=='string'||!Object.hasOwn(declared,key)||['dataFile','input',...resourceParams].includes(key)))throw new Error('runtimeInputs: нужны уникальные имена объявленных параметров данных');
-  for(const key of inputs){
-   const file=values[key];if(file==='')continue;
-   if(typeof file!=='string'||!file.startsWith(`processes/${name}/data/`)||!/\.(json|xlsx)$/i.test(file)||file.includes('\\')||file.split('/').some(part=>!part||part==='.'||part==='..'))throw new Error('runtimeInputs: нужен JSON/XLSX из data/ своего процесса: '+key);
+  // При передаче защищаем также собственные входы подпроцесса, замещённые вызывающим шагом.
+  for(const key of inputs)for(const file of includeDefaults?new Set([declared[key],configured[key],values[key]]):[values[key]]){
+   if(file==='')continue;
+   if(typeof file!=='string'||!file.startsWith(`processes/${name}/data/`)||!runtimeInputFormat(file)||file.includes('\\')||file.split('/').some(part=>!part||part==='.'||part==='..'))throw new Error('runtimeInputs: нужен JSON/XLSX из data/ своего процесса: '+key);
    inside(cwd,file);files.add(file);
   }
   for(const step of model.steps.filter(step=>step.kind==='action')){
@@ -108,6 +113,42 @@ function runtimeFiles(cwd){
  }}
  visit('tools/lib');return files.sort();
 }
+// Опись для передачи работает без runtime.js. Ссылки на результаты шагов
+// разрешатся во время запуска и не являются файлами определения.
+function staticResources(name,meta,params,onResource){
+ for(const file of meta.requiresFiles||[])onResource(name,file,'requiresFiles');
+ const keys=meta.consumes.params;
+ function input(value){
+  if(typeof value==='string'&&value&&!/^\{[a-z0-9-]+\}$/.test(value))onResource(name,value,'input');
+ }
+ for(const key of keys){
+  if(!fileParam(meta,key)||key==='dataFile'||!params[key])continue;
+  if(key==='text'&&params.inputText!==undefined)continue;
+  if(typeof params[key]==='string'&&/^\{[a-z0-9-]+\}$/.test(params[key]))continue;
+  // Вложенные пути зависят от входов и выходов контракта. Обычный manifestFile
+  // другого формата передаётся как файл, без чтения его содержимого.
+  if(key==='inputs'&&keys.includes('rulesFile')&&keys.includes('resultContract')&&Object.hasOwn(meta.produces,'data')){
+   for(const file of Object.values(require('../actions/action-support').object(params.inputs)))input(file);
+  }else if(key==='manifestFile'&&keys.includes('records')&&Object.hasOwn(meta.produces,'rules-checks')){
+   onResource(name,params[key],'rulesManifest');
+  }else if(resourceParams.includes(key)||['checksFile','methodologyAdapterFile'].includes(key)){
+   onResource(name,params[key],key);
+  }else input(params[key]);
+ }
+ if(Object.hasOwn(meta.produces,'methodology-check')&&keys.includes('methodologyAdapterFile')&&keys.includes('parameters')&&params.parameters&&!literalParams(meta).includes('parameters')){
+  const notes=require('../actions/action-support').object(params.parameters).methodologyNotes;
+  if(notes)onResource(name,notes,'methodologyNotes');
+ }
+}
+// Вложенные ссылки читаем как данные только после проверки пути и исключения входов запуска.
+function manifestResources(cwd,file){
+ // У личного действия с теми же портами формат может отличаться.
+ let list;
+ try{list=require('../actions/action-support').read(cwd,file);}
+ catch(error){if(error instanceof SyntaxError)return [];throw error;}
+ if(!Array.isArray(list)||!list.every(row=>typeof row?.rulesFile==='string'&&row.rulesFile))return [];
+ return list.map(row=>row.rulesFile);
+}
 // Static owner inventory: safe to compare before loading any definition hooks.
 function definitionFiles(cwd,name,params={},overrides=params){
  return staticFiles(cwd,name,{params,overrides});
@@ -122,24 +163,32 @@ function staticFiles(cwd,name,{params={},overrides=params,resolveParams=declared
   const model=processModel(fs.readFileSync(inside(cwd,file),'utf8')),values={...resolveParams(cwd,name,model),...inherited};
   onProcess?.(name,model,values);
   if(model.data.authoringPlan!==undefined)files.add(require('./authoring-plan').file(name));
-  if(model.data.branchRule)tree(`processes/${name}/rules`);
+  if(model.data.branchRule){
+   const rules=`processes/${name}/rules`;
+   if(onResource)onResource(name,`processes/${name}/${model.data.branchRule}`,'branchRule');
+   if(!onResource||fs.existsSync(inside(cwd,rules)))tree(rules);
+  }
   for(const ref of model.data.requires?.actions||[]){if(!NAME.test(ref))throw new Error('Неверное действие');tree('actions/'+ref);}
+  // При передаче подставляем пустые входы запуска до разрешения параметров шага.
+  // Буквальный путь остаётся обязательным, даже если совпадает с входом по умолчанию.
+  const fixed=onResource&&model.data.runtimeInputs?.length
+   ?{...values,...Object.fromEntries(model.data.runtimeInputs.map(key=>[key,'']))}:values;
   for(const step of model.steps.filter(s=>s.kind==='action')){
-   const meta=action(cwd,step.ref),effective=stepParams(values,step,overrides,{},meta.defaults);
-   if(onResource){
-    for(const file of meta.requiresFiles||[])onResource(name,file);
-    for(const key of resourceParams)if(meta.consumes.params.includes(key)&&typeof effective[key]==='string')onResource(name,effective[key]);
-   }
+   const meta=action(cwd,step.ref),effective=stepParams(fixed,step,overrides,{},meta.defaults);
+   if(onResource)staticResources(name,meta,effective,onResource);
    for(const key of ['rulesFile','rendererFile'])if(meta.consumes.params.includes(key)&&effective[key]!==undefined){
-    const selected=require('../actions/action-support').resource(cwd,name,effective[key],model.data.requires);
-    if(!/^(processes|actions)\/[a-z0-9][a-z0-9-]*\/.+\.js$/.test(selected))throw new Error(key+': нужен JS-модуль владельца Process/Action');
+    const selected=effective[key];
+    if(typeof selected!=='string'||!/^(processes|actions)\/[a-z0-9][a-z0-9-]*\/.+\.js$/.test(selected))throw new Error(key+': нужен JS-модуль владельца Process/Action');
+    // Только отсутствующий личный модуль уже отмечен в описи как обязательный.
+    if(onResource&&/^(processes|actions)\/my-/.test(selected)&&!fs.existsSync(inside(cwd,selected)))continue;
+    require('../actions/action-support').resource(cwd,name,selected,model.data.requires);
     // Collect the selected module and colocated helpers as data, before any require().
     tree(selected.slice(0,selected.lastIndexOf('/')));
    }
   }
   const declared=new Set(model.data.requires?.processes||[]);
-  for(const step of model.steps.filter(s=>s.kind==='process')){declared.delete(step.ref);visit(step.ref,childParams(cwd,model,step,values,{},overrides,resolveParams),[...stack,name]);}
-  for(const ref of declared)visit(ref,childParams(cwd,model,{ref,params:{}},values,{},overrides,resolveParams),[...stack,name]);
+  for(const step of model.steps.filter(s=>s.kind==='process')){declared.delete(step.ref);visit(step.ref,childParams(cwd,model,step,fixed,{},overrides,resolveParams),[...stack,name]);}
+  for(const ref of declared)visit(ref,childParams(cwd,model,{ref,params:{}},fixed,{},overrides,resolveParams),[...stack,name]);
  }
  visit(name,params);return [...files].sort();
 }
@@ -216,4 +265,4 @@ function resultPorts(cwd,name,stack=[]){
  }
  visit(model.entry,null);return [...found];
 }
-module.exports={processSettings,declaredParams,runtimeInputFiles,literalParams,runtimeFiles,definitionFiles,staticFiles,dependencies,action,bind,stepParams,childParams,resultPorts};
+module.exports={processSettings,declaredParams,runtimeInputFiles,runtimeInputFormat,literalParams,runtimeFiles,definitionFiles,staticFiles,manifestResources,dependencies,action,bind,stepParams,childParams,resultPorts};

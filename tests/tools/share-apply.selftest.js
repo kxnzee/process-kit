@@ -213,6 +213,8 @@ try {
       .replace('runtimeInputs: [rowsFile]', '').replace('rowsFile: ' + table, 'scoreFile: ""')
       .replace('{params.rowsFile}', '{params.scoreFile}'));
     write('sender/' + dir + 'PROCESS.md', parent);
+    git(sender, 'add', '-f', '--', dir + 'PROCESS.md', 'processes/my-reader/PROCESS.md');
+    git(sender, 'commit', '-qm', 'nested table');
     const nested = inspect();
     assert.ok(nested.ready && nested.files.some(item => item.path === 'processes/my-reader/PROCESS.md'));
     assert.ok(!nested.files.some(item => item.path === table));

@@ -40,9 +40,10 @@ try {
   git(sender, 'add', '-f', '--', 'config', 'context', 'processes', 'actions');
   git(sender, 'update-index', '--chmod=+x', '--', topic, script, resource);
   git(sender, 'commit', '-qm', 'sender');
+  fs.copyFileSync(path.join(source, '.gitattributes'), path.join(receiver, '.gitattributes'));
   write('receiver/keep.txt', 'base\n');
   write('receiver/' + topic, 'Местная версия\n');
-  git(receiver, 'add', '--', 'keep.txt', 'context', 'actions', 'processes');
+  git(receiver, 'add', '--', '.gitattributes', 'keep.txt', 'context', 'actions', 'processes');
   git(receiver, 'update-index', '--chmod=+x', '--', resource);
   git(receiver, 'commit', '-qm', 'receiver');
   write('receiver/keep.txt', 'staged\n');
@@ -95,7 +96,8 @@ try {
     const result = kit(target, 'share-apply', packed.archive);
     const expected = [dir + 'PROCESS.md', authoring.file(name), data, style].sort();
     assert.deepEqual(result.files.slice().sort(), expected);
-    git(target, 'restore', '--source=' + result.branch, '--', ...result.files);
+    // Проверяем сохранность байтов плана при типичной настройке Git для Windows.
+    git(target, '-c', 'core.autocrlf=true', 'restore', '--source=' + result.branch, '--', ...result.files);
     const { lifecycle } = require('../../tools/lib/entities/process-release');
     assert.equal(lifecycle(target, 'validate', { process: name }).status, 'validated');
     plan.steps[0].params.styleFile = '{params.styleFile}';
